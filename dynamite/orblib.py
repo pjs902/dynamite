@@ -687,8 +687,11 @@ class LegacyOrbitLibrary(OrbitLibrary):
         return cmdstr_tube, cmdstr_box
 
     def read_ics(self):
-        # ...
-        pass
+        """Read orbit initial conditions from begin.dat and beginbox.dat."""
+        from dynamite.jax_orblib.io import read_ic_file
+        tube = read_ic_file(self.mod_dir + 'datfil/begin.dat')
+        box  = read_ic_file(self.mod_dir + 'datfil/beginbox.dat')
+        return tube, box
 
     def _read_individual_orbit(self, fort_file, quad_light_grid_sizes):
         """Read individual orbit parameters from file
