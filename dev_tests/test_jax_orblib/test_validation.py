@@ -27,6 +27,8 @@ read_losvd_histograms() path, so any format error would show up as a
 read failure before the comparison starts.
 """
 import sys
+import os
+import shutil
 import numpy as np
 import dynamite as dyn
 
@@ -38,11 +40,11 @@ def load_orblib(config, prefix_override=None):
     """Load the first model's orbit library from its standard location."""
     model = config.all_models.get_model_from_row(0)
     orblib = model.get_orblib()
+    datfil = None
 
     if prefix_override:
         # Temporarily redirect the datfil path to read Fortran files
         datfil = model.directory_noml + 'datfil/'
-        import shutil, os
         for name in ['orblib_qgrid.dat.bz2', 'orblib_losvd_hist.dat.bz2',
                      'orblibbox_qgrid.dat.bz2', 'orblibbox_losvd_hist.dat.bz2']:
             src = prefix_override + name
@@ -143,7 +145,6 @@ def compare_intrinsic_masses(orblib_jax, orblib_fortran):
 
 
 def main():
-    import os
     # Check Fortran backup files exist
     missing = [n for n in ['orblib_qgrid.dat.bz2', 'orblib_losvd_hist.dat.bz2']
                if not os.path.isfile(FORTRAN_PREFIX + n)]
