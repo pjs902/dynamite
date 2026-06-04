@@ -168,3 +168,119 @@ def mge_acceleration_single(x, y, z, pintr, qintr, sigintr_km, V0):
     # accels: (ngauss, 3)
     total = accels.sum(axis=0)
     return total[0], total[1], total[2]
+
+
+# ---------------------------------------------------------------------------
+# Precomputed spherical-polar acceleration grid (Tasks 5-6)
+# ---------------------------------------------------------------------------
+
+def build_accel_grid(pintr, qintr, sigintr_km, V0,
+                     r_min_km, r_max_km,
+                     nr=640, nth=64, nph=64):
+    """Precompute acceleration at spherical-polar grid nodes via vmap.
+
+    Grid covers [r_min, r_max] log-spaced in r, [0, pi/2] in theta and phi
+    (positive octant only; 8-fold symmetry exploited at lookup time).
+
+    Parameters
+    ----------
+    pintr, qintr, sigintr_km, V0 : (ngauss,) arrays from get_mge_acceleration_params
+    r_min_km, r_max_km : float — radial grid extent in km
+    nr, nth, nph : int — grid resolution (default matches Fortran: 640x64x64)
+
+    Returns
+    -------
+    dict with ax, ay, az (shape [nr, nth, nph]) and r_edges, th_edges, ph_edges
+    """
+    r_edges  = np.geomspace(r_min_km, r_max_km, nr + 1)
+    th_edges = np.linspace(0.0, np.pi / 2.0, nth + 1)
+    ph_edges = np.linspace(0.0, np.pi / 2.0, nph + 1)
+
+    # Cell-centre coordinates (geometric mean for r, arithmetic for angles)
+    r_c  = np.sqrt(r_edges[:-1] * r_edges[1:])
+    th_c = (th_edges[:-1] + th_edges[1:]) / 2.0
+    ph_c = (ph_edges[:-1] + ph_edges[1:]) / 2.0
+
+    # Build flat (N, 3) Cartesian coordinate array for all grid nodes
+    R, TH, PH = np.meshgrid(r_c, th_c, ph_c, indexing='ij')
+    xs = (R * np.sin(TH) * np.cos(PH)).ravel()
+    ys = (R * np.sin(TH) * np.sin(PH)).ravel()
+    zs = (R * np.cos(TH)).ravel()
+    coords = jnp.array(np.stack([xs, ys, zs], axis=1), dtype=jnp.float64)
+
+    # Convert MGE params to JAX arrays once
+    p_j = jnp.array(pintr,      dtype=jnp.float64)
+    q_j = jnp.array(qintr,      dtype=jnp.float64)
+    s_j = jnp.array(sigintr_km, dtype=jnp.float64)
+    v_j = jnp.array(V0,         dtype=jnp.float64)
+
+    @jax.jit
+    def accel_at_xyz(xyz):
+        ax, ay, az = mge_acceleration_single(xyz[0], xyz[1], xyz[2], p_j, q_j, s_j, v_j)
+        return jnp.array([ax, ay, az])
+
+    # vmap over all grid nodes — one-time expensive call
+    all_accels = jax.vmap(accel_at_xyz)(coords)   # shape (nr*nth*nph, 3)
+
+    shape = (nr, nth, nph)
+    return {
+        'ax':       np.array(all_accels[:, 0].reshape(shape)),
+        'ay':       np.array(all_accels[:, 1].reshape(shape)),
+        'az':       np.array(all_accels[:, 2].reshape(shape)),
+        'r_edges':  r_edges,
+        'th_edges': th_edges,
+        'ph_edges': ph_edges,
+        'r_min':    r_min_km,
+        'r_max':    r_max_km,
+    }
+
+
+def make_accel_fn(grid):
+    """Return a JIT-compiled acceleration function backed by trilinear interpolation.
+
+    Exploits 8-fold symmetry: folds (x,y,z) into the positive octant, looks up
+    from the grid, restores signs.
+
+    Parameters
+    ----------
+    grid : dict from build_accel_grid
+
+    Returns
+    -------
+    accel_fn(x, y, z) -> (ax, ay, az)  — jit-compilable, vmappable
+    """
+    from jax.scipy.ndimage import map_coordinates
+
+    ax_g = jnp.array(grid['ax'], dtype=jnp.float64)
+    ay_g = jnp.array(grid['ay'], dtype=jnp.float64)
+    az_g = jnp.array(grid['az'], dtype=jnp.float64)
+
+    log_r_min = float(np.log(grid['r_min']))
+    log_r_max = float(np.log(grid['r_max']))
+    nr, nth, nph = ax_g.shape
+
+    @jax.jit
+    def accel_fn(x, y, z):
+        # Fold into positive octant; remember sign of each component
+        sx = jnp.sign(x);  absx = jnp.abs(x)
+        sy = jnp.sign(y);  absy = jnp.abs(y)
+        sz = jnp.sign(z);  absz = jnp.abs(z)
+
+        r  = jnp.sqrt(absx**2 + absy**2 + absz**2)
+        th = jnp.arccos(jnp.clip(absz / (r + 1e-30), 0.0, 1.0))
+        ph = jnp.arctan2(absy, absx + 1e-30)
+
+        # Fractional grid indices (cell-centre at i+0.5, so subtract 0.5)
+        i_r  = (jnp.log(r + 1e-30) - log_r_min) / (log_r_max - log_r_min) * nr - 0.5
+        i_th = th / (jnp.pi / 2.0) * nth - 0.5
+        i_ph = ph / (jnp.pi / 2.0) * nph - 0.5
+
+        coords = jnp.array([[i_r], [i_th], [i_ph]])
+        axv = map_coordinates(ax_g, coords, order=1, mode='nearest')[0]
+        ayv = map_coordinates(ay_g, coords, order=1, mode='nearest')[0]
+        azv = map_coordinates(az_g, coords, order=1, mode='nearest')[0]
+
+        # Restore signs: ax flips with sx, ay with sy, az with sz
+        return sx * axv, sy * ayv, sz * azv
+
+    return accel_fn

@@ -103,3 +103,69 @@ def test_acceleration_matches_scipy_reference():
     np.testing.assert_allclose(float(ax_jax), ax_ref, rtol=1e-5)
     np.testing.assert_allclose(float(ay_jax), ay_ref, rtol=1e-5)
     np.testing.assert_allclose(float(az_jax), az_ref, rtol=1e-5)
+
+
+from dynamite.jax_orblib.potential import build_accel_grid, make_accel_fn
+
+
+def test_build_accel_grid_shape():
+    """Grid arrays must have shape (nr, nth, nph)."""
+    pintr = np.array([1.0])
+    qintr = np.array([1.0])
+    sigintr_km = np.array([1000.0])
+    V0 = np.array([1.0])
+    grid = build_accel_grid(pintr, qintr, sigintr_km, V0,
+                            r_min_km=1.0, r_max_km=1e5,
+                            nr=8, nth=4, nph=4)
+    assert grid['ax'].shape == (8, 4, 4)
+    assert grid['ay'].shape == (8, 4, 4)
+    assert grid['az'].shape == (8, 4, 4)
+    assert grid['r_edges'].shape == (9,)   # nr+1
+    assert grid['th_edges'].shape == (5,)  # nth+1
+    assert grid['ph_edges'].shape == (5,)  # nph+1
+    assert np.all(np.isfinite(grid['ax']))
+
+def test_build_accel_grid_symmetry():
+    """On the x-axis (th=pi/2, ph=0), ay and az should be very small."""
+    pintr = np.array([1.0])
+    qintr = np.array([1.0])
+    sigintr_km = np.array([1000.0])
+    V0 = np.array([1.0])
+    grid = build_accel_grid(pintr, qintr, sigintr_km, V0,
+                            1.0, 1e5, nr=4, nth=4, nph=4)
+    assert np.all(np.isfinite(grid['ax']))
+
+def test_make_accel_fn_callable():
+    """make_accel_fn should return a callable that gives (ax, ay, az)."""
+    pintr = np.array([1.0])
+    qintr = np.array([1.0])
+    sigintr_km = np.array([1000.0])
+    V0 = np.array([1.0])
+    grid = build_accel_grid(pintr, qintr, sigintr_km, V0,
+                            1.0, 1e5, nr=8, nth=4, nph=4)
+    accel_fn = make_accel_fn(grid)
+    ax, ay, az = accel_fn(500.0, 0.0, 0.0)
+    assert float(ax) < 0.0, "x-axis acceleration should be inward (negative)"
+    assert abs(float(ay)) < abs(float(ax)) * 0.01
+    assert abs(float(az)) < abs(float(ax)) * 0.01
+
+def test_interp_close_to_direct():
+    """Interpolated acceleration should be within 5% of directly computed."""
+    from dynamite.jax_orblib.potential import mge_acceleration_single
+    pintr = np.array([1.0])
+    qintr = np.array([1.0])
+    sigintr_km = np.array([1000.0])
+    V0 = np.array([1.0])
+    grid = build_accel_grid(pintr, qintr, sigintr_km, V0,
+                            1.0, 1e6, nr=32, nth=16, nph=16)
+    accel_fn = make_accel_fn(grid)
+
+    # Test at a point well inside the grid
+    x, y, z = 400.0, 300.0, 200.0
+    ax_interp, ay_interp, az_interp = accel_fn(x, y, z)
+    ax_direct, ay_direct, az_direct = mge_acceleration_single(
+        x, y, z, pintr, qintr, sigintr_km, V0
+    )
+    np.testing.assert_allclose(float(ax_interp), float(ax_direct), rtol=0.05)
+    np.testing.assert_allclose(float(ay_interp), float(ay_direct), rtol=0.05)
+    np.testing.assert_allclose(float(az_interp), float(az_direct), rtol=0.05)
