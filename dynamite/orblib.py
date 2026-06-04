@@ -536,6 +536,29 @@ class LegacyOrbitLibrary(OrbitLibrary):
         """Execute the bash script to calculate orbit libraries: first tube,
         then box orbits
         """
+        # JAX dispatch: check config flag first
+        use_jax = self.config.settings.multiprocessing_settings.get(
+            'use_jax_orblib', False
+        )
+        if use_jax:
+            from dynamite.jax_orblib import JAXOrbitLibrary
+            model = self.config.all_models.get_model_from_parset(self.parset)
+            jax_lib = JAXOrbitLibrary(
+                config=self.config,
+                model=model,
+                n_periods=self.config.settings.multiprocessing_settings.get(
+                    'jax_n_periods', 200
+                ),
+                n_steps=self.config.settings.multiprocessing_settings.get(
+                    'jax_n_steps', 2000
+                ),
+                batch_size=self.config.settings.multiprocessing_settings.get(
+                    'jax_batch_size', 100
+                ),
+            )
+            jax_lib.run()
+            return
+
         # move to model directory
         cur_dir = os.getcwd()
         os.chdir(self.mod_dir)

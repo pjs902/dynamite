@@ -171,5 +171,9 @@ io_settings: # paths can be given with or without trailing slash
 
 multiprocessing_settings:
     ncpus: 1 # integer or 'all_available'
+    use_jax_orblib: false        # set true to use JAX orbit integration
+    jax_n_periods: 200
+    jax_n_steps: 2000
+    jax_batch_size: 100
 
 # end
