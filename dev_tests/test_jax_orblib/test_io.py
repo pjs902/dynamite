@@ -118,3 +118,23 @@ def test_bzip2_file():
         assert not os.path.isfile(src)
         with bz2.open(bz2_path, 'rb') as f:
             assert f.read() == b'hello world'
+
+
+import pytest
+
+@pytest.mark.skip(reason="requires real model directory and orbitstart output; run manually")
+def test_jax_orbit_library_smoke():
+    """Smoke test: JAXOrbitLibrary completes on the test model without exception."""
+    import dynamite as dyn
+    from dynamite.jax_orblib.library import JAXOrbitLibrary
+    import os
+    c = dyn.config_reader.Configuration(
+        '../dev_tests/user_test_config.yaml',
+        reset_logging=False,
+    )
+    model = c.all_models.get_model_from_row(0)
+    lib = JAXOrbitLibrary(config=c, model=model, n_periods=10, n_steps=200, batch_size=10)
+    lib.run()
+    datfil = model.directory_noml + 'datfil/'
+    assert os.path.isfile(datfil + 'orblib_qgrid.dat.bz2')
+    assert os.path.isfile(datfil + 'orblib_losvd_hist.dat.bz2')
