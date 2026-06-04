@@ -287,8 +287,9 @@ class LegacyWeightSolver(WeightSolver):
         """
         self.logger.info(f"Using WeightSolver: {__class__.__name__}")
         if (not ignore_existing_weights) and self.weight_file_exists():
-            self.logger.info("Reading NNLS solution from existing output "
-                             f"{self.weight_file}.")
+            self.logger.info(
+                "Reading NNLS solution from existing output " f"{self.weight_file}."
+            )
             results = ascii.read(self.weight_file)
             weights = results['weights']
             chi2_tot = results.meta['chi2_tot']
@@ -639,7 +640,8 @@ class NNLS(WeightSolver):
                                                          nocalc=True)[1]
         self.intrinsic_mass_error = self.settings['lum_intr_rel_err']
         # projected
-        self.projected_masses = mge.get_projected_masses(nocalc=True)
+        projected_masses = mge.get_projected_masses_from_file(self.direc_no_ml)
+        self.projected_masses = projected_masses
         self.projected_mass_error = self.settings['sb_proj_rel_err']
         # total mass constraint
         self.total_mass = np.sum(self.intrinsic_masses)
