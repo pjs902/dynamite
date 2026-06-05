@@ -84,6 +84,12 @@ def get_mge_acceleration_params(config, model):
 
     V0 = _compute_V0(pintr, qintr, sigintr_km, surf_km, qobs, sigobs_km)
 
+    # Fortran applies ml to surf_km before computing V0 (iniparam_f.f90 line 176:
+    # "surf_km = surf_km * upsilon"). Python's _get_intrinsic() deliberately omits ml
+    # (comment: "we don't multiply by ml here"), so we apply it here explicitly.
+    ml = float(model.parset['ml'])
+    V0 = V0 * ml
+
     return {
         'pintr':      np.array(pintr,      dtype=np.float64),
         'qintr':      np.array(qintr,      dtype=np.float64),
@@ -124,6 +130,34 @@ def _accel_outer_one(x, y, z, sigma, V0):
     """Point-mass approximation for one Gaussian (outer regime, r > 300*sigma)."""
     d2 = x * x + y * y + z * z
     t = -jnp.sqrt(jnp.pi / 2.0) * sigma * V0 * d2**(-1.5)
+    return t * x, t * y, t * z
+
+
+def _nfw_accel_jax(x, y, z, rhoc, rc):
+    """NFW dark halo acceleration. Matches Fortran dmpotent.f90 dm_accel case(1).
+
+    Uses the identity log(1+u) = 2*atanh(u/(2+u)) for the u < 1 branch
+    to keep JAX-traceable via jnp.where (both branches evaluated symbolically).
+    """
+    d2 = x * x + y * y + z * z
+    d  = jnp.sqrt(d2 + 1e-60)          # 1e-60 guards against d=0 in symbolic eval
+    t1 = -4.0 * jnp.pi * _GRAV_CONST_KM * rhoc * rc ** 3 / (d2 + 1e-60)
+    u  = d / rc
+    t2 = jnp.where(
+        u >= 1.0,
+        jnp.log(1.0 + u),
+        2.0 * jnp.arctanh(u / (2.0 + u)),   # numerically stable for u << 1
+    )
+    t3 = u / (1.0 + u)
+    # Direction: (x/d, y/d, z/d), magnitude: t1*(t2-t3)
+    ar_over_d = t1 * (t2 - t3) / (d + 1e-60)
+    return (ar_over_d * x), (ar_over_d * y), (ar_over_d * z)
+
+
+def _bh_accel_jax(x, y, z, m_bh, a_km):
+    """Plummer black hole acceleration. Matches Fortran dmpotent.f90 dm_accel."""
+    d2 = x * x + y * y + z * z
+    t  = -_GRAV_CONST_KM * m_bh * (d2 + a_km * a_km) ** (-1.5)
     return t * x, t * y, t * z
 
 
@@ -176,17 +210,23 @@ def mge_acceleration_single(x, y, z, pintr, qintr, sigintr_km, V0):
 
 def build_accel_grid(pintr, qintr, sigintr_km, V0,
                      r_min_km, r_max_km,
-                     nr=640, nth=64, nph=64):
+                     nr=120, nth=24, nph=24, chunk_size=4096):
     """Precompute acceleration at spherical-polar grid nodes via vmap.
 
     Grid covers [r_min, r_max] log-spaced in r, [0, pi/2] in theta and phi
     (positive octant only; 8-fold symmetry exploited at lookup time).
 
+    Processes grid points in chunks to avoid OOM from large intermediate arrays
+    (MGE acceleration involves 32-point GL quadrature per Gaussian, so
+    vmap over millions of points simultaneously would require gigabytes of
+    intermediate memory).
+
     Parameters
     ----------
     pintr, qintr, sigintr_km, V0 : (ngauss,) arrays from get_mge_acceleration_params
     r_min_km, r_max_km : float — radial grid extent in km
-    nr, nth, nph : int — grid resolution (default matches Fortran: 640x64x64)
+    nr, nth, nph : int — grid resolution
+    chunk_size : int — number of grid points per vmap batch
 
     Returns
     -------
@@ -206,7 +246,7 @@ def build_accel_grid(pintr, qintr, sigintr_km, V0,
     xs = (R * np.sin(TH) * np.cos(PH)).ravel()
     ys = (R * np.sin(TH) * np.sin(PH)).ravel()
     zs = (R * np.cos(TH)).ravel()
-    coords = jnp.array(np.stack([xs, ys, zs], axis=1), dtype=jnp.float64)
+    coords = np.stack([xs, ys, zs], axis=1)   # (nr*nth*nph, 3) numpy array
 
     # Convert MGE params to JAX arrays once
     p_j = jnp.array(pintr,      dtype=jnp.float64)
@@ -215,18 +255,27 @@ def build_accel_grid(pintr, qintr, sigintr_km, V0,
     v_j = jnp.array(V0,         dtype=jnp.float64)
 
     @jax.jit
-    def accel_at_xyz(xyz):
-        ax, ay, az = mge_acceleration_single(xyz[0], xyz[1], xyz[2], p_j, q_j, s_j, v_j)
-        return jnp.array([ax, ay, az])
+    def accel_chunk(xyz_chunk):
+        def accel_at_xyz(xyz):
+            ax, ay, az = mge_acceleration_single(
+                xyz[0], xyz[1], xyz[2], p_j, q_j, s_j, v_j
+            )
+            return jnp.array([ax, ay, az])
+        return jax.vmap(accel_at_xyz)(xyz_chunk)
 
-    # vmap over all grid nodes — one-time expensive call
-    all_accels = jax.vmap(accel_at_xyz)(coords)   # shape (nr*nth*nph, 3)
+    # Process grid in chunks to limit peak memory usage
+    n_total = len(coords)
+    chunks = [
+        np.array(accel_chunk(jnp.array(coords[i:i + chunk_size], dtype=jnp.float64)))
+        for i in range(0, n_total, chunk_size)
+    ]
+    all_accels = np.concatenate(chunks, axis=0)   # (nr*nth*nph, 3)
 
     shape = (nr, nth, nph)
     return {
-        'ax':       np.array(all_accels[:, 0].reshape(shape)),
-        'ay':       np.array(all_accels[:, 1].reshape(shape)),
-        'az':       np.array(all_accels[:, 2].reshape(shape)),
+        'ax':       all_accels[:, 0].reshape(shape),
+        'ay':       all_accels[:, 1].reshape(shape),
+        'az':       all_accels[:, 2].reshape(shape),
         'r_edges':  r_edges,
         'th_edges': th_edges,
         'ph_edges': ph_edges,
