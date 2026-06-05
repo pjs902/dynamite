@@ -169,3 +169,94 @@ def test_interp_close_to_direct():
     np.testing.assert_allclose(float(ax_interp), float(ax_direct), rtol=0.05)
     np.testing.assert_allclose(float(ay_interp), float(ay_direct), rtol=0.05)
     np.testing.assert_allclose(float(az_interp), float(az_direct), rtol=0.05)
+
+
+# ── NFW and BH tests ─────────────────────────────────────────────────────────
+
+import math as _math
+
+_G_KM = 132746089775.99997   # km^3 s^-2 Msun^-1 (constants.GRAV_CONST_KM)
+
+
+def test_nfw_accel_on_x_axis():
+    """NFW acceleration at (r,0,0) should match Fortran dm_accel formula exactly."""
+    from dynamite.jax_orblib.potential import _nfw_accel_jax
+    import jax.numpy as jnp
+
+    rhoc = 5.22e-38   # Msun/km^3
+    rc   = 5.94e15    # km  (≈1 arcsec for NGC6278 test model)
+    r    = 3.261e17   # km  (orbit 12 IC radius, r/rc >> 1 so log branch)
+
+    ax, ay, az = _nfw_accel_jax(jnp.float64(r), jnp.float64(0.0), jnp.float64(0.0),
+                                  jnp.float64(rhoc), jnp.float64(rc))
+
+    t1 = -4 * _math.pi * _G_KM * rhoc * rc**3 / r**2
+    u  = r / rc
+    t2 = _math.log(1.0 + u)    # u >> 1, use log branch
+    t3 = u / (1.0 + u)
+    ax_expected = t1 * (t2 - t3)   # = (x/d)*t1*(t2-t3) with x=d=r
+
+    np.testing.assert_allclose(float(ax), ax_expected, rtol=1e-8)
+    assert float(ax) < 0.0, "NFW acceleration should point inward (negative x)"
+    assert abs(float(ay)) < 1e-30
+    assert abs(float(az)) < 1e-30
+
+
+def test_nfw_accel_small_r_stable():
+    """NFW acceleration at r < r_c should use atanh branch and be finite."""
+    from dynamite.jax_orblib.potential import _nfw_accel_jax
+    import jax.numpy as jnp
+
+    rhoc = 5.22e-38
+    rc   = 5.94e15
+    r    = 0.1 * rc   # inside scale radius — uses atanh branch
+
+    ax, ay, az = _nfw_accel_jax(jnp.float64(r), jnp.float64(0.0), jnp.float64(0.0),
+                                  jnp.float64(rhoc), jnp.float64(rc))
+    assert np.isfinite(float(ax))
+    assert float(ax) < 0.0
+
+    # At small r, NFW ≈ constant-density sphere: a_r ≈ -(4π/3) G ρ_c r
+    a_approx = -(4 * _math.pi / 3.0) * _G_KM * rhoc * r
+    np.testing.assert_allclose(float(ax), a_approx, rtol=0.01)
+
+
+def test_bh_accel_plummer():
+    """BH Plummer acceleration at (r,0,0) should match -G M / (r^2+a^2)."""
+    from dynamite.jax_orblib.potential import _bh_accel_jax
+    import jax.numpy as jnp
+
+    m_bh  = 100000.0  # Msun
+    a_km  = 5.978e12  # softening in km (0.001 arcsec at 39.96 Mpc)
+    r     = 1.0e15    # km
+
+    ax, ay, az = _bh_accel_jax(jnp.float64(r), jnp.float64(0.0), jnp.float64(0.0),
+                                 jnp.float64(m_bh), jnp.float64(a_km))
+    expected = -_G_KM * m_bh / (r**2 + a_km**2)
+    np.testing.assert_allclose(float(ax), expected, rtol=1e-10)
+    assert abs(float(ay)) < 1e-40
+    assert abs(float(az)) < 1e-40
+
+
+def test_make_accel_fn_dm_params_adds_inward_force():
+    """make_accel_fn with dm_params should give strictly more inward ax than without."""
+    from dynamite.jax_orblib.potential import build_accel_grid, make_accel_fn
+    import jax.numpy as jnp
+
+    # Minimal MGE (tiny V0 so NFW dominates the comparison)
+    pintr_v = np.array([1.0]);  qintr_v = np.array([1.0])
+    sig_v   = np.array([1000.0]); V0_v = np.array([1.0e-15])
+    grid = build_accel_grid(pintr_v, qintr_v, sig_v, V0_v,
+                            r_min_km=1.0, r_max_km=1e6, nr=8, nth=4, nph=4)
+
+    dm = {'m_bh': 0.0, 'a_bh_km': 1.0, 'rhoc_nfw': 5.22e-38, 'rc_nfw': 5.94e15}
+
+    fn_bare = make_accel_fn(grid)             # no dm_params → uses defaults (zero NFW/BH)
+    fn_full = make_accel_fn(grid, dm)
+
+    r = 3.261e17  # orbit 12 IC radius (r >> rc, outer NFW regime)
+    ax_bare, _, _ = fn_bare(jnp.float64(r), jnp.float64(0.0), jnp.float64(0.0))
+    ax_full, _, _ = fn_full(jnp.float64(r), jnp.float64(0.0), jnp.float64(0.0))
+
+    assert float(ax_full) < float(ax_bare), \
+        f"NFW should add inward force: ax_full={float(ax_full):.3e} ax_bare={float(ax_bare):.3e}"
