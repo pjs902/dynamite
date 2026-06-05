@@ -98,6 +98,87 @@ def get_mge_acceleration_params(config, model):
     }
 
 
+def get_dm_bh_params(config, model):
+    """Extract NFW dark halo and Plummer BH parameters for JAX acceleration.
+
+    Mirrors Fortran dmpotent.f90 dm_setup() for NFW (legacy_code=1) and
+    iniparam_f.f90 for the BH softening length conversion.
+
+    Only the standard NFW halo (physys.NFW, legacy_code=1) is supported.
+    NFW_m200_c and other DH types raise NotImplementedError.
+
+    Parameters
+    ----------
+    config : dynamite.config_reader.Configuration
+    model  : dynamite.model.Model
+
+    Returns
+    -------
+    dict with keys:
+        m_bh      : float — BH mass in Msun (0.0 if no BH)
+        a_bh_km   : float — BH Plummer softening in km
+        rhoc_nfw  : float — NFW central density in Msun/km^3 (0.0 if no NFW)
+        rc_nfw    : float — NFW scale radius in km (1.0 dummy if no NFW)
+    """
+    import dynamite.physical_system as physys
+    from dynamite import constants
+
+    G            = _GRAV_CONST_KM
+    arcsec_to_km = constants.ARC_KM(config.system.distMPc)
+
+    # ── Black hole (Plummer) ──────────────────────────────────────────────────
+    bh_comp = config.system.get_component_from_class(physys.Plummer)
+    if bh_comp is not None:
+        m_bh    = float(model.parset[f'm-{bh_comp.name}'])
+        a_bh_km = float(model.parset[f'a-{bh_comp.name}']) * arcsec_to_km
+    else:
+        m_bh    = 0.0
+        a_bh_km = 1.0   # dummy; unused when m_bh=0
+
+    # ── NFW dark halo ─────────────────────────────────────────────────────────
+    rhoc_nfw = 0.0
+    rc_nfw   = 1.0   # dummy; unused when rhoc_nfw=0
+
+    dh_list = config.system.get_all_dark_non_plummer_components()
+    if len(dh_list) > 0:
+        dh = dh_list[0]
+        if not isinstance(dh, physys.NFW):
+            raise NotImplementedError(
+                f'JAX potential only supports physys.NFW dark halo (legacy_code=1). '
+                f'Got {type(dh).__name__}. Implement additional DH types or fall back '
+                f'to Fortran orbit integration.'
+            )
+
+        dh_name = dh.name
+        c_nfw   = float(model.parset[f'c-{dh_name}'])   # concentration R200/r_s
+        f_dm    = float(model.parset[f'f-{dh_name}'])   # M200 / M_stars
+
+        # ρ_crit from H (same formula as config_reader.py line 459)
+        H_km_s_Mpc = config.system.H                     # e.g. 70.0 km/s/Mpc
+        rho_crit = (3.0 * (H_km_s_Mpc * 1e-6 / constants.PARSEC_KM) ** 2 /
+                    (8.0 * math.pi * G))
+
+        # Stellar mass (with ml) = Fortran's `totalmass` after surf_km *= upsilon
+        stars = config.system.get_unique_triaxial_visible_component()
+        mge   = stars.mge_pot
+        _, _, _, surf_km, qobs, sigobs_km = mge._get_intrinsic(model, mge.data)
+        ml      = float(model.parset['ml'])
+        M_stars = 2.0 * math.pi * np.sum(surf_km * ml * qobs * sigobs_km ** 2)
+
+        # NFW ρ_c and r_c (Fortran dmpotent.f90 dm_setup case 1)
+        rhoc_nfw = ((200.0 / 3.0) * rho_crit * c_nfw ** 3 /
+                    (math.log(1.0 + c_nfw) - c_nfw / (1.0 + c_nfw)))
+        rc_nfw   = (3.0 * f_dm * M_stars /
+                    (800.0 * math.pi * rho_crit * c_nfw ** 3)) ** (1.0 / 3.0)
+
+    return {
+        'm_bh':     m_bh,
+        'a_bh_km':  a_bh_km,
+        'rhoc_nfw': rhoc_nfw,
+        'rc_nfw':   rc_nfw,
+    }
+
+
 # ---------------------------------------------------------------------------
 # MGE acceleration via 32-pt Gauss-Legendre quadrature
 # ---------------------------------------------------------------------------
