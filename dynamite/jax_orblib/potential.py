@@ -365,19 +365,20 @@ def build_accel_grid(pintr, qintr, sigintr_km, V0,
     }
 
 
-def make_accel_fn(grid):
-    """Return a JIT-compiled acceleration function backed by trilinear interpolation.
+def make_accel_fn(grid, dm_params=None):
+    """Return a JIT-compiled acceleration function: MGE grid + NFW + BH Plummer.
 
-    Exploits 8-fold symmetry: folds (x,y,z) into the positive octant, looks up
-    from the grid, restores signs.
+    Exploits 8-fold symmetry for the MGE grid lookup. NFW and BH are analytic
+    and spherically symmetric — no grid needed for them.
 
     Parameters
     ----------
     grid : dict from build_accel_grid
+    dm_params : dict from get_dm_bh_params, or None (→ zero BH and NFW)
 
     Returns
     -------
-    accel_fn(x, y, z) -> (ax, ay, az)  — jit-compilable, vmappable
+    accel_fn(x, y, z) → (ax, ay, az)  — jit-compilable, vmappable
     """
     from jax.scipy.ndimage import map_coordinates
 
@@ -389,28 +390,42 @@ def make_accel_fn(grid):
     log_r_max = float(np.log(grid['r_max']))
     nr, nth, nph = ax_g.shape
 
+    # DM/BH params as Python scalars → become compile-time constants in the closure
+    if dm_params is None:
+        dm_params = {'m_bh': 0.0, 'a_bh_km': 1.0, 'rhoc_nfw': 0.0, 'rc_nfw': 1.0}
+    m_bh    = jnp.float64(dm_params['m_bh'])
+    a_bh_km = jnp.float64(dm_params['a_bh_km'])
+    rhoc    = jnp.float64(dm_params['rhoc_nfw'])
+    rc      = jnp.float64(dm_params['rc_nfw'])
+
     @jax.jit
     def accel_fn(x, y, z):
-        # Fold into positive octant; remember sign of each component
-        sx = jnp.sign(x);  absx = jnp.abs(x)
-        sy = jnp.sign(y);  absy = jnp.abs(y)
-        sz = jnp.sign(z);  absz = jnp.abs(z)
+        # ── MGE: fold into positive octant, look up grid, restore signs ───────
+        sx = jnp.sign(x); absx = jnp.abs(x)
+        sy = jnp.sign(y); absy = jnp.abs(y)
+        sz = jnp.sign(z); absz = jnp.abs(z)
 
-        r  = jnp.sqrt(absx**2 + absy**2 + absz**2)
+        r  = jnp.sqrt(absx ** 2 + absy ** 2 + absz ** 2)
         th = jnp.arccos(jnp.clip(absz / (r + 1e-30), 0.0, 1.0))
         ph = jnp.arctan2(absy, absx + 1e-30)
 
-        # Fractional grid indices (cell-centre at i+0.5, so subtract 0.5)
         i_r  = (jnp.log(r + 1e-30) - log_r_min) / (log_r_max - log_r_min) * nr - 0.5
         i_th = th / (jnp.pi / 2.0) * nth - 0.5
         i_ph = ph / (jnp.pi / 2.0) * nph - 0.5
 
         coords = jnp.array([[i_r], [i_th], [i_ph]])
-        axv = map_coordinates(ax_g, coords, order=1, mode='nearest')[0]
-        ayv = map_coordinates(ay_g, coords, order=1, mode='nearest')[0]
-        azv = map_coordinates(az_g, coords, order=1, mode='nearest')[0]
+        ax_mge = sx * map_coordinates(ax_g, coords, order=1, mode='nearest')[0]
+        ay_mge = sy * map_coordinates(ay_g, coords, order=1, mode='nearest')[0]
+        az_mge = sz * map_coordinates(az_g, coords, order=1, mode='nearest')[0]
 
-        # Restore signs: ax flips with sx, ay with sy, az with sz
-        return sx * axv, sy * ayv, sz * azv
+        # ── NFW dark halo (analytic, spherically symmetric) ───────────────────
+        ax_nfw, ay_nfw, az_nfw = _nfw_accel_jax(x, y, z, rhoc, rc)
+
+        # ── Black hole (Plummer softened, spherically symmetric) ──────────────
+        ax_bh, ay_bh, az_bh = _bh_accel_jax(x, y, z, m_bh, a_bh_km)
+
+        return (ax_mge + ax_nfw + ax_bh,
+                ay_mge + ay_nfw + ay_bh,
+                az_mge + az_nfw + az_bh)
 
     return accel_fn
