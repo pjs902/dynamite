@@ -15,7 +15,7 @@ from dynamite.jax_orblib.potential import (
 from dynamite.jax_orblib.integrator import integrate_orbit_batch
 from dynamite.jax_orblib.accumulator import (
     project_trajectory, make_aperture_finder,
-    accumulate_losvd, accumulate_qgrid,
+    accumulate_losvd, accumulate_qgrid, classify_orbit_type,
 )
 
 
@@ -140,11 +140,18 @@ class JAXOrbitLibrary:
         bins_flat = np.array(bins_vals, dtype=np.int32)
         n_ap = int(bins_flat.max())  # max 1-based bin ID = number of kinematic bins
 
+        # --- PSF sigma (arcsec → km, isotropic Gaussian blur applied to sky positions) ---
+        # Fortran psf_gaussian does: gaus = vec + normal(0,1) * psf_sigma_km  (per fold)
+        # Condition: psf_sigma > 1.0 km (always true for real galaxies since sigma >> 1 km)
+        psf_sigmas_km = [float(s) * arcsec_to_km for s in kin.PSF['sigma']]
+        psf_weights   = [float(w) for w in kin.PSF['weight']]
+
         ap_params = dict(
             min_x_km=min_x_km, min_y_km=min_y_km,
             x_rng_km=x_rng_km, y_rng_km=y_rng_km,
             nx=nx, ny=ny, r1=r1, r2=r2,
             bins_flat=bins_flat, n_ap=n_ap,
+            psf_sigmas_km=psf_sigmas_km, psf_weights=psf_weights,
         )
 
         # --- Velocity bin edges ---
@@ -202,7 +209,8 @@ class JAXOrbitLibrary:
     def _integrate_library(self, ic_file, accel_fn, label,
                            theta_rad, phi_rad, psi_rad,
                            ap_finder, n_ap, v_edges,
-                           r_edges_q, th_edges_q, ph_edges_q):
+                           r_edges_q, th_edges_q, ph_edges_q,
+                           psf_sigmas_km=None, psf_weights=None):
         """Integrate one orbit library (tube or box) and return output lists."""
         ics      = read_ic_file(ic_file)
         n_orbits = len(ics['x'])
@@ -241,10 +249,37 @@ class JAXOrbitLibrary:
             for b in range(batch_end - batch_start):
                 pos = positions[b]   # (n_steps, 3)
                 vel = momenta[b]
+                orbit_global_idx = batch_start + b
+
+                # Classify orbit type for correct velocity-sign convention.
+                # Fortran uses orbit-type-dependent vsgn tables that may differ
+                # from psgn for tube orbits.  Box/Stochastic (type 4/5) have
+                # vsgn == psgn; tube orbits need some projections flipped.
+                orbit_type = classify_orbit_type(np.array(pos), np.array(vel))
 
                 sky_xy, los_vel = project_trajectory(
                     pos, vel, theta_j, phi_j, psi_j,
+                    orbit_type=orbit_type,
                 )
+
+                # Apply PSF smearing: adds independent Gaussian offsets to each sky
+                # position, matching Fortran psf_gaussian (random_gauss + psf_sigma_km).
+                # Fortran applies this per projection fold with independent random draws;
+                # we apply it once to all 8*n_steps points (statistically equivalent).
+                if psf_sigmas_km is not None and len(psf_sigmas_km) > 0:
+                    sky_np = np.array(sky_xy)
+                    rng = np.random.default_rng(orbit_global_idx)
+                    if len(psf_sigmas_km) == 1:
+                        noise = rng.standard_normal(sky_np.shape) * psf_sigmas_km[0]
+                    else:
+                        # Mixture-of-Gaussians PSF: sample component per point by weight
+                        w = np.array(psf_weights, dtype=np.float64)
+                        w /= w.sum()
+                        comp = rng.choice(len(psf_sigmas_km), size=sky_np.shape[0], p=w)
+                        sigmas = np.array(psf_sigmas_km)[comp]
+                        noise = rng.standard_normal(sky_np.shape) * sigmas[:, None]
+                    sky_xy = jnp.array(sky_np + noise)
+
                 ap_idx = ap_finder(sky_xy)
                 losvd  = accumulate_losvd(ap_idx, los_vel, v_edges, n_ap)
 
@@ -294,6 +329,8 @@ class JAXOrbitLibrary:
                 theta_rad, phi_rad, psi_rad,
                 ap_finder, n_ap, v_edges,
                 r_edges_q, th_edges_q, ph_edges_q,
+                psf_sigmas_km=ap_params['psf_sigmas_km'],
+                psf_weights=ap_params['psf_weights'],
             )
             n_orbits = len(qgrids)
 
@@ -317,7 +354,12 @@ class JAXOrbitLibrary:
             bzip2_file(qgrid_path)
 
             losvd_path = prefix + '_losvd_hist.dat'
-            write_losvd_hist_file(losvd_path, n_ap, n_vbins, dv, losvds)
+            # Total sample points per orbit = 8 symmetry folds × n_steps trajectory points.
+            # This matches Fortran h_n_stored(ap) = 8 * integrator_points (proj_number=8,
+            # projection_symmetry=1), so projected_masses = fraction of time in each aperture.
+            n_sample = 8 * self.n_steps
+            write_losvd_hist_file(losvd_path, n_ap, n_vbins, dv, losvds,
+                                  n_sample_points_per_orbit=n_sample)
             bzip2_file(losvd_path)
 
             self.logger.info(f'JAXOrbitLibrary [{label}]: wrote '
