@@ -240,8 +240,8 @@ def test_bh_accel_plummer():
 
     ax, ay, az = _bh_accel_jax(jnp.float64(r), jnp.float64(0.0), jnp.float64(0.0),
                                  jnp.float64(m_bh), jnp.float64(a_km))
-    expected = -_G_KM * m_bh / (r**2 + a_km**2)
-    np.testing.assert_allclose(float(ax), expected, rtol=2e-5)
+    expected = -_G_KM * m_bh * r / (r**2 + a_km**2) ** 1.5
+    np.testing.assert_allclose(float(ax), expected, rtol=1e-10)
     assert abs(float(ay)) < 1e-40
     assert abs(float(az)) < 1e-40
 
