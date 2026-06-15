@@ -99,14 +99,26 @@ def write_qgrid_file(path, n_orbits, nr, nth, nph, n_dith,
         ff.write_record(np.frombuffer(b' ', dtype=np.uint8))
 
 
-def write_losvd_hist_file(path, n_ap_total, n_vbins, dv, orbits_losvd):
+def write_losvd_hist_file(path, n_ap_total, n_vbins, dv, orbits_losvd,
+                          n_sample_points_per_orbit=None):
     """Write orblib_losvd_hist.dat in the sparse Fortran binary format.
 
     orbits_losvd : list of (n_ap_total, n_vbins) float64 arrays, one per orbit.
     The format encodes only the non-zero span of each row to save space.
+
+    n_sample_points_per_orbit : int or None
+        Total number of trajectory sample points projected per orbit (including
+        points that miss all apertures). This is the denominator used by Fortran:
+        Fortran's h_n_stored(ap) accumulates the TOTAL projected count (not just
+        the per-aperture count), then normalises all aperture rows by this same
+        scalar. If None, falls back to losvd.sum() (hits only), which gives the
+        correct relative shape but a slightly different absolute scale.
     """
     n_vhalf = n_vbins // 2
-    k = n_vhalf + 1   # centre index (1-based offset used by Fortran)
+    # Fortran writer uses 1-based k = n_vhalf+1 because its array is 1-indexed.
+    # Reader uses nv0 = (bins-1)//2 = n_vhalf (0-based). Our array is 0-based,
+    # so we must also use k = n_vhalf to match the reader's nv0.
+    k = n_vhalf   # 0-based centre index
 
     with FortranFile(path, 'w') as ff:
         # Header: mixed record — h_nconstr (int32), nvcube (int32), dvcube (float64)
@@ -118,10 +130,18 @@ def write_losvd_hist_file(path, n_ap_total, n_vbins, dv, orbits_losvd):
 
         for losvd in orbits_losvd:
             losvd = np.asarray(losvd, dtype=np.float64)
-            # Normalise each row to sum to 1 (or leave zero rows as zero)
-            row_sums = losvd.sum(axis=1, keepdims=True)
-            row_sums = np.where(row_sums == 0, 1.0, row_sums)
-            losvd_norm = losvd / row_sums
+            # Normalise ALL aperture rows by the SAME denominator, matching Fortran:
+            #   h_n_stored(ap) += tot  (tot = total projected points, same for all aps)
+            #   histogram *= 1.0 / h_n_stored(ap)  → same scalar for every row
+            # So projected_masses[orbit, ap] = fraction of time orbit spends in ap.
+            if n_sample_points_per_orbit is not None:
+                total_counts = float(n_sample_points_per_orbit)
+            else:
+                total_counts = float(losvd.sum())
+            if total_counts > 0:
+                losvd_norm = losvd / total_counts
+            else:
+                losvd_norm = losvd
 
             for ap in range(n_ap_total):
                 row = losvd_norm[ap]

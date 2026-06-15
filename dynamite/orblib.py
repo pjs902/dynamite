@@ -226,6 +226,9 @@ class LegacyOrbitLibrary(OrbitLibrary):
         text += f"{settngs['nI2']}\n"
         text += f"{settngs['nI3']}\n"
         text += f"{settngs['dithering']}\n"
+        text += f"{settngs['quad_nr']}\n"
+        text += f"{settngs['quad_nth']}\n"
+        text += f"{settngs['quad_nph']}\n"
         text += f"{dm_specs}\n"
         text += f"{dm_par_vals}\n"
         if self.system.is_bar_disk_system():
@@ -543,20 +546,25 @@ class LegacyOrbitLibrary(OrbitLibrary):
         if use_jax:
             from dynamite.jax_orblib import JAXOrbitLibrary
             model = self.config.all_models.get_model_from_parset(self.parset)
+            mp = self.config.settings.multiprocessing_settings
+            n_steps = mp.get('jax_n_steps', 2000)
             jax_lib = JAXOrbitLibrary(
                 config=self.config,
                 model=model,
-                n_periods=self.config.settings.multiprocessing_settings.get(
-                    'jax_n_periods', 200
-                ),
-                n_steps=self.config.settings.multiprocessing_settings.get(
-                    'jax_n_steps', 2000
-                ),
-                batch_size=self.config.settings.multiprocessing_settings.get(
-                    'jax_batch_size', 100
-                ),
+                n_periods=mp.get('jax_n_periods', 200),
+                n_steps=n_steps,
+                batch_size=mp.get('jax_batch_size', 100),
+                # Box orbits use adaptive DOP853; n_steps_adaptive controls output
+                # snapshot count; must match Fortran `sampling` for correct LOSVD
+                # normalisation. Default: same as n_steps (matches jax_n_steps).
+                n_steps_adaptive=mp.get('jax_n_steps_adaptive', None),
+                adaptive_max_steps=mp.get('jax_adaptive_max_steps', 512 * 1024),
+                adaptive_rtol=mp.get('jax_adaptive_rtol', 1e-8),
+                adaptive_atol=mp.get('jax_adaptive_atol', 1e-10),
             )
             jax_lib.run()
+            import pathlib
+            pathlib.Path(self.mod_dir + 'datfil/tube_box_done').touch()
             return
 
         # move to model directory
@@ -1334,6 +1342,9 @@ class LegacyOrbitLibrary(OrbitLibrary):
         else:  # note: pops cannot share apertures with 2d histogram kins
             proj_mass = [np.sum(hist.y, axis=1) for hist in self.vel_histograms]
             self.pops_projected_masses = proj_mass
+
+    # Alias used by benchmark and external callers
+    read_losvd_histograms = read_vel_histograms
 
     def read_orbit_intrinsic_moments(self, cache=True):
         """Read the intrinsic moments of the orbit library.

@@ -640,8 +640,7 @@ class NNLS(WeightSolver):
                                                          nocalc=True)[1]
         self.intrinsic_mass_error = self.settings['lum_intr_rel_err']
         # projected
-        projected_masses = mge.get_projected_masses_from_file(self.direc_no_ml)
-        self.projected_masses = projected_masses
+        self.projected_masses = mge.get_projected_masses(parallel=False)
         self.projected_mass_error = self.settings['sb_proj_rel_err']
         # total mass constraint
         self.total_mass = np.sum(self.intrinsic_masses)

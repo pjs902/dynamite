@@ -30,7 +30,7 @@ system_components:
                 LaTeX: "$\\log(M_\\mathrm{BH}/M_\\odot)$"
             a: # scale length
                 fixed: True
-                value: 1.e-3  # dot required, renders as str '1e-3' otherwise
+                value: 0.1  # dot required, renders as str '1e-3' otherwise
                 LaTeX: "$a_\\mathrm{BH}$"
         type: "Plummer" # class name
         include: True
@@ -146,7 +146,7 @@ weight_solver_settings:
     GH_sys_err: '0.0 0.0 0.0 0.0 0.3 0.3 0.6 0.6'
     lum_intr_rel_err: 0.01
     sb_proj_rel_err: 0.02
-    nnls_solver: 1
+    nnls_solver: scipy
     reattempt_failures: True
 
 parameter_space_settings:
@@ -174,7 +174,7 @@ multiprocessing_settings:
     ncpus: 1 # integer or 'all_available'
     use_jax_orblib: false        # set true to use JAX orbit integration
     jax_n_periods: 200
-    jax_n_steps: 2000
+    jax_n_steps: 50000
     jax_batch_size: 100
 
 # end

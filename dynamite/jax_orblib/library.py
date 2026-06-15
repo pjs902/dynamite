@@ -12,7 +12,7 @@ from dynamite.jax_orblib.io import (
 from dynamite.jax_orblib.potential import (
     get_mge_acceleration_params, get_dm_bh_params, build_accel_grid, make_accel_fn,
 )
-from dynamite.jax_orblib.integrator import integrate_orbit_batch
+from dynamite.jax_orblib.integrator import integrate_orbit_batch, integrate_orbit_batch_adaptive
 from dynamite.jax_orblib.accumulator import (
     project_trajectory, make_aperture_finder,
     accumulate_losvd, accumulate_qgrid, classify_orbit_type,
@@ -36,12 +36,23 @@ class JAXOrbitLibrary:
     """
 
     def __init__(self, config, model, n_periods=200, n_steps=2000, batch_size=100,
+                 n_steps_adaptive=None, adaptive_max_steps=512 * 1024,
+                 adaptive_rtol=1e-8, adaptive_atol=1e-10,
                  qgrid_nr=10, qgrid_nth=6, qgrid_nph=6):
         self.logger     = logging.getLogger(f'{__name__}.{self.__class__.__name__}')
         self.config     = config
         self.model      = model
         self.n_periods  = n_periods
         self.n_steps    = n_steps
+        # For box orbits: adaptive DOP853 vmap.  n_steps_adaptive controls output
+        # snapshot count; must match Fortran's `sampling` value for correct LOSVD
+        # normalisation (n_sample = 8 × n_steps_adaptive is the denominator).
+        # adaptive_max_steps is the internal diffrax step budget per orbit.
+        self.n_steps_adaptive   = n_steps_adaptive if n_steps_adaptive is not None \
+                                  else n_steps
+        self.adaptive_max_steps = adaptive_max_steps
+        self.adaptive_rtol      = adaptive_rtol
+        self.adaptive_atol      = adaptive_atol
         self.batch_size = batch_size
         self.qgrid_nr   = qgrid_nr
         self.qgrid_nth  = qgrid_nth
@@ -210,10 +221,21 @@ class JAXOrbitLibrary:
                            theta_rad, phi_rad, psi_rad,
                            ap_finder, n_ap, v_edges,
                            r_edges_q, th_edges_q, ph_edges_q,
-                           psf_sigmas_km=None, psf_weights=None):
-        """Integrate one orbit library (tube or box) and return output lists."""
+                           psf_sigmas_km=None, psf_weights=None,
+                           adaptive=False):
+        """Integrate one orbit library (tube or box) and return output lists.
+
+        Parameters
+        ----------
+        adaptive : bool
+            If True, use adaptive Dopri8 vmap (``integrate_orbit_batch_adaptive``)
+            with ``self.n_steps_adaptive`` output snapshots.  Set for box orbits
+            whose pericentre crossing time is << fixed Yoshida4 step size.
+            If False (default), use fixed-step Yoshida4 vmap.
+        """
         ics      = read_ic_file(ic_file)
         n_orbits = len(ics['x'])
+        n_steps  = self.n_steps_adaptive if adaptive else self.n_steps
 
         theta_j = jnp.float64(theta_rad)
         phi_j   = jnp.float64(phi_rad)
@@ -224,8 +246,10 @@ class JAXOrbitLibrary:
 
         for batch_start in range(0, n_orbits, self.batch_size):
             batch_end = min(batch_start + self.batch_size, n_orbits)
-            self.logger.info(f'JAXOrbitLibrary [{label}]: orbits '
-                             f'{batch_start}–{batch_end}/{n_orbits}')
+            self.logger.info(
+                f'JAXOrbitLibrary [{label}] {"(adaptive)" if adaptive else "(Yoshida4)"}: '
+                f'orbits {batch_start}–{batch_end}/{n_orbits}'
+            )
 
             sl = slice(batch_start, batch_end)
             q0s = jnp.array(
@@ -238,12 +262,24 @@ class JAXOrbitLibrary:
             )
             tcirc = jnp.array(ics['tcirc'][sl], dtype=jnp.float64)
 
-            positions, momenta = integrate_orbit_batch(
-                q0s, p0s, tcirc,
-                n_periods=self.n_periods,
-                n_steps=self.n_steps,
-                accel_fn=accel_fn,
-            )
+            if adaptive:
+                positions, momenta = integrate_orbit_batch_adaptive(
+                    q0s, p0s, tcirc,
+                    n_periods=self.n_periods,
+                    n_steps=n_steps,
+                    accel_fn=accel_fn,
+                    rtol=self.adaptive_rtol,
+                    atol=self.adaptive_atol,
+                    max_steps=self.adaptive_max_steps,
+                    use_dop853=True,  # DOP853 matches Fortran Butcher tableau
+                )
+            else:
+                positions, momenta = integrate_orbit_batch(
+                    q0s, p0s, tcirc,
+                    n_periods=self.n_periods,
+                    n_steps=n_steps,
+                    accel_fn=accel_fn,
+                )
             # positions: (batch, n_steps, 3)
 
             for b in range(batch_end - batch_start):
@@ -319,11 +355,16 @@ class JAXOrbitLibrary:
         th_edges_q = jnp.array(qth_edges, dtype=jnp.float64)
         ph_edges_q = jnp.array(qph_edges, dtype=jnp.float64)
 
-        for label, ic_file, prefix in [
-            ('tube', self.datfil + 'begin.dat',    self.datfil + 'orblib'),
-            ('box',  self.datfil + 'beginbox.dat', self.datfil + 'orblibbox'),
+        # Both tube and box orbits use adaptive DOP853, matching Fortran.
+        # Yoshida4 fixed-step fails for eccentric tube orbits near a massive BH
+        # because dt=tcirc/250 can't resolve fast pericentre passages.
+        for label, ic_file, prefix, use_adaptive in [
+            ('tube', self.datfil + 'begin.dat',    self.datfil + 'orblib',    True),
+            ('box',  self.datfil + 'beginbox.dat', self.datfil + 'orblibbox', True),
         ]:
-            self.logger.info(f'JAXOrbitLibrary: integrating {label} orbits...')
+            self.logger.info(
+                f'JAXOrbitLibrary: integrating {label} orbits (adaptive DOP853)...'
+            )
             qgrids, losvds, ics = self._integrate_library(
                 ic_file, accel_fn, label,
                 theta_rad, phi_rad, psi_rad,
@@ -331,6 +372,7 @@ class JAXOrbitLibrary:
                 r_edges_q, th_edges_q, ph_edges_q,
                 psf_sigmas_km=ap_params['psf_sigmas_km'],
                 psf_weights=ap_params['psf_weights'],
+                adaptive=use_adaptive,
             )
             n_orbits = len(qgrids)
 
@@ -354,10 +396,10 @@ class JAXOrbitLibrary:
             bzip2_file(qgrid_path)
 
             losvd_path = prefix + '_losvd_hist.dat'
-            # Total sample points per orbit = 8 symmetry folds × n_steps trajectory points.
-            # This matches Fortran h_n_stored(ap) = 8 * integrator_points (proj_number=8,
-            # projection_symmetry=1), so projected_masses = fraction of time in each aperture.
-            n_sample = 8 * self.n_steps
+            # n_sample = 8 × n_steps_adaptive matches Fortran's h_n_stored denominator
+            # (proj_number=8, projection_symmetry=1, sampling=50000).
+            n_steps_used = self.n_steps_adaptive if use_adaptive else self.n_steps
+            n_sample = 8 * n_steps_used
             write_losvd_hist_file(losvd_path, n_ap, n_vbins, dv, losvds,
                                   n_sample_points_per_orbit=n_sample)
             bzip2_file(losvd_path)

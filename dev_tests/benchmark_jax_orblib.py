@@ -17,12 +17,15 @@ Requirements
     pip install "jax[cpu]>=0.4.25"
 """
 import argparse
+import logging
 import os
+import platform
 import shutil
 import sys
 import tempfile
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 
 import matplotlib
@@ -36,6 +39,44 @@ HERE = Path(__file__).parent.resolve()
 os.chdir(HERE)
 
 import dynamite as dyn
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Logging setup
+# ══════════════════════════════════════════════════════════════════════════════
+
+def _setup_logging(log_dir=None):
+    """Configure logging to both console (INFO) and a timestamped file (DEBUG)."""
+    logger = logging.getLogger('benchmark')
+    logger.setLevel(logging.DEBUG)
+    logger.handlers.clear()
+
+    fmt = logging.Formatter(
+        '%(asctime)s  %(levelname)-7s  %(message)s',
+        datefmt='%Y-%m-%d %H:%M:%S',
+    )
+
+    # Console handler — INFO level
+    ch = logging.StreamHandler(sys.stdout)
+    ch.setLevel(logging.INFO)
+    ch.setFormatter(fmt)
+    logger.addHandler(ch)
+
+    # File handler — DEBUG level
+    if log_dir is None:
+        log_dir = HERE
+    ts = datetime.now().strftime('%Y%m%d_%H%M%S')
+    log_path = Path(log_dir) / f'benchmark_{ts}.log'
+    fh = logging.FileHandler(log_path, mode='w')
+    fh.setLevel(logging.DEBUG)
+    fh.setFormatter(fmt)
+    logger.addHandler(fh)
+
+    logger.info(f'Logging to {log_path}')
+    return logger
+
+
+log = None  # populated in main()
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -92,36 +133,61 @@ def run_pipeline(config_path, use_jax, label):
         intr_masses : ndarray — intrinsic_masses for the first model's orblib
         jax_compile_s : float — JAX JIT compile time (first batch), or 0 for Fortran
     """
-    print(f'\n{"═"*60}')
-    print(f'  Running: {label}')
-    print(f'{"═"*60}')
+    log.info(f'═' * 60)
+    log.info(f'  Starting: {label}')
+    log.info(f'═' * 60)
 
+    # ── Stage 1: Load configuration ──────────────────────────────────────
+    t_cfg = time.perf_counter()
     c = dyn.config_reader.Configuration(
         str(config_path),
         reset_logging=False,
         reset_existing_output=True,
     )
     c.settings.multiprocessing_settings['use_jax_orblib'] = use_jax
+    dt_cfg = time.perf_counter() - t_cfg
+    log.info(f'  [{label}] Config loaded in {dt_cfg:.1f}s')
+    log.debug(f'  [{label}] orblib_settings: nE={c.settings.orblib_settings["nE"]} '
+              f'nI2={c.settings.orblib_settings["nI2"]} '
+              f'nI3={c.settings.orblib_settings["nI3"]} '
+              f'dithering={c.settings.orblib_settings["dithering"]}')
+    log.debug(f'  [{label}] orbital_periods={c.settings.orblib_settings["orbital_periods"]} '
+              f'sampling={c.settings.orblib_settings["sampling"]}')
+    log.debug(f'  [{label}] use_jax_orblib={use_jax}')
 
     jax_compile_s = 0.0
 
+    # ── Stage 2: Run ModelIterator (orbit integration + weight solving) ──
+    log.info(f'  [{label}] Starting ModelIterator (orbit integration + weight solving)...')
     with PeakMemoryTracker() as mem:
         t0 = time.perf_counter()
-
-        if use_jax:
-            # Warm up JAX JIT on the first model before timing the full run
-            print('  [JAX] Compiling JIT kernels on first orbit batch...')
-            t_compile = time.perf_counter()
-            _warmup_jax(c)
-            jax_compile_s = time.perf_counter() - t_compile
-            print(f'  [JAX] JIT compile: {jax_compile_s:.1f}s')
-
         smi = dyn.model_iterator.ModelIterator(c)
         wall_s = time.perf_counter() - t0
 
-    peak_gb = mem.peak_gb
+    if use_jax:
+        log.info(f'  [{label}] Note: wall time includes JIT compile on first orbit batch.')
 
-    # Collect LOSVD histograms and intrinsic masses for the first model
+    peak_gb = mem.peak_gb
+    log.info(f'  [{label}] ModelIterator finished in {wall_s:.1f}s ({wall_s/60:.2f} min)')
+    log.info(f'  [{label}] Peak RSS: {peak_gb:.2f} GB')
+
+    # ── Stage 3: Log all_models table ────────────────────────────────────
+    tbl = c.all_models.table
+    log.info(f'  [{label}] all_models table has {len(tbl)} rows')
+    chi2_cols = [col for col in tbl.colnames if 'chi2' in col.lower()]
+    for col in chi2_cols:
+        vals = np.array(tbl[col], dtype=float)
+        finite = vals[np.isfinite(vals)]
+        if len(finite) > 0:
+            log.info(f'    {col}: min={finite.min():.4f}  mean={finite.mean():.4f}  '
+                     f'max={finite.max():.4f}  n_finite={len(finite)}/{len(vals)}')
+    log.debug(f'  [{label}] Column names: {tbl.colnames}')
+    for i, row in enumerate(tbl):
+        log.debug(f'    model {i}: orblib_done={row["orblib_done"]}  '
+                  f'weights_done={row["weights_done"]}  all_done={row["all_done"]}')
+
+    # ── Stage 4: Read LOSVD histograms from first model ──────────────────
+    log.info(f'  [{label}] Reading LOSVD histograms for model 0...')
     model0    = c.all_models.get_model_from_row(0)
     orblib0   = model0.get_orblib()
     vel_hists   = None
@@ -130,14 +196,19 @@ def run_pipeline(config_path, use_jax, label):
         orblib0.read_losvd_histograms()
         vel_hists   = orblib0.vel_histograms
         intr_masses = orblib0.intrinsic_masses
+        if vel_hists is not None:
+            for i, h in enumerate(vel_hists):
+                log.info(f'    kin set {i}: LOSVD shape={h.y.shape}  '
+                         f'sum={h.y.sum():.4f}  max={h.y.max():.6f}  '
+                         f'nonzero={(h.y > 0).sum()}')
+        if intr_masses is not None:
+            log.info(f'    intrinsic_masses shape={intr_masses.shape}  '
+                     f'sum={intr_masses.sum():.4f}')
     except Exception as e:
-        print(f'  WARNING: could not read orbit library post-run: {e}')
+        log.warning(f'  [{label}] Could not read orbit library post-run: {e}',
+                    exc_info=True)
 
-    print(f'\n  Wall time : {wall_s:.1f}s  ({wall_s/60:.2f} min)')
-    print(f'  Peak RSS  : {peak_gb:.2f} GB')
-    if use_jax:
-        print(f'  JIT cost  : {jax_compile_s:.1f}s  '
-              f'({100*jax_compile_s/wall_s:.0f}% of wall time)')
+    log.info(f'  [{label}] DONE — Wall: {wall_s:.1f}s  Peak RSS: {peak_gb:.2f} GB')
 
     return {
         'wall_s':        wall_s,
@@ -172,58 +243,64 @@ def _warmup_jax(config):
 
 def compare_chi2(fort, jax_r):
     """Compare chi2 values from the AllModels tables."""
-    print(f'\n{"─"*60}')
-    print('  chi2 comparison (all models)')
-    print(f'{"─"*60}')
+    log.info(f'─' * 60)
+    log.info('  chi2 comparison (all models)')
+    log.info(f'─' * 60)
 
     t_f = fort['chi2_table']
     t_j = jax_r['chi2_table']
 
     chi2_cols = [c for c in t_f.colnames if 'chi2' in c.lower()]
     if not chi2_cols:
-        print('  No chi2 columns found in model table.')
+        log.warning('  No chi2 columns found in model table.')
         return True
 
     all_ok = True
     for col in chi2_cols:
         if col not in t_j.colnames:
+            log.debug(f'  {col}: not present in JAX table, skipping')
             continue
         f_vals = np.array(t_f[col], dtype=float)
         j_vals = np.array(t_j[col], dtype=float)
         mask = np.isfinite(f_vals) & np.isfinite(j_vals)
         if not mask.any():
-            print(f'  {col}: no finite values to compare')
+            log.warning(f'  {col}: no finite values to compare')
             continue
         rel = np.abs(f_vals[mask] - j_vals[mask]) / (np.abs(f_vals[mask]) + 1e-10)
         status = '✓' if rel.max() < 0.10 else '✗'
         all_ok &= (rel.max() < 0.10)
-        print(f'  {status} {col}: Fortran mean={np.nanmean(f_vals):.4f}  '
-              f'JAX mean={np.nanmean(j_vals):.4f}  '
-              f'max rel diff={rel.max():.4f}')
+        log.info(f'  {status} {col}: Fortran mean={np.nanmean(f_vals):.4f}  '
+                 f'JAX mean={np.nanmean(j_vals):.4f}  '
+                 f'max rel diff={rel.max():.4f}')
+        # Per-model breakdown in debug
+        for i in range(len(f_vals[mask])):
+            log.debug(f'    model {i}: Fortran={f_vals[mask][i]:.4f}  '
+                      f'JAX={j_vals[mask][i]:.4f}  '
+                      f'rel_diff={rel[i]:.4f}')
 
     return all_ok
 
 
 def compare_losvds(fort, jax_r):
     """Compare per-orbit, per-aperture LOSVD histograms."""
-    print(f'\n{"─"*60}')
-    print('  LOSVD histogram comparison')
-    print(f'{"─"*60}')
+    log.info(f'─' * 60)
+    log.info('  LOSVD histogram comparison')
+    log.info(f'─' * 60)
 
     if fort['vel_hists'] is None or jax_r['vel_hists'] is None:
-        print('  SKIP: vel_histograms not available (orbit library not readable)')
+        log.warning('  SKIP: vel_histograms not available (orbit library not readable)')
         return True
 
     all_ok = True
     for i, (h_f, h_j) in enumerate(
         zip(fort['vel_hists'], jax_r['vel_hists'])
     ):
-        print(f'\n  Kinematic set {i}:')
-        print(f'    Fortran shape: {h_f.y.shape}')
-        print(f'    JAX     shape: {h_j.y.shape}')
+        log.info(f'  Kinematic set {i}:')
+        log.info(f'    Fortran shape: {h_f.y.shape}')
+        log.info(f'    JAX     shape: {h_j.y.shape}')
 
         if h_f.y.shape != h_j.y.shape:
-            print('    ✗ SHAPE MISMATCH — binary writer or reader bug')
+            log.error('    ✗ SHAPE MISMATCH — binary writer or reader bug')
             all_ok = False
             continue
 
@@ -231,13 +308,27 @@ def compare_losvds(fort, jax_r):
         ax = -1
         f_sums = h_f.y.sum(axis=ax if h_f.y.ndim > 2 else -1)
         j_sums = h_j.y.sum(axis=ax if h_j.y.ndim > 2 else -1)
-        print(f'    LOSVD sum  Fortran: mean={f_sums.mean():.4f}  '
-              f'std={f_sums.std():.4f}')
-        print(f'    LOSVD sum  JAX    : mean={j_sums.mean():.4f}  '
-              f'std={j_sums.std():.4f}')
+        log.info(f'    LOSVD sum  Fortran: mean={f_sums.mean():.4f}  '
+                 f'std={f_sums.std():.4f}')
+        log.info(f'    LOSVD sum  JAX    : mean={j_sums.mean():.4f}  '
+                 f'std={j_sums.std():.4f}')
+
+        # Per-orbit projected mass comparison
+        f_pm = h_f.y.sum(axis=-1).sum(axis=-1) if h_f.y.ndim > 2 else h_f.y.sum(axis=-1)
+        j_pm = h_j.y.sum(axis=-1).sum(axis=-1) if h_j.y.ndim > 2 else h_j.y.sum(axis=-1)
+        log.info(f'    Projected mass  Fortran: mean={f_pm.mean():.6f}  '
+                 f'max={f_pm.max():.6f}  nonzero={(f_pm > 1e-10).sum()}')
+        log.info(f'    Projected mass  JAX    : mean={j_pm.mean():.6f}  '
+                 f'max={j_pm.max():.6f}  nonzero={(j_pm > 1e-10).sum()}')
+        valid_pm = (f_pm > 1e-6) & (j_pm > 1e-6)
+        if valid_pm.any():
+            pm_ratio = j_pm[valid_pm] / f_pm[valid_pm]
+            log.info(f'    PM ratio JAX/Fort: mean={pm_ratio.mean():.4f}  '
+                     f'min={pm_ratio.min():.4f}  max={pm_ratio.max():.4f}')
 
         # Per-aperture orbit-weight correlation
         n_ap = h_f.y.shape[1] if h_f.y.ndim > 2 else h_f.y.shape[1]
+        all_corrs = []
         low_corr = []
         for ap in range(n_ap):
             f_ap = h_f.y[:, ap].ravel()
@@ -246,89 +337,99 @@ def compare_losvds(fort, jax_r):
                 continue
             if f_ap.std() < 1e-12 or j_ap.std() < 1e-12:
                 low_corr.append((ap, 0.0))
+                all_corrs.append(0.0)
                 continue
             corr = float(np.corrcoef(f_ap, j_ap)[0, 1])
+            all_corrs.append(corr)
             if corr < 0.85:
                 low_corr.append((ap, corr))
 
+        if all_corrs:
+            corr_arr = np.array(all_corrs)
+            log.info(f'    Aperture corr stats: mean={corr_arr.mean():.3f}  '
+                     f'median={np.median(corr_arr):.3f}  '
+                     f'min={corr_arr.min():.3f}  >0.9: {(corr_arr > 0.9).sum()}/{len(corr_arr)}')
+
         if low_corr:
-            print(f'    ✗ {len(low_corr)}/{n_ap} apertures with orbit-weight '
-                  f'correlation < 0.85:')
-            for ap, c in low_corr[:5]:
-                print(f'      aperture {ap}: corr={c:.3f}')
+            log.warning(f'    ✗ {len(low_corr)}/{n_ap} apertures with orbit-weight '
+                        f'correlation < 0.85:')
+            for ap, c in low_corr[:10]:
+                log.warning(f'      aperture {ap}: corr={c:.3f}')
             all_ok = False
         else:
-            print(f'    ✓ All {n_ap} apertures: orbit-weight correlation ≥ 0.85')
+            log.info(f'    ✓ All {n_ap} apertures: orbit-weight correlation ≥ 0.85')
 
     return all_ok
 
 
 def compare_intrinsic_masses(fort, jax_r):
     """Compare intrinsic density grids (qgrid channel 0)."""
-    print(f'\n{"─"*60}')
-    print('  Intrinsic mass grid comparison')
-    print(f'{"─"*60}')
+    log.info(f'─' * 60)
+    log.info('  Intrinsic mass grid comparison')
+    log.info(f'─' * 60)
 
     f_m = fort['intr_masses']
     j_m = jax_r['intr_masses']
 
     if f_m is None or j_m is None:
-        print('  SKIP: intrinsic_masses not available')
+        log.warning('  SKIP: intrinsic_masses not available')
         return True
 
+    log.info(f'  Fortran shape: {f_m.shape}  sum={f_m.sum():.4f}  '
+             f'max={f_m.max():.6f}  nonzero={(f_m > 0).sum()}')
+    log.info(f'  JAX     shape: {j_m.shape}  sum={j_m.sum():.4f}  '
+             f'max={j_m.max():.6f}  nonzero={(j_m > 0).sum()}')
+
     if f_m.shape != j_m.shape:
-        print(f'  ✗ Shape mismatch: Fortran {f_m.shape} vs JAX {j_m.shape}')
+        log.error(f'  ✗ Shape mismatch: Fortran {f_m.shape} vs JAX {j_m.shape}')
         return False
 
     rel = np.abs(f_m - j_m) / (np.abs(f_m) + 1e-10)
     ok = rel.max() < 0.20
     status = '✓' if ok else '✗'
-    print(f'  {status} Relative diff: mean={rel.mean():.4f}  '
-          f'max={rel.max():.4f}  (threshold 20%)')
+    log.info(f'  {status} Relative diff: mean={rel.mean():.4f}  '
+             f'max={rel.max():.4f}  (threshold 20%)')
     return ok
 
 
 def print_summary(fort, jax_r, chi2_ok, losvd_ok, mass_ok):
     """Print the final benchmark summary table."""
-    print(f'\n{"═"*60}')
-    print('  BENCHMARK SUMMARY')
-    print(f'{"═"*60}')
+    log.info(f'═' * 60)
+    log.info('  BENCHMARK SUMMARY')
+    log.info(f'═' * 60)
 
     f_wall = fort['wall_s']
     j_wall = jax_r['wall_s']
     j_net  = j_wall - jax_r['jax_compile_s']   # wall minus compile
 
-    print(f'\n  {"Metric":<30} {"Fortran":>12} {"JAX":>12} {"Speedup":>10}')
-    print(f'  {"─"*30} {"─"*12} {"─"*12} {"─"*10}')
-    print(f'  {"Wall time (s)":<30} {f_wall:>12.1f} {j_wall:>12.1f} '
-          f'{f_wall/j_wall:>9.1f}×')
-    print(f'  {"  incl. JIT compile (s)":<30} {"":>12} '
-          f'{jax_r["jax_compile_s"]:>12.1f}')
-    print(f'  {"Wall time excl. compile (s)":<30} {f_wall:>12.1f} '
-          f'{j_net:>12.1f} {f_wall/max(j_net,0.01):>9.1f}×')
-    print(f'  {"Peak RAM (GB)":<30} {fort["peak_gb"]:>12.2f} '
-          f'{jax_r["peak_gb"]:>12.2f} '
-          f'{fort["peak_gb"]/max(jax_r["peak_gb"],0.001):>9.1f}×')
+    log.info(f'  {"Metric":<30} {"Fortran":>12} {"JAX":>12} {"Speedup":>10}')
+    log.info(f'  {"─"*30} {"─"*12} {"─"*12} {"─"*10}')
+    log.info(f'  {"Wall time (s)":<30} {f_wall:>12.1f} {j_wall:>12.1f} '
+             f'{f_wall/j_wall:>9.1f}×')
+    log.info(f'  {"  (JAX incl. JIT compile)":<30}')
+    log.info(f'  {"Peak RAM (GB)":<30} {fort["peak_gb"]:>12.2f} '
+             f'{jax_r["peak_gb"]:>12.2f} '
+             f'{fort["peak_gb"]/max(jax_r["peak_gb"],0.001):>9.1f}×')
 
-    print(f'\n  {"Correctness check":<40} {"Result":>10}')
-    print(f'  {"─"*40} {"─"*10}')
-    print(f'  {"chi2 values (max rel diff < 10%)":<40} '
-          f'{"PASS ✓" if chi2_ok else "FAIL ✗":>10}')
-    print(f'  {"LOSVD orbit-weight corr ≥ 0.85":<40} '
-          f'{"PASS ✓" if losvd_ok else "FAIL ✗":>10}')
-    print(f'  {"Intrinsic mass grid (max diff < 20%)":<40} '
-          f'{"PASS ✓" if mass_ok else "FAIL ✗":>10}')
+    log.info(f'  {"Correctness check":<40} {"Result":>10}')
+    log.info(f'  {"─"*40} {"─"*10}')
+    log.info(f'  {"chi2 values (max rel diff < 10%)":<40} '
+             f'{"PASS ✓" if chi2_ok else "FAIL ✗":>10}')
+    log.info(f'  {"LOSVD orbit-weight corr ≥ 0.85":<40} '
+             f'{"PASS ✓" if losvd_ok else "FAIL ✗":>10}')
+    log.info(f'  {"Intrinsic mass grid (max diff < 20%)":<40} '
+             f'{"PASS ✓" if mass_ok else "FAIL ✗":>10}')
 
     overall = chi2_ok and losvd_ok and mass_ok
-    print(f'\n  Overall: {"PASS ✓  JAX output is compatible with Fortran." if overall else "FAIL ✗  See comparison details above."}')
+    log.info(f'  Overall: {"PASS ✓  JAX output is compatible with Fortran." if overall else "FAIL ✗  See comparison details above."}')
 
     if not overall:
-        print('\n  Debugging checklist:')
-        print('  1. Shape mismatch  → check binary writer transpose (io.py)')
-        print('  2. Wrong mass sum  → normalisation bug in accumulate_losvd')
-        print('  3. Vel offset      → rotation matrix sign convention (accumulator.py)')
-        print('  4. Low corr        → aperture assignment (find_apertures_box)')
-        print('  5. Energy drift    → increase jax_n_steps in config')
+        log.info('  Debugging checklist:')
+        log.info('  1. Shape mismatch  → check binary writer transpose (io.py)')
+        log.info('  2. Wrong mass sum  → normalisation bug in accumulate_losvd')
+        log.info('  3. Vel offset      → rotation matrix sign convention (accumulator.py)')
+        log.info('  4. Low corr        → aperture assignment (find_apertures_box)')
+        log.info('  5. Energy drift    → increase jax_n_steps in config')
 
     return overall
 
@@ -338,6 +439,8 @@ def print_summary(fort, jax_r, chi2_ok, losvd_ok, mass_ok):
 # ══════════════════════════════════════════════════════════════════════════════
 
 def main():
+    global log
+
     parser = argparse.ArgumentParser(
         description='Benchmark Fortran vs JAX orbit integration on the test model.'
     )
@@ -362,8 +465,28 @@ def main():
         print('ERROR: psutil is required.  pip install psutil')
         sys.exit(1)
 
-    print(f'DYNAMITE {dyn.__version__} at {dyn.__path__[0]}')
-    print(f'Config: {config_path}')
+    log = _setup_logging()
+
+    # ── System info ───────────────────────────────────────────────────────
+    log.info(f'DYNAMITE {dyn.__version__} at {dyn.__path__[0]}')
+    log.info(f'Config: {config_path}')
+    log.info(f'Python: {sys.version}')
+    log.info(f'Platform: {platform.platform()}')
+    log.info(f'CPU count: {os.cpu_count()}')
+    log.info(f'Total RAM: {psutil.virtual_memory().total / 1024**3:.1f} GB')
+    try:
+        import jax
+        log.info(f'JAX version: {jax.__version__}')
+        log.info(f'JAX devices: {jax.devices()}')
+    except ImportError:
+        log.info('JAX: not installed')
+    try:
+        import diffrax
+        log.info(f'diffrax version: {diffrax.__version__}')
+    except (ImportError, AttributeError):
+        pass
+    log.info(f'NumPy version: {np.__version__}')
+    log.info(f'Start time: {datetime.now().isoformat()}')
 
     # ── Fortran run ───────────────────────────────────────────────────────────
     if args.skip_fortran:
