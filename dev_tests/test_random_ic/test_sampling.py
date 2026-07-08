@@ -95,3 +95,51 @@ def test_kappa_none_omits_kappa_kwarg(monkeypatch):
                                  box_fraction=0.0, beta=0.0,
                                  random_seed=1)
     assert 'kappa' not in spy.captured_kwargs
+
+
+def test_make_box_seeds_zero_velocity_same_direction_matching_energy():
+    """Regression test for the box-orbit seeding fix (Task 8 real
+    end-to-end validation found box_fraction=1.0 forcing vy=0 does NOT
+    guarantee L=0, and produced zero actually-box-classified orbits
+    after real Fortran integration). The correct recipe launches each
+    box orbit from rest at the turning point of its paired tube orbit's
+    energy, along the tube orbit's own direction -- this test checks all
+    three properties directly against a real agama.Potential."""
+    from dynamite.random_ic import (sample_seed_points, make_box_seeds,
+                                    compute_orbit_energy)
+    density, potential = _test_density_and_potential()
+    tube_seeds = sample_seed_points(density, potential, n_bundles=50,
+                                    box_fraction=0.0, beta=0.0,
+                                    random_seed=42)
+    box_seeds = make_box_seeds(tube_seeds, potential)
+
+    # (a) velocities are exactly zero
+    for key in ('vx', 'vy', 'vz'):
+        assert np.all(box_seeds[key] == 0.0)
+    assert np.all(box_seeds['is_box'])
+
+    # (b) box positions lie along the same direction as the tube seeds
+    tube_pos = np.stack([tube_seeds['x'], tube_seeds['y'],
+                         tube_seeds['z']], axis=1)
+    box_pos = np.stack([box_seeds['x'], box_seeds['y'],
+                        box_seeds['z']], axis=1)
+    tube_dir = tube_pos / np.linalg.norm(tube_pos, axis=1, keepdims=True)
+    box_dir = box_pos / np.linalg.norm(box_pos, axis=1, keepdims=True)
+    np.testing.assert_allclose(box_dir, tube_dir, atol=1e-8)
+
+    # (c) potential energy at the box position (v=0) equals the tube
+    # seed's total energy (position + kinetic), to reasonable precision
+    tube_energy = np.array([
+        compute_orbit_energy(potential, tube_seeds['x'][i],
+                             tube_seeds['y'][i], tube_seeds['z'][i],
+                             tube_seeds['vx'][i], tube_seeds['vy'][i],
+                             tube_seeds['vz'][i])
+        for i in range(len(tube_seeds['x']))
+    ])
+    box_energy = np.array([
+        potential.potential(box_seeds['x'][i], box_seeds['y'][i],
+                            box_seeds['z'][i])
+        for i in range(len(box_seeds['x']))
+    ])
+    np.testing.assert_allclose(box_energy, tube_energy, rtol=1e-6,
+                               atol=1e-10)
