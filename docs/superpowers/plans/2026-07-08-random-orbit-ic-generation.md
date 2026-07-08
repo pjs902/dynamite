@@ -1374,6 +1374,111 @@ In `dynamite/orblib.py`, replace the `get_orbit_ics` method (currently lines 470
                 raise RuntimeError(text)
 ```
 
+Before `generate_ic_files`, add the box-orbit seeding functions found
+necessary by Task 8's investigation (see the correction note above):
+
+```python
+# append to dynamite/random_ic.py
+from scipy.optimize import brentq
+
+
+def compute_orbit_energy(potential, x, y, z, vx, vy, vz):
+    """Total (specific) orbital energy: potential + kinetic, in the
+    potential's own units (kpc/km/s-consistent internally — this value
+    is only ever compared to itself, so no unit conversion is needed
+    here regardless of what units downstream file-writing uses)."""
+    return potential.potential(x, y, z) + 0.5 * (vx**2 + vy**2 + vz**2)
+
+
+def find_turning_point_radius(potential, direction, energy,
+                              r_max_kpc=1e4):
+    """Find r such that potential.potential(r*direction) == energy, via
+    bisection. For any physically sensible mass distribution (density
+    peak at/near the origin, Phi monotonically increasing outward from
+    a negative value toward 0 at infinity), and a bound orbit's energy
+    (energy < 0), Phi(r=0-ish) <= energy <= Phi(r_max) for a sufficiently
+    large r_max, so brentq has a valid bracket.
+
+    Parameters
+    ----------
+    potential : agama.Potential
+    direction : (3,) unit vector
+    energy : float — the orbit's total energy (from compute_orbit_energy)
+    r_max_kpc : float — outer bracket for the root-find; must be large
+        enough that potential.potential(r_max_kpc*direction) > energy
+        for every orbit energy this system produces — 1e4 kpc is a very
+        generous default for a stellar system.
+
+    Returns
+    -------
+    float — turning-point radius
+    """
+    def f(r):
+        pos = r * direction
+        return potential.potential(pos[0], pos[1], pos[2]) - energy
+    return brentq(f, 1e-8, r_max_kpc)
+
+
+def make_box_seeds(tube_seeds, potential):
+    """Classic Schwarzschild box-orbit seeding: for each tube seed, find
+    the position along the SAME direction where a particle AT REST has
+    the same total energy as that tube orbit (the turning point), and
+    launch a box orbit from there with v=0.
+
+    This guarantees exactly zero angular momentum at all times (L is
+    conserved and starts at zero) — unlike simply forcing vy=0 on an
+    otherwise-random velocity draw (the first approach tried here, see
+    the correction note in generate_ic_files), which does NOT guarantee
+    zero net angular momentum and was found, via real trajectory
+    inspection, to produce zero actually-box-classified orbits after
+    integration. Mirrors legacy_fortran/orbitstart_f.f90's
+    calc_startpos/make_boxstartpoints recipe, adapted from a fixed
+    energy grid to per-seed energies paired 1:1 with the tube seeds.
+
+    Parameters
+    ----------
+    tube_seeds : dict with keys x, y, z, vx, vy, vz (output of
+        sample_seed_points with box_fraction=0.0) — used only to supply
+        one energy value and one direction per box orbit; the box
+        orbit's own position is NOT the same as the tube seed's position
+        (it's rescaled along the same direction to the turning-point
+        radius)
+    potential : agama.Potential
+
+    Returns
+    -------
+    dict with keys x, y, z, vx, vy, vz, is_box (each shape matching
+    tube_seeds — vx/vy/vz are all zero, is_box is all True)
+    """
+    n = len(tube_seeds['x'])
+    energies = np.array([
+        compute_orbit_energy(potential, tube_seeds['x'][i],
+                             tube_seeds['y'][i], tube_seeds['z'][i],
+                             tube_seeds['vx'][i], tube_seeds['vy'][i],
+                             tube_seeds['vz'][i])
+        for i in range(n)
+    ])
+    positions = np.stack([tube_seeds['x'], tube_seeds['y'],
+                          tube_seeds['z']], axis=1)
+    r_seed = np.linalg.norm(positions, axis=1)
+    r_seed_safe = np.where(r_seed > 0, r_seed, 1.0)
+    directions = positions / r_seed_safe[:, None]
+
+    x_box = np.zeros(n)
+    y_box = np.zeros(n)
+    z_box = np.zeros(n)
+    for i in range(n):
+        r_turn = find_turning_point_radius(potential, directions[i],
+                                           energies[i])
+        x_box[i], y_box[i], z_box[i] = r_turn * directions[i]
+
+    return {
+        'x': x_box, 'y': y_box, 'z': z_box,
+        'vx': np.zeros(n), 'vy': np.zeros(n), 'vz': np.zeros(n),
+        'is_box': np.ones(n, dtype=bool),
+    }
+```
+
 Then add `generate_ic_files` to `dynamite/random_ic.py` as the single
 entry point that ties Tasks 4-6 together, given an `OrbitLibrary`
 instance:
@@ -1469,22 +1574,43 @@ def generate_ic_files(orblib_instance):
     # begin.dat and beginbox.dat independently (confirmed against real
     # fixture files: both files have identical line counts) — every
     # grid point gets both a tube orbit and a box orbit, it is not one
-    # pool of nE*nI2*nI3 seeds split between the two families. The
-    # original draft here sampled one pool and split it via a
-    # `box_fraction`, which undercounts both files relative to what the
-    # unmodified Fortran integrator expects (it reads nE*nI2*nI3 lines
-    # from EACH file). Fixed by calling sample_seed_points twice, each
-    # for the full n_bundles: once with box_fraction=0.0 (pure tube,
-    # already-supported by that function's existing box_fraction
-    # parameter — no change needed to sample_seed_points itself), once
-    # with box_fraction=1.0 (pure box, vy=0 forced for all of them).
+    # pool of nE*nI2*nI3 seeds split between the two families.
     tube_seeds = sample_seed_points(combined_density, potential, n_bundles,
                                     box_fraction=0.0, beta=0.0,
                                     random_seed=random_seed, kappa=kappa)
-    box_seeds = sample_seed_points(combined_density, potential, n_bundles,
-                                   box_fraction=1.0, beta=0.0,
-                                   random_seed=random_seed + 500,
-                                   kappa=kappa)
+
+    # SECOND CORRECTION (found by Task 8's real trajectory investigation,
+    # after the first box_fraction=1.0 approach below was tried and
+    # produced ZERO actually-box-classified orbits post-integration):
+    #
+    #     box_seeds = sample_seed_points(combined_density, potential,
+    #                                    n_bundles, box_fraction=1.0,
+    #                                    beta=0.0,
+    #                                    random_seed=random_seed + 500,
+    #                                    kappa=kappa)
+    #
+    # forcing vy=0 on an otherwise-random velocity draw does NOT
+    # guarantee zero net angular momentum (Lz = x*vy - y*vx is still
+    # generally nonzero even with vy=0, since vx/y are untouched) — it
+    # is not the classic Schwarzschild box-orbit recipe. The real recipe
+    # (confirmed in legacy_fortran/orbitstart_f.f90's calc_startpos/
+    # make_boxstartpoints, read earlier this session): a box orbit is
+    # launched from REST (v=0 entirely) at its own turning point — the
+    # position where the potential energy equals the orbit's total
+    # energy — guaranteeing L=0 at all times, since angular momentum is
+    # conserved and starts at exactly zero. Each box orbit's energy is
+    # paired with a tube orbit's own energy (same index), mirroring how
+    # the classic grid scheme shares one energy value per grid index
+    # between its tube and box orbit at that index. See make_box_seeds
+    # below.
+    box_seeds = make_box_seeds(tube_seeds, potential)
+    # NOTE: dither_seeds (Task 6, unchanged) adds a small velocity
+    # perturbation for dithering>1 that isn't aware box orbits should
+    # stay exactly at rest — for dithering=1 (this plan's validation
+    # config) that branch is already a no-op, so it's not exercised
+    # here, but a real dithering>1 use would need dither_seeds updated
+    # to keep vx=vy=vz=0 for is_box seeds. Flagging as known follow-up,
+    # not fixing now since it doesn't affect this validation run.
 
     dithered_tube = dither_seeds(tube_seeds, settings['dithering'],
                                 random_seed)
