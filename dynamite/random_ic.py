@@ -212,7 +212,8 @@ def nfw_to_agama_density(rho_c, r_c, rcutoff=None):
 def sample_seed_points(density, potential, n_bundles, box_fraction, beta,
                        random_seed):
     """Sample orbit seed positions and velocities via Agama's native
-    axisymmetric-Jeans density sampling.
+    spherical-Jeans density sampling (via density.sample(..., potential=...,
+    beta=...) with no kappa= parameter).
 
     A `box_fraction` of seeds get vy forced to zero after sampling
     (box-family), matching dynamite's existing a priori box-orbit
