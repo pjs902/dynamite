@@ -44,6 +44,7 @@ legacy_fortran/triaxnnls_bar
 
 # Dynamite dev_tests #
 dev_tests/NGC6278_output/*
+dev_tests/NGC6278_output_random_ic/*
 dev_tests/bartest_output
 dev_tests/test_all
 dev_tests/bayes_losvd/IC0719_input/

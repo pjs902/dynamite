@@ -1,0 +1,143 @@
+"""End-to-end validation of ic_generator: random on the small dev_tests
+NGC6278 config: orbit IC generation -> real Fortran orbit integration ->
+orbit classification -> NNLS weight solving.
+
+These tests invoke the real legacy_fortran binaries via subprocess and are
+NOT fast (minutes per test even for this small 120-orbit config). Run with:
+
+    conda run -n gc-diag python -m pytest dev_tests/test_random_ic/test_end_to_end.py \
+        -v -m slow --timeout=1800
+
+Notes on API vs. the original plan brief:
+- ``dynamite.orblib.LegacyOrbitLibrary`` has no ``orbtype``/"chaotic" (type 5)
+  classification. The real classification is
+  ``LegacyOrbitLibrary.classify_orbits()``, which buckets each orbit into
+  box / x-tube-ish / y-tube-ish / z-tube-ish / other based on angular
+  momentum components (see orblib.py:1508). There is no fortran-supplied
+  discrete "orbit type" integer array read back from disk. We therefore
+  check for (a) finite orbit properties (no escaped/divergent orbits) and
+  (b) a real spread across classification buckets rather than everything
+  collapsing into a single one.
+- Config file paths (io_settings' input/output_directory) are resolved
+  relative to the process's current working directory, not the config
+  file's own location (config_reader.py never joins them against
+  ``os.path.dirname(filename)``). Both dev_tests configs use
+  ``NGC6278_input/`` / ``NGC6278_output*/``, so the test must chdir into
+  ``dev_tests/`` before constructing a ``Configuration``.
+- ``config_reader.Configuration.all_models`` starts with an *empty*
+  table -- ``AllModels.get_model_from_row(0)`` (as the brief assumed)
+  only works after something (typically ``dyn.model_iterator.
+  ModelIterator``) has populated a row for that model, e.g. by running
+  a full parameter-search grid. Running the full generator/iterator
+  machinery just to get a single model is unnecessary machinery for
+  this proof-of-concept test and would make it much slower and harder
+  to reason about. Instead we build a ``Model`` directly from the
+  config's own default parset (``config.parspace.get_parset()``, an
+  Astropy Table row of the parameter values straight out of the yaml)
+  via ``dyn.model.Model(config=c, parset=parset)`` -- this is exactly
+  what ``AllModels.get_model_from_row``/``get_model_from_parset``
+  wrap, minus the table bookkeeping. One consequence: ``Model.__init__``
+  does not create the model's on-disk directory tree itself --
+  ``dyn.model_iterator.ModelIterator`` normally calls
+  ``mod.setup_directories()`` right after constructing a ``Model``
+  before touching the orbit library, so this test must do the same.
+"""
+import os
+
+import numpy as np
+import pytest
+
+CONFIG_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+@pytest.mark.slow
+def test_random_ic_produces_valid_orbit_library(monkeypatch):
+    """Runs the small dev_tests config with ic_generator: random end to
+    end (orbit ICs -> Fortran integration -> orbit classification) and
+    checks the resulting library isn't degenerate."""
+    monkeypatch.chdir(CONFIG_DIR)
+    from dynamite import config_reader, model as dyn_model
+
+    c = config_reader.Configuration('user_test_config_ml_random_ic.yaml',
+                                     reset_existing_output=True)
+    parset = c.parspace.get_parset()
+    model = dyn_model.Model(config=c, parset=parset)
+    model.setup_directories()
+    orblib = model.get_orblib()
+
+    orblib.read_orbit_property_file()
+    orb_properties = orblib.orb_properties
+
+    # No orbit should have escaped to infinity / produced non-finite
+    # angular momenta or radii -- this would indicate the Agama-built
+    # potential used for IC generation is badly mismatched with the
+    # Fortran integrator's own potential.
+    for col in ('Lx', 'Ly', 'Lz', 'r', 'Vrms'):
+        values = np.asarray(orb_properties[col].value)
+        assert np.all(np.isfinite(values)), (
+            f"orb_properties['{col}'] contains non-finite values -- "
+            "orbits may have escaped to infinity"
+        )
+
+    # A healthy library has a real spread of classifications, not
+    # everything dumped into a single bucket (e.g. all box, or all "other"
+    # i.e. unclassifiable / chaotic-looking orbits).
+    orblib.classify_orbits()
+    classification = orblib.orb_classification
+    n_total = classification['bool_box'].size
+    counts = {
+        key: int(np.sum(mask)) for key, mask in classification.items()
+    }
+    n_other = counts['bool_other']
+    assert n_other < 0.5 * n_total, (
+        f"{n_other}/{n_total} orbits classified as 'other' (unclassifiable) "
+        f"-- sampling may be producing unstable/degenerate orbits. Full "
+        f"classification counts: {counts}"
+    )
+    n_classified_types = sum(1 for k in
+                             ('bool_box', 'bool_xtish', 'bool_ytish',
+                              'bool_ztish')
+                             if counts[k] > 0)
+    assert n_classified_types >= 2, (
+        f"orbit library collapsed onto a single classification type -- "
+        f"counts: {counts}"
+    )
+
+
+@pytest.mark.slow
+def test_random_ic_chi2_is_comparable_to_grid(monkeypatch):
+    """Runs both the grid and random configs end to end and compares
+    final chi2 -- random sampling should not be dramatically worse."""
+    monkeypatch.chdir(CONFIG_DIR)
+    from dynamite import config_reader, model as dyn_model
+
+    c_grid = config_reader.Configuration('user_test_config_ml.yaml',
+                                         reset_existing_output=True)
+    c_random = config_reader.Configuration('user_test_config_ml_random_ic.yaml',
+                                           reset_existing_output=True)
+
+    model_grid = dyn_model.Model(config=c_grid, parset=c_grid.parspace.get_parset())
+    model_grid.setup_directories()
+    model_random = dyn_model.Model(config=c_random,
+                                   parset=c_random.parspace.get_parset())
+    model_random.setup_directories()
+
+    orblib_grid = model_grid.get_orblib()
+    orblib_random = model_random.get_orblib()
+
+    model_grid.get_weights(orblib_grid)
+    model_random.get_weights(orblib_random)
+
+    chi2_grid = model_grid.chi2
+    chi2_random = model_random.chi2
+
+    print(f'chi2_grid={chi2_grid}, chi2_random={chi2_random}')
+
+    # This is a proof-of-concept sanity check, not a strict quality bar:
+    # random sampling should be in the same order of magnitude, not off
+    # by orders of magnitude, which would indicate a real bug rather
+    # than expected sampling-noise differences.
+    assert chi2_random < 10 * chi2_grid, (
+        f"random-IC chi2 ({chi2_random}) is more than 10x grid chi2 "
+        f"({chi2_grid}) -- investigate before treating this as viable"
+    )
