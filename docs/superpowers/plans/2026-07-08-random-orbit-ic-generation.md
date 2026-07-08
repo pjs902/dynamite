@@ -575,7 +575,12 @@ def mge_to_agama_density(mge_pot_data, distance_kpc, inclination_rad):
         Sx = sigma_arcsec * arcsec_to_kpc
         Sy = Sx
         Sz = Sx * (1 - (1 - q_row ** 2) / np.sin(inclination_rad) ** 2) ** 0.5
-        mass = 2 * np.pi * I_row * (1000 * arcsec_to_kpc) ** 2 * q_row
+        # mass = 2*pi*I*sigma^2*q (Cappellari 2002's MGE total-luminosity
+        # formula), NOT 2*pi*I*q alone — verified against schwarzlib.py's
+        # makeDensityMGE: `2*pi*t[0]*(1000*arcsec2kpc*t[1])**2*t[2]` where
+        # t[1] is sigma_arcsec, i.e. the (1000*arcsec_to_kpc*sigma_arcsec)
+        # term is squared as a whole, not just the unit-conversion factor.
+        mass = 2 * np.pi * I_row * (1000 * Sx) ** 2 * q_row
         components.append(_mge_gaussian_to_spheroid_params(mass, Sx, Sy, Sz))
     return agama.Density(*components)
 
