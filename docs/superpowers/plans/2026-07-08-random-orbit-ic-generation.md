@@ -798,10 +798,20 @@ task is dropped entirely in favor of this real API.
   `agama.Potential`, `n_bundles: int`, `box_fraction: float` (fraction of
   bundles seeded as box-family via post-hoc `vy=0`, default `0.2` — an
   open tuning parameter per the design doc, not derived from Agama), an
-  anisotropy `beta: float` (default `0.0`, isotropic — dynamite's targets
-  like ω Cen are not disky/rotating, so `kappa`/rotation is not used
-  here, unlike Forstand's disk-galaxy example), `random_seed: int`.
-- Produces: `dynamite.random_ic.sample_seed_points(density, potential, n_bundles, box_fraction, beta, random_seed) -> dict` with keys `x, y, z, vx, vy, vz` (each shape `(n_bundles,)`) and `is_box` (boolean array, shape `(n_bundles,)`).
+  anisotropy `beta: float` (default `0.0`, isotropic), a rotation sense
+  `kappa: float or None` (default `None` — passed to Agama's `.sample()`
+  only when not `None`; `None` uses spherical Jeans sampling, a nonzero
+  value uses axisymmetric Jeans with net rotation). **Correction:** the
+  original draft of this task assumed dynamite's targets (e.g. ω Cen)
+  are non-rotating and hardcoded `kappa` out entirely — ω Cen is in fact
+  a well-documented rotating cluster, so this was wrong. `kappa` must be
+  a real, exposed parameter of this function, not omitted; this plan's
+  own tests still exercise the `kappa=None`/spherical default (since the
+  validation target in Task 8 is a small synthetic dev_tests config, not
+  real ω Cen kinematics), but the parameter itself must exist so it can
+  be set correctly whenever this is applied to a real rotating system —
+  `random_seed: int`.
+- Produces: `dynamite.random_ic.sample_seed_points(density, potential, n_bundles, box_fraction, beta, kappa, random_seed) -> dict` with keys `x, y, z, vx, vy, vz` (each shape `(n_bundles,)`) and `is_box` (boolean array, shape `(n_bundles,)`).
 
 - [ ] **Step 1: Write the failing test**
 
@@ -871,9 +881,20 @@ Expected: `ImportError` — `sample_seed_points` doesn't exist yet.
 # append to dynamite/random_ic.py
 
 def sample_seed_points(density, potential, n_bundles, box_fraction, beta,
-                       random_seed):
+                       random_seed, kappa=None):
     """Sample orbit seed positions and velocities via Agama's native
-    axisymmetric-Jeans density sampling.
+    Jeans density sampling — spherical if kappa is None, axisymmetric
+    with net rotation if kappa is a nonzero float (Agama's `kappa=1/-1`
+    convention for rotation sense).
+
+    **kappa must be exposed, not hardcoded away.** An earlier draft of
+    this function assumed dynamite's targets (e.g. omega Centauri) are
+    non-rotating and omitted kappa entirely — omega Cen is in fact a
+    well-documented rotating cluster, so any real application of this
+    function to it needs kappa set to a nonzero value. This plan's own
+    tests still exercise the kappa=None/spherical default, since the
+    small synthetic validation config used in Task 8 has no rotation to
+    model — but the parameter itself must exist.
 
     A `box_fraction` of seeds get vy forced to zero after sampling
     (box-family), matching dynamite's existing a priori box-orbit
@@ -894,6 +915,9 @@ def sample_seed_points(density, potential, n_bundles, box_fraction, beta,
     beta : float — velocity anisotropy passed to Agama's Jeans solver
         (0 = isotropic)
     random_seed : int
+    kappa : float or None — rotation sense passed to Agama's Jeans
+        solver (None = spherical/no rotation, nonzero = axisymmetric
+        with rotation in that sense)
 
     Returns
     -------
@@ -901,7 +925,10 @@ def sample_seed_points(density, potential, n_bundles, box_fraction, beta,
     """
     agama.setRandomSeed(random_seed)  # Agama has its own RNG (see
                                       # example_forstand.py's agama.setRandomSeed)
-    points, _ = density.sample(n_bundles, potential=potential, beta=beta)
+    sample_kwargs = dict(potential=potential, beta=beta)
+    if kappa is not None:
+        sample_kwargs['kappa'] = kappa
+    points, _ = density.sample(n_bundles, **sample_kwargs)
     x, y, z, vx, vy, vz = points.T
 
     rng = np.random.default_rng(random_seed)
@@ -910,6 +937,49 @@ def sample_seed_points(density, potential, n_bundles, box_fraction, beta,
 
     return {'x': x, 'y': y, 'z': z, 'vx': vx, 'vy': vy, 'vz': vz,
            'is_box': is_box}
+```
+
+- [ ] **Step 3b: Add a test proving kappa is actually threaded through to Agama**
+
+```python
+# append to dev_tests/test_random_ic/test_sampling.py
+def test_kappa_is_passed_to_agama_sample(monkeypatch):
+    """kappa must reach density.sample(...) as a real kwarg when set —
+    this is the regression test for the non-rotating-assumption bug."""
+    import dynamite.random_ic as random_ic
+    density, potential = _test_density_and_potential()
+    captured_kwargs = {}
+    original_sample = density.sample
+
+    def spy_sample(n, **kwargs):
+        captured_kwargs.update(kwargs)
+        return original_sample(n, **kwargs)
+
+    monkeypatch.setattr(density, 'sample', spy_sample)
+    random_ic.sample_seed_points(density, potential, n_bundles=10,
+                                 box_fraction=0.0, beta=0.3,
+                                 random_seed=1, kappa=1.0)
+    assert captured_kwargs.get('kappa') == 1.0
+
+
+def test_kappa_none_omits_kappa_kwarg(monkeypatch):
+    """kappa=None (the default) must NOT pass kappa=None through to
+    Agama — Agama's spherical-sampling code path is selected by kappa's
+    absence, not by an explicit None value."""
+    import dynamite.random_ic as random_ic
+    density, potential = _test_density_and_potential()
+    captured_kwargs = {}
+    original_sample = density.sample
+
+    def spy_sample(n, **kwargs):
+        captured_kwargs.update(kwargs)
+        return original_sample(n, **kwargs)
+
+    monkeypatch.setattr(density, 'sample', spy_sample)
+    random_ic.sample_seed_points(density, potential, n_bundles=10,
+                                 box_fraction=0.0, beta=0.0,
+                                 random_seed=1)
+    assert 'kappa' not in captured_kwargs
 ```
 
 - [ ] **Step 4: Run tests**
@@ -1325,10 +1395,18 @@ def generate_ic_files(orblib_instance):
         // (settings['dithering'] ** 3)
     box_fraction = settings.get('ic_generator_box_fraction', 0.2)
     random_seed = settings['random_seed']
+    # kappa=None (spherical, non-rotating) is correct for this plan's
+    # small synthetic validation config, but NOT for a real rotating
+    # system like omega Centauri — a production application of this
+    # feature to omega Cen needs a nonzero ic_generator_kappa config
+    # value here. Not wiring up that config knob in this plan since the
+    # validation target doesn't need it; flagging so it isn't silently
+    # forgotten.
+    kappa = settings.get('ic_generator_kappa', None)
 
     seeds = sample_seed_points(combined_density, potential, n_bundles,
                                box_fraction, beta=0.0,
-                               random_seed=random_seed)
+                               random_seed=random_seed, kappa=kappa)
     box_only = {k: v[seeds['is_box']] for k, v in seeds.items()}
     tube_only = {k: v[~seeds['is_box']] for k, v in seeds.items()}
 
