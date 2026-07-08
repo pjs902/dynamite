@@ -550,7 +550,7 @@ def _mge_gaussian_to_spheroid_params(mass, Sx, Sy, Sz):
     )
 
 
-def mge_to_agama_density(mge_pot_data, distance_kpc, inclination_rad):
+def mge_to_agama_density(mge_pot_data, distance_kpc, inclination_rad, ml=1.0):
     """Deproject dynamite's observed MGE into an Agama Density object.
 
     Parameters
@@ -560,6 +560,13 @@ def mge_to_agama_density(mge_pot_data, distance_kpc, inclination_rad):
     distance_kpc : float — distance to the system [kpc]
     inclination_rad : float — inclination angle (dynamite's viewing angle
         theta) [radians]
+    ml : float — mass-to-light ratio, default 1.0. **Found missing by
+        Task 8's diagnostic investigation**: dynamite's own
+        ``physical_system.py``'s ``get_M_stars_tot`` multiplies stellar
+        mass by ``parset['ml']``, but this function's mass formula
+        originally didn't — a real, independently-confirmed bug (not the
+        primary driver of Task 8's chi2/classification collapse, but
+        wrong regardless and must be fixed).
 
     Returns
     -------
@@ -572,6 +579,7 @@ def mge_to_agama_density(mge_pot_data, distance_kpc, inclination_rad):
     components = []
     for row in mge_pot_data:
         I_row, sigma_arcsec, q_row = row['I'], row['sigma'], row['q']
+        I_row = I_row * ml
         Sx = sigma_arcsec * arcsec_to_kpc
         Sy = Sx
         Sz = Sx * (1 - (1 - q_row ** 2) / np.sin(inclination_rad) ** 2) ** 0.5
@@ -1371,7 +1379,7 @@ def generate_ic_files(orblib_instance):
 
     stellar_density = mge_to_agama_density(
         stars.mge_pot.data, distance_kpc=system.distMPc * 1e3,
-        inclination_rad=theta_rad,
+        inclination_rad=theta_rad, ml=parset['ml'],
     )
     dh_density = None
     if dh_component is not None:
