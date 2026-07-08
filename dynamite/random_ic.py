@@ -410,11 +410,18 @@ def generate_ic_files(orblib_instance):
     q = parset[f'q-{stars.name}']
     p = parset[f'p-{stars.name}']
     u = parset[f'u-{stars.name}']
+    # triax_pqu2tpp returns theta/psi/phi in DEGREES (physical_system.py
+    # explicitly does `* 180/np.pi`) -- found by Task 8's end-to-end run:
+    # mge_to_agama_density's inclination_rad expects radians, and passing
+    # degrees straight through fails its deprojection sanity check (or,
+    # worse, silently produces a wrong deprojection if it happened not to
+    # trip that check). Convert before use.
     theta, psi, phi = stars.triax_pqu2tpp(p, q, u)
+    theta_rad = np.radians(theta)
 
     stellar_density = mge_to_agama_density(
         stars.mge_pot.data, distance_kpc=system.distMPc * 1e3,
-        inclination_rad=theta,
+        inclination_rad=theta_rad,
     )
     dh_density = None
     if dh_component is not None:

@@ -50,6 +50,53 @@ import pytest
 CONFIG_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
+def _register_model_in_all_models_table(config, model):
+    """Add a row for `model` to config.all_models.table if one isn't
+    already there.
+
+    Found while re-running this suite after fixing the degrees/radians
+    bug in random_ic.py: once IC generation succeeds, execution reaches
+    further into LegacyOrbitLibrary.get_orblib() than before, which
+    unconditionally calls
+    ``self.config.all_models.get_model_from_parset(self.parset)``
+    (dynamite/orblib.py:144, guarded only by ``not
+    self.LegacyWeightSolver`` -- true for this dev_tests config) to look
+    up the model for the intrinsic-mass calculation. That call requires a
+    populated table row, which normally comes from
+    ``ParameterGenerator.add_model`` inside the full
+    ``dyn.model_iterator.ModelIterator`` machinery. Building a ``Model``
+    directly (as this test already does, and as documented in the module
+    docstring above) bypasses that population step entirely. This is a
+    test-harness gap -- the production code's assumption that
+    ``all_models`` is populated by the normal iterator flow is by design,
+    not a bug -- so we register the row ourselves rather than modifying
+    dynamite source.
+    """
+    all_models = config.all_models
+    par_names = config.parspace.par_names
+    parset_vals = tuple(float(v) for v in model.parset[par_names])
+    for row in all_models.table[par_names]:
+        if np.allclose(tuple(row), parset_vals):
+            return
+    output_directory = config.settings.io_settings['output_directory']
+    prefix = output_directory + 'models/'
+    directory_suffix = model.directory[len(prefix):] \
+        if model.directory.startswith(prefix) else model.directory
+    row = list(parset_vals)
+    for col in all_models.table.colnames[len(par_names):]:
+        if col == 'time_modified':
+            row.append(str(np.datetime64('now', 's')))
+        elif col == 'which_iter':
+            row.append(0)
+        elif col == 'directory':
+            row.append(directory_suffix)
+        elif col in ('orblib_done', 'weights_done', 'all_done'):
+            row.append(False)
+        else:
+            row.append(np.nan)
+    all_models.table.add_row(row)
+
+
 @pytest.mark.slow
 def test_random_ic_produces_valid_orbit_library(monkeypatch):
     """Runs the small dev_tests config with ic_generator: random end to
@@ -63,6 +110,7 @@ def test_random_ic_produces_valid_orbit_library(monkeypatch):
     parset = c.parspace.get_parset()
     model = dyn_model.Model(config=c, parset=parset)
     model.setup_directories()
+    _register_model_in_all_models_table(c, model)
     orblib = model.get_orblib()
 
     orblib.read_orbit_property_file()
@@ -118,9 +166,11 @@ def test_random_ic_chi2_is_comparable_to_grid(monkeypatch):
 
     model_grid = dyn_model.Model(config=c_grid, parset=c_grid.parspace.get_parset())
     model_grid.setup_directories()
+    _register_model_in_all_models_table(c_grid, model_grid)
     model_random = dyn_model.Model(config=c_random,
                                    parset=c_random.parspace.get_parset())
     model_random.setup_directories()
+    _register_model_in_all_models_table(c_random, model_random)
 
     orblib_grid = model_grid.get_orblib()
     orblib_random = model_random.get_orblib()
