@@ -70,5 +70,11 @@ def test_write_ic_file_lines_are_parseable():
             f.readline()
             data_line = f.readline()
     parsed = parse_ic_line(data_line)
-    assert abs(parsed['x'] - 1.0) / 1.0 < 1e-9
+    # write_ic_file converts kpc (Agama/potential's units) to km (what
+    # the Fortran integrator expects) — see the CORRECTION note in
+    # dynamite/random_ic.py, found by Task 8's real end-to-end run. The
+    # written x is the input x (1.0 kpc) times km-per-kpc, not the bare
+    # input value.
+    km_per_kpc = 3.0856775814913673e16
+    assert abs(parsed['x'] - 1.0 * km_per_kpc) / (1.0 * km_per_kpc) < 1e-9
     assert parsed['noreg'] == 0

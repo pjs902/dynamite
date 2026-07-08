@@ -359,9 +359,20 @@ def write_ic_file(path, seeds, potential, nE, nI2, nI3):
         f"header product {nE}*{nI2}*{nI3}={nE*nI2*nI3} != n_total={n_total}"
     )
 
-    r = np.sqrt(seeds['x']**2 + seeds['y']**2 + seeds['z']**2)
-    vcirc = np.array([circular_velocity(potential, ri) for ri in r])
-    rcirc = r
+    # r (and vcirc via circular_velocity/enclosedMass) must stay in kpc
+    # here -- that's the potential's own internal unit, set up by
+    # mge_to_agama_density/nfw_to_agama_density. Only the WRITTEN
+    # x/y/z/rcirc need converting to km, which is what the Fortran
+    # integrator actually reads. Velocities need no conversion -- Agama's
+    # sampled velocities and the Fortran integrator's expected units are
+    # both km/s already.
+    KM_PER_KPC = 3.0856775814913673e16
+    r_kpc = np.sqrt(seeds['x']**2 + seeds['y']**2 + seeds['z']**2)
+    vcirc = np.array([circular_velocity(potential, ri) for ri in r_kpc])
+    x_km = seeds['x'] * KM_PER_KPC
+    y_km = seeds['y'] * KM_PER_KPC
+    z_km = seeds['z'] * KM_PER_KPC
+    rcirc = r_kpc * KM_PER_KPC
     tcirc = 2.0 * np.pi * rcirc / np.where(vcirc > 0, vcirc, 1.0)
 
     with open(path, 'w') as f:
@@ -372,7 +383,7 @@ def write_ic_file(path, seeds, potential, nE, nI2, nI3):
             iI3 = i % nI3 + 1
             line = format_ic_line(
                 iE=iE, iI2=iI2, iI3=iI3,
-                x=seeds['x'][i], y=seeds['y'][i], z=seeds['z'][i],
+                x=x_km[i], y=y_km[i], z=z_km[i],
                 vx=seeds['vx'][i], vy=seeds['vy'][i], vz=seeds['vz'][i],
                 rcirc=rcirc[i], tcirc=tcirc[i], vcirc=vcirc[i], noreg=0,
             )
