@@ -161,3 +161,49 @@ def build_agama_potential(stellar_density, dh_density, bh_mass, bh_scale):
                                  scaleRadius=max(bh_scale, 1e-8))
         return agama.Potential(pot_galaxy, pot_bh)
     return pot_galaxy
+
+
+def nfw_to_agama_density(rho_c, r_c, rcutoff=None):
+    """Build an Agama Density for an NFW halo from dynamite's own
+    (rho_c, r_c) parametrization (legacy_fortran/dmpotent.f90's NFW case).
+
+    Note: dynamite's NFW *parset* keys are actually ``c`` (concentration)
+    and ``f`` (dark-matter fraction) -- see physical_system.py's NFW class,
+    par_names = ['c', 'f']. rho_c and r_c are derived from those (and from
+    the system's stellar mass / critical density) inside
+    legacy_fortran/dmpotent.f90, not stored directly in the parset. This
+    function takes the already-derived (rho_c, r_c) as plain floats;
+    whichever caller assembles them from a parset (Task 7) must replicate
+    dmpotent.f90's c,f -> rho_c,r_c conversion first.
+
+    Agama's literal `type='NFW'` potential has infinite total mass and
+    cannot be used directly for density sampling (`.sample()` needs a
+    finite-mass density) -- so this instead builds NFW as a truncated
+    `'spheroid'` Density (alpha=1, beta=3, gamma=1, the classic NFW
+    power-law slopes), cut off at large radius so the mass converges.
+    Verified against Agama's own reference implementation,
+    schwarzlib.makeDensityNFWHalo.
+
+    dynamite's NFW density profile is
+    rho(r) = rho_c / [(r/r_c)(1+r/r_c)^2],
+    which is exactly the density implied by alpha=1, beta=3, gamma=1 in
+    Agama's generic Spheroid profile with densityNorm=rho_c and
+    scaleRadius=r_c -- no conversion needed for these two parameters, only
+    the truncation radius must be chosen.
+
+    Parameters
+    ----------
+    rho_c : float -- NFW characteristic density [Msun/pc^3]
+    r_c : float -- NFW scale radius [pc]
+    rcutoff : float or None -- outer truncation radius; default 100*r_c,
+        matching Forstand's makeDensityNFWHalo.
+
+    Returns
+    -------
+    agama.Density
+    """
+    if rcutoff is None:
+        rcutoff = 100 * r_c
+    return agama.Density(type='spheroid', alpha=1, beta=3, gamma=1,
+                         densitynorm=rho_c, scaleradius=r_c,
+                         outercutoffradius=rcutoff)

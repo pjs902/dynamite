@@ -76,3 +76,18 @@ def test_build_agama_potential_with_bh_increases_inner_vcirc():
     # Adding a BH should raise circular velocity very close to the centre
     r_inner = 1e-3
     assert circular_velocity(pot_with_bh, r_inner) > circular_velocity(pot_no_bh, r_inner)
+
+
+def test_nfw_translation_has_finite_mass_and_positive_vcirc():
+    from dynamite.random_ic import nfw_to_agama_density
+    # rho_c [Msun/pc^3], r_c [pc] -- arbitrary physically-reasonable values
+    density = nfw_to_agama_density(rho_c=0.01, r_c=1000.0)
+    mass = density.totalMass()
+    assert np.isfinite(mass) and mass > 0
+
+
+def test_nfw_density_positive_at_scale_radius():
+    from dynamite.random_ic import nfw_to_agama_density
+    density = nfw_to_agama_density(rho_c=0.01, r_c=1000.0)
+    rho_at_rc = density.density(1000.0, 0.0, 0.0)
+    assert np.isfinite(rho_at_rc) and rho_at_rc > 0
