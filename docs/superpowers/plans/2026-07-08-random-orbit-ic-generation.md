@@ -1066,7 +1066,7 @@ def test_write_ic_file_produces_correct_line_count_and_header():
     dithered = dither_seeds(seeds, dithering=2, random_seed=1)
     with tempfile.TemporaryDirectory() as d:
         path = os.path.join(d, 'begin.dat')
-        write_ic_file(path, dithered, pot, nE=2, nI2=2, nI3=2)
+        write_ic_file(path, dithered, pot, nE=2, nI2=2, nI3=4)  # 2*2*4=16=2*8
         with open(path) as f:
             lines = f.readlines()
     header = lines[0].split()
@@ -1130,14 +1130,22 @@ def dither_seeds(seeds, dithering, random_seed):
     -------
     dict, same keys, each shape (n * dithering**3,)
     """
-    rng = np.random.default_rng(random_seed)
     n = len(seeds['x'])
     n_dith = dithering ** 3
 
     result = {key: np.repeat(seeds[key], n_dith) for key in seeds}
 
-    pos_offsets = rng.uniform(-_DITHER_POS_SCALE, _DITHER_POS_SCALE,
-                              size=(n * n_dith, 3))
+    # Deterministic zero-centred grid, not random jitter — the docstring
+    # above already says "small uniform grid", and dithering=1 (the
+    # common no-dithering case) must be an exact no-op (zero offset) for
+    # round-trip precision, which a uniform random offset would violate.
+    # A dithering-point linspace per axis, cartesian-producted across
+    # x/y/z, collapses to a single [0.0] grid point when dithering=1.
+    grid_1d = np.linspace(-_DITHER_POS_SCALE, _DITHER_POS_SCALE, dithering) \
+        if dithering > 1 else np.array([0.0])
+    gx, gy, gz = np.meshgrid(grid_1d, grid_1d, grid_1d, indexing='ij')
+    pos_grid = np.stack([gx.ravel(), gy.ravel(), gz.ravel()], axis=1)
+    pos_offsets = np.tile(pos_grid, (n, 1))
     result['x'] = result['x'] + pos_offsets[:, 0]
     result['y'] = result['y'] + pos_offsets[:, 1]
     result['z'] = result['z'] + pos_offsets[:, 2]
@@ -1146,7 +1154,9 @@ def dither_seeds(seeds, dithering, random_seed):
         np.sqrt(seeds['vx']**2 + seeds['vy']**2 + seeds['vz']**2), n_dith,
     )
     vel_mag = np.where(vel_mag > 0, vel_mag, 1.0)  # avoid zero-scale noise
-    vel_offsets = rng.normal(0.0, _DITHER_VEL_FRAC, size=(n * n_dith, 3))
+    rng = np.random.default_rng(random_seed)
+    vel_offsets = rng.normal(0.0, _DITHER_VEL_FRAC, size=(n * n_dith, 3)) \
+        if dithering > 1 else np.zeros((n * n_dith, 3))
     result['vx'] = result['vx'] + vel_offsets[:, 0] * vel_mag
     result['vy'] = np.where(result['is_box'], 0.0,
                            result['vy'] + vel_offsets[:, 1] * vel_mag)
