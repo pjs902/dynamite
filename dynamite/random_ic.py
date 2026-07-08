@@ -266,3 +266,106 @@ def sample_seed_points(density, potential, n_bundles, box_fraction, beta,
 
     return {'x': x, 'y': y, 'z': z, 'vx': vx, 'vy': vy, 'vz': vz,
            'is_box': is_box}
+
+
+_DITHER_POS_SCALE = 0.1   # kpc-equivalent internal-unit spread; adjust to match rcirc scale
+_DITHER_VEL_FRAC = 0.05   # fraction of local circular velocity
+
+
+def dither_seeds(seeds, dithering, random_seed):
+    """Expand each seed into dithering**3 nearby realisations.
+
+    Perturbs position on a small, deterministic, zero-centred grid (an
+    `dithering`-point linspace per axis, cartesian-producted across x/y/z)
+    and velocity by a small random fraction of the seed's own velocity
+    magnitude -- matching the "small uniform grid centred on its initial
+    6D phase-space coordinates" approach SchwarMAX/Forstand use, rather
+    than dynamite's classic heavier per-grid-cell dithering.
+
+    A deterministic (rather than random) position grid is used so that
+    `dithering=1` -- a single realisation per seed -- reproduces the
+    seed's original position exactly (grid of one point, centred at zero
+    offset), instead of introducing spurious jitter when no dithering
+    was actually requested.
+
+    Parameters
+    ----------
+    seeds : dict with keys x, y, z, vx, vy, vz, is_box (each shape (n,))
+    dithering : int
+    random_seed : int
+
+    Returns
+    -------
+    dict, same keys, each shape (n * dithering**3,)
+    """
+    rng = np.random.default_rng(random_seed)
+    n = len(seeds['x'])
+    n_dith = dithering ** 3
+
+    result = {key: np.repeat(seeds[key], n_dith) for key in seeds}
+
+    if dithering > 1:
+        grid_1d = np.linspace(-_DITHER_POS_SCALE, _DITHER_POS_SCALE, dithering)
+    else:
+        grid_1d = np.array([0.0])
+    gx, gy, gz = np.meshgrid(grid_1d, grid_1d, grid_1d, indexing='ij')
+    offsets_per_seed = np.stack([gx.ravel(), gy.ravel(), gz.ravel()], axis=1)
+    pos_offsets = np.tile(offsets_per_seed, (n, 1))
+    result['x'] = result['x'] + pos_offsets[:, 0]
+    result['y'] = result['y'] + pos_offsets[:, 1]
+    result['z'] = result['z'] + pos_offsets[:, 2]
+
+    vel_mag = np.repeat(
+        np.sqrt(seeds['vx']**2 + seeds['vy']**2 + seeds['vz']**2), n_dith,
+    )
+    vel_mag = np.where(vel_mag > 0, vel_mag, 1.0)  # avoid zero-scale noise
+    if dithering > 1:
+        vel_offsets = rng.normal(0.0, _DITHER_VEL_FRAC, size=(n * n_dith, 3))
+    else:
+        vel_offsets = np.zeros((n * n_dith, 3))
+    result['vx'] = result['vx'] + vel_offsets[:, 0] * vel_mag
+    result['vy'] = np.where(result['is_box'], 0.0,
+                           result['vy'] + vel_offsets[:, 1] * vel_mag)
+    result['vz'] = result['vz'] + vel_offsets[:, 2] * vel_mag
+
+    return result
+
+
+def write_ic_file(path, seeds, potential, nE, nI2, nI3):
+    """Write one IC file (begin.dat or beginbox.dat) in Fortran fixed-width
+    format, sequentially grouped so the Fortran integrator's own bundling
+    (every dithering**3 consecutive lines = one bundle) lines up correctly.
+
+    Parameters
+    ----------
+    path : str -- output file path
+    seeds : dict with keys x, y, z, vx, vy, vz (post-dithering, each
+        shape (n_total,), already in the sequential bundle order
+        produced by dither_seeds)
+    potential : agama.Potential -- used to compute rcirc/vcirc/tcirc
+    nE, nI2, nI3 : int -- header integers; their product must equal
+        len(seeds['x'])
+    """
+    n_total = len(seeds['x'])
+    assert nE * nI2 * nI3 == n_total, (
+        f"header product {nE}*{nI2}*{nI3}={nE*nI2*nI3} != n_total={n_total}"
+    )
+
+    r = np.sqrt(seeds['x']**2 + seeds['y']**2 + seeds['z']**2)
+    vcirc = np.array([circular_velocity(potential, ri) for ri in r])
+    rcirc = r
+    tcirc = 2.0 * np.pi * rcirc / np.where(vcirc > 0, vcirc, 1.0)
+
+    with open(path, 'w') as f:
+        f.write(f"{nE:12d}{nI2:12d}{nI3:12d}\n")
+        for i in range(n_total):
+            iE = i // (nI2 * nI3) + 1
+            iI2 = (i // nI3) % nI2 + 1
+            iI3 = i % nI3 + 1
+            line = format_ic_line(
+                iE=iE, iI2=iI2, iI3=iI3,
+                x=seeds['x'][i], y=seeds['y'][i], z=seeds['z'][i],
+                vx=seeds['vx'][i], vy=seeds['vy'][i], vz=seeds['vz'][i],
+                rcirc=rcirc[i], tcirc=tcirc[i], vcirc=vcirc[i], noreg=0,
+            )
+            f.write(line + '\n')
