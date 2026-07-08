@@ -474,7 +474,6 @@ def generate_ic_files(orblib_instance):
 
     n_bundles = (settings['nE'] * settings['nI2'] * settings['nI3']) \
         // (settings['dithering'] ** 3)
-    box_fraction = settings.get('ic_generator_box_fraction', 0.2)
     random_seed = settings['random_seed']
     # kappa=None (spherical, non-rotating) is correct for this plan's
     # small synthetic validation config, but NOT for a real rotating
@@ -485,15 +484,29 @@ def generate_ic_files(orblib_instance):
     # forgotten.
     kappa = settings.get('ic_generator_kappa', None)
 
-    seeds = sample_seed_points(combined_density, potential, n_bundles,
-                               box_fraction, beta=0.0,
-                               random_seed=random_seed, kappa=kappa)
-    box_only = {k: v[seeds['is_box']] for k, v in seeds.items()}
-    tube_only = {k: v[~seeds['is_box']] for k, v in seeds.items()}
+    # dynamite's classic grid-based scheme writes the FULL nE*nI2*nI3
+    # count into BOTH begin.dat and beginbox.dat independently -- these
+    # are not a single pool split between tube/box families, but two
+    # full-sized, independently-integrated orbit families (confirmed
+    # against real Fortran-produced fixture files: both files have
+    # identical line counts). So sample_seed_points is called TWICE,
+    # once per family, each drawing a full n_bundles-sized pool -- not
+    # once with box_fraction=0.2 followed by a tube/box split of that
+    # single pool (which would undercount both files and break the
+    # unmodified Fortran integrator, which reads nE*nI2*nI3 from each
+    # file separately). A different random_seed offset is used for the
+    # box draw so the two pools aren't identical positions.
+    tube_seeds = sample_seed_points(combined_density, potential, n_bundles,
+                                    box_fraction=0.0, beta=0.0,
+                                    random_seed=random_seed, kappa=kappa)
+    box_seeds = sample_seed_points(combined_density, potential, n_bundles,
+                                   box_fraction=1.0, beta=0.0,
+                                   random_seed=random_seed + 500,
+                                   kappa=kappa)
 
-    dithered_tube = dither_seeds(tube_only, settings['dithering'],
+    dithered_tube = dither_seeds(tube_seeds, settings['dithering'],
                                 random_seed)
-    dithered_box = dither_seeds(box_only, settings['dithering'],
+    dithered_box = dither_seeds(box_seeds, settings['dithering'],
                                random_seed + 1)
 
     n_tube = len(dithered_tube['x'])
