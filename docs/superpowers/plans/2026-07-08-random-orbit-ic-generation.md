@@ -439,7 +439,8 @@ def test_mge_to_agama_density_total_mass_is_positive_and_finite():
 
 
 def test_build_agama_potential_stellar_only_is_finite_and_positive():
-    from dynamite.random_ic import build_agama_potential, mge_to_agama_density
+    from dynamite.random_ic import (build_agama_potential,
+                                    mge_to_agama_density, circular_velocity)
     stellar_density = mge_to_agama_density(_fake_mge_pot_data(),
                                            distance_kpc=10000.0,
                                            inclination_rad=np.pi / 2)
@@ -450,13 +451,14 @@ def test_build_agama_potential_stellar_only_is_finite_and_positive():
         bh_scale=0.0,
     )
     rho = pot.density(1.0, 0.0, 0.0)
-    vcirc = pot.circularVelocity(1.0)
+    vcirc = circular_velocity(pot, 1.0)
     assert np.isfinite(rho) and rho > 0
     assert np.isfinite(vcirc) and vcirc > 0
 
 
 def test_build_agama_potential_with_bh_increases_inner_vcirc():
-    from dynamite.random_ic import build_agama_potential, mge_to_agama_density
+    from dynamite.random_ic import (build_agama_potential,
+                                    mge_to_agama_density, circular_velocity)
     stellar_density = mge_to_agama_density(_fake_mge_pot_data(),
                                            distance_kpc=10000.0,
                                            inclination_rad=np.pi / 2)
@@ -470,7 +472,38 @@ def test_build_agama_potential_with_bh_increases_inner_vcirc():
     )
     # Adding a BH should raise circular velocity very close to the centre
     r_inner = 1e-3
-    assert pot_with_bh.circularVelocity(r_inner) > pot_no_bh.circularVelocity(r_inner)
+    assert circular_velocity(pot_with_bh, r_inner) > circular_velocity(pot_no_bh, r_inner)
+```
+
+**Correction from Task 1's findings:** the installed Agama (1.0.159) has
+no `circularVelocity()` method. Task 1's implementer worked around this
+with `sqrt(enclosedMass(r)/r)`, which implicitly assumes G=1 — correct
+only in the smoke test's toy all-ones unit system, **not** in the real
+astronomical units (Msun/kpc/km-s) this and later tasks use, where G is a
+real nonzero constant exposed as `agama.G` (confirmed used this way in
+Agama's own `schwarzlib.py`, e.g. `rho0 = (vcirc/rcore)**2 / (4*pi*agama.G)`).
+This task therefore adds a shared helper, `circular_velocity`, used
+everywhere a circular velocity is needed in this plan (Tasks 4, 4b, 5, 6)
+instead of repeating the formula:
+
+```python
+# append to dynamite/random_ic.py
+import numpy as np
+import agama
+
+
+def circular_velocity(potential, r):
+    """Circular velocity at radius r [length units] for a spherically-
+    averaged potential, via enclosed mass (Agama 1.0.159 has no
+    circularVelocity() method).
+
+    v_circ(r) = sqrt(G * M(<r) / r)
+
+    Uses agama.G (not 1) since this project's potentials are built in
+    real astronomical units (Msun, kpc-derived length, km/s), where G is
+    not 1 — unlike a toy all-ones unit system.
+    """
+    return np.sqrt(agama.G * potential.enclosedMass(r) / r)
 ```
 
 - [ ] **Step 2: Run test to verify it fails**
@@ -904,7 +937,7 @@ git commit -m "feat: sample orbit seed positions/velocities via Agama's native J
 - Test: `dev_tests/test_random_ic/test_ic_writer.py`
 
 **Interfaces:**
-- Consumes: output of `sample_seed_points` (Task 5), `agama.Potential` (for `circularVelocity`), `dithering: int`.
+- Consumes: output of `sample_seed_points` (Task 5), `agama.Potential` (for `circular_velocity`, the helper added in Task 4 to work around Agama 1.0.159 lacking `circularVelocity()` — see Task 4's correction note), `dithering: int`.
 - Produces: `dynamite.random_ic.dither_seeds(seeds, dithering, random_seed) -> dict` (same keys as `sample_seed_points`, but each array expanded from shape `(n_bundles,)` to `(n_bundles * dithering**3,)`), `dynamite.random_ic.write_ic_file(path, seeds, potential, nE, nI2, nI3)` (writes one IC file).
 
 - [ ] **Step 1: Write the failing test**
@@ -1068,7 +1101,7 @@ def write_ic_file(path, seeds, potential, nE, nI2, nI3):
     )
 
     r = np.sqrt(seeds['x']**2 + seeds['y']**2 + seeds['z']**2)
-    vcirc = np.array([potential.circularVelocity(ri) for ri in r])
+    vcirc = np.array([circular_velocity(potential, ri) for ri in r])
     rcirc = r
     tcirc = 2.0 * np.pi * rcirc / np.where(vcirc > 0, vcirc, 1.0)
 
