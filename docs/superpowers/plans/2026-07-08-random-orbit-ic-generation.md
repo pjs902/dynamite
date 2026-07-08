@@ -1099,9 +1099,34 @@ def test_write_ic_file_lines_are_parseable():
             f.readline()
             data_line = f.readline()
     parsed = parse_ic_line(data_line)
-    assert abs(parsed['x'] - 1.0) / 1.0 < 1e-9
+    # write_ic_file converts kpc (Agama/potential's units) to km (what
+    # the Fortran integrator expects) — see the CORRECTION note below,
+    # found by Task 8's real end-to-end run. The written x is the input
+    # x (1.0 kpc) times km-per-kpc, not the bare input value.
+    km_per_kpc = 3.0856775814913673e16
+    assert abs(parsed['x'] - 1.0 * km_per_kpc) / (1.0 * km_per_kpc) < 1e-9
     assert parsed['noreg'] == 0
 ```
+
+**CORRECTION (found by Task 8's real end-to-end run, root-caused via
+actual integrated trajectories, not guessed):** the original draft of
+`write_ic_file` below wrote `x`/`y`/`z`/`rcirc` straight through in kpc
+(matching the units `mge_to_agama_density`/`nfw_to_agama_density`/
+`sample_seed_points` all use internally), but the unmodified Fortran
+orbit integrator reads positions in **km**. Confirmed by comparing a
+real grid-based `begin.dat` (`rcirc ~ 4.7e15` km) against the buggy
+random-IC `begin.dat` (`rcirc ~ 0.18`, a bare kpc-scale number) — a
+~10^16 mismatch matching 1 kpc = 3.0857e16 km almost exactly. This
+silently produced orbits with a ~10^16-undersized initial radius,
+which — since angular momentum is conserved regardless of scale —
+integrated to angular momenta ~15 orders of magnitude below the
+Fortran's box/tube classification threshold for every single orbit
+(`|Lx|,|Ly|,|Lz| ~ 30-80` vs. a `dL=1e17`-scale threshold), regardless
+of the orbit's true tangential-velocity fraction. This is why every
+orbit classified as "box": not a sampling bug, a unit-conversion bug in
+the file writer. Velocities need no equivalent fix — Agama's sampled
+velocities and the Fortran integrator's expected units are both km/s
+already.
 
 - [ ] **Step 2: Run test to verify it fails**
 
@@ -1193,9 +1218,20 @@ def write_ic_file(path, seeds, potential, nE, nI2, nI3):
         f"header product {nE}*{nI2}*{nI3}={nE*nI2*nI3} != n_total={n_total}"
     )
 
-    r = np.sqrt(seeds['x']**2 + seeds['y']**2 + seeds['z']**2)
-    vcirc = np.array([circular_velocity(potential, ri) for ri in r])
-    rcirc = r
+    # r (and vcirc via circular_velocity/enclosedMass) must stay in kpc
+    # here -- that's the potential's own internal unit, set up by
+    # mge_to_agama_density/nfw_to_agama_density. Only the WRITTEN
+    # x/y/z/rcirc need converting to km, which is what the Fortran
+    # integrator actually reads. Velocities need no conversion -- Agama's
+    # sampled velocities and the Fortran integrator's expected units are
+    # both km/s already.
+    KM_PER_KPC = 3.0856775814913673e16
+    r_kpc = np.sqrt(seeds['x']**2 + seeds['y']**2 + seeds['z']**2)
+    vcirc = np.array([circular_velocity(potential, ri) for ri in r_kpc])
+    x_km = seeds['x'] * KM_PER_KPC
+    y_km = seeds['y'] * KM_PER_KPC
+    z_km = seeds['z'] * KM_PER_KPC
+    rcirc = r_kpc * KM_PER_KPC
     tcirc = 2.0 * np.pi * rcirc / np.where(vcirc > 0, vcirc, 1.0)
 
     with open(path, 'w') as f:
@@ -1206,7 +1242,7 @@ def write_ic_file(path, seeds, potential, nE, nI2, nI3):
             iI3 = i % nI3 + 1
             line = format_ic_line(
                 iE=iE, iI2=iI2, iI3=iI3,
-                x=seeds['x'][i], y=seeds['y'][i], z=seeds['z'][i],
+                x=x_km[i], y=y_km[i], z=z_km[i],
                 vx=seeds['vx'][i], vy=seeds['vy'][i], vz=seeds['vz'][i],
                 rcirc=rcirc[i], tcirc=tcirc[i], vcirc=vcirc[i], noreg=0,
             )
