@@ -3,7 +3,9 @@ NGC6278 config: orbit IC generation -> real Fortran orbit integration ->
 orbit classification -> NNLS weight solving.
 
 These tests invoke the real legacy_fortran binaries via subprocess and are
-NOT fast (minutes per test even for this small 120-orbit config). Run with:
+NOT fast (minutes per test; orbit count is set by the configs'
+``nE``/``nI2``/``nI3``/``dithering`` -- see the yaml files for the
+current per-family orbit count). Run with:
 
     conda run -n gc-diag python -m pytest dev_tests/test_random_ic/test_end_to_end.py \
         -v -m slow --timeout=1800
@@ -136,6 +138,7 @@ def test_random_ic_produces_valid_orbit_library(monkeypatch):
     counts = {
         key: int(np.sum(mask)) for key, mask in classification.items()
     }
+    print(f'random n_total={n_total} counts={counts}')
     n_other = counts['bool_other']
     assert n_other < 0.5 * n_total, (
         f"{n_other}/{n_total} orbits classified as 'other' (unclassifiable) "
@@ -182,6 +185,23 @@ def test_random_ic_chi2_is_comparable_to_grid(monkeypatch):
     chi2_random = model_random.chi2
 
     print(f'chi2_grid={chi2_grid}, chi2_random={chi2_random}')
+
+    orblib_grid.read_orbit_property_file()
+    orblib_random.read_orbit_property_file()
+    orblib_grid.classify_orbits()
+    orblib_random.classify_orbits()
+    counts_grid = {
+        key: int(np.sum(mask))
+        for key, mask in orblib_grid.orb_classification.items()
+    }
+    counts_random = {
+        key: int(np.sum(mask))
+        for key, mask in orblib_random.orb_classification.items()
+    }
+    n_total_grid = orblib_grid.orb_classification['bool_box'].size
+    n_total_random = orblib_random.orb_classification['bool_box'].size
+    print(f'grid   n_total={n_total_grid} counts={counts_grid}')
+    print(f'random n_total={n_total_random} counts={counts_random}')
 
     # This is a proof-of-concept sanity check, not a strict quality bar:
     # random sampling should be in the same order of magnitude, not off
