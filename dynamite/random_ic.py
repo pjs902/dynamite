@@ -369,3 +369,129 @@ def write_ic_file(path, seeds, potential, nE, nI2, nI3):
                 rcirc=rcirc[i], tcirc=tcirc[i], vcirc=vcirc[i], noreg=0,
             )
             f.write(line + '\n')
+
+
+def generate_ic_files(orblib_instance):
+    """Generate begin.dat/beginbox.dat using the Agama-backed sampler.
+
+    Parameters
+    ----------
+    orblib_instance : dynamite.orblib.OrbitLibrary
+        Must already have .stars, .system, .parset, .settings, .mod_dir
+        set (true for any OrbitLibrary at the point get_orbit_ics is
+        called).
+    """
+    from dynamite import physical_system as physys
+    stars = orblib_instance.stars
+    system = orblib_instance.system
+    parset = orblib_instance.parset
+    settings = orblib_instance.settings
+
+    bh = system.get_component_from_class(physys.Plummer)
+    dh_list = system.get_all_dark_non_plummer_components()
+    if len(dh_list) > 1:
+        raise ValueError('Zero or one non-plummer dark component should be '
+                         f'present, not {len(dh_list)}.')
+    dh_component = dh_list[0] if dh_list else None
+
+    # NOTE: bar/disk systems store viewing angles directly in the parset
+    # (theta-/psi-/phi-{name}) rather than via (p,q,u), since
+    # BarDiskComponent's par = ['theta', 'psi', 'phi']
+    # (physical_system.py:1006), unlike plain TriaxialVisibleComponent's
+    # par = ['q', 'p', 'u']. This function only implements the
+    # (p, q, u) -> triax_pqu2tpp() path used for non-bar triaxial systems
+    # (matching this plan's synthetic validation target); a bar/disk
+    # system would KeyError on parset[f'q-{stars.name}'] below. Flagging
+    # rather than fixing since no bar/disk-aware density/potential
+    # construction exists elsewhere in this module either (e.g.
+    # mge_to_agama_density has no disk_pot handling) -- wiring up
+    # ic_generator='random' for bar/disk systems is a separate, larger
+    # piece of work.
+    q = parset[f'q-{stars.name}']
+    p = parset[f'p-{stars.name}']
+    u = parset[f'u-{stars.name}']
+    theta, psi, phi = stars.triax_pqu2tpp(p, q, u)
+
+    stellar_density = mge_to_agama_density(
+        stars.mge_pot.data, distance_kpc=system.distMPc * 1e3,
+        inclination_rad=theta,
+    )
+    dh_density = None
+    if dh_component is not None:
+        # Task 4b found: dynamite's NFW component is parametrized by
+        # (c, f) -- concentration and dark-matter mass fraction -- NOT
+        # (rho_c, r_c) directly. The conversion happens only inside
+        # legacy_fortran/dmpotent.f90's dm_setup(), case(1):
+        #   rho_c = (200/3) * rho_crit * c^3 / (ln(1+c) - c/(1+c))
+        #   r_c = (3 / (800*pi*rho_crit*c^3) * f * M_stars_tot) ** (1/3)
+        # replicated here in Python. system.RHO_CRIT (set in
+        # config_reader.py:474-475) is numerically identical to the
+        # Fortran's rho_crit, in the SAME units (Msun/km^3, r_c in km --
+        # confirmed by the Fortran's own print statement) -- NOT the
+        # kpc-based units mge_to_agama_density/nfw_to_agama_density use
+        # elsewhere in this module. Convert before passing in.
+        #
+        # Correction vs. the plan brief: dynamite also supports an
+        # NFW_m200_c dark-halo class (physical_system.py:1156) whose
+        # parset has no 'c-{name}' key at all -- only 'f-{name}' -- with
+        # c derived from the m200-c relation via dh.get_c200(system,
+        # parset) (see physical_system.py:1172-1197, and the same branch
+        # already handled in orblib.py's create_fortran_input_orblib,
+        # lines ~206-211). Reading parset[f'c-{dh_component.name}']
+        # unconditionally, as the brief's literal code does, would raise
+        # a KeyError for any model using NFW_m200_c. Branch on the
+        # component class to match the existing Fortran-path precedent.
+        if isinstance(dh_component, physys.NFW_m200_c):
+            c = dh_component.get_c200(system, parset)
+        else:
+            c = parset[f'c-{dh_component.name}']
+        f = parset[f'f-{dh_component.name}']
+        M_stars_tot = stars.get_M_stars_tot(system.distMPc, parset)
+        rho_crit_km = system.RHO_CRIT  # Msun/km^3
+        rho_c_km = (200.0 / 3.0) * rho_crit_km * c ** 3 \
+            / (np.log(1 + c) - c / (1 + c))
+        r_c_km = (3.0 / (800.0 * np.pi * rho_crit_km * c ** 3)
+                 * f * M_stars_tot) ** (1.0 / 3.0)
+        km_per_kpc = 3.0856775814913673e16  # 1 kpc in km
+        rho_c_kpc = rho_c_km * km_per_kpc ** 3  # Msun/km^3 -> Msun/kpc^3
+        r_c_kpc = r_c_km / km_per_kpc  # km -> kpc
+        dh_density = nfw_to_agama_density(rho_c=rho_c_kpc, r_c=r_c_kpc)
+    combined_density = agama.Density(stellar_density, dh_density) \
+        if dh_density is not None else stellar_density
+    potential = build_agama_potential(
+        stellar_density=stellar_density,
+        dh_density=dh_density,
+        bh_mass=parset[f"m-{bh.name}"],
+        bh_scale=parset[f"a-{bh.name}"],
+    )
+
+    n_bundles = (settings['nE'] * settings['nI2'] * settings['nI3']) \
+        // (settings['dithering'] ** 3)
+    box_fraction = settings.get('ic_generator_box_fraction', 0.2)
+    random_seed = settings['random_seed']
+    # kappa=None (spherical, non-rotating) is correct for this plan's
+    # small synthetic validation config, but NOT for a real rotating
+    # system like omega Centauri -- a production application of this
+    # feature to omega Cen needs a nonzero ic_generator_kappa config
+    # value here. Not wiring up that config knob in this plan since the
+    # validation target doesn't need it; flagging so it isn't silently
+    # forgotten.
+    kappa = settings.get('ic_generator_kappa', None)
+
+    seeds = sample_seed_points(combined_density, potential, n_bundles,
+                               box_fraction, beta=0.0,
+                               random_seed=random_seed, kappa=kappa)
+    box_only = {k: v[seeds['is_box']] for k, v in seeds.items()}
+    tube_only = {k: v[~seeds['is_box']] for k, v in seeds.items()}
+
+    dithered_tube = dither_seeds(tube_only, settings['dithering'],
+                                random_seed)
+    dithered_box = dither_seeds(box_only, settings['dithering'],
+                               random_seed + 1)
+
+    n_tube = len(dithered_tube['x'])
+    n_box = len(dithered_box['x'])
+    write_ic_file(orblib_instance.mod_dir + 'datfil/begin.dat',
+                 dithered_tube, potential, nE=n_tube, nI2=1, nI3=1)
+    write_ic_file(orblib_instance.mod_dir + 'datfil/beginbox.dat',
+                 dithered_box, potential, nE=n_box, nI2=1, nI3=1)

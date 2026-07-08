@@ -468,8 +468,18 @@ class LegacyOrbitLibrary(OrbitLibrary):
             f.close()
 
     def get_orbit_ics(self):
-        """Run the Fortran executable to calculate orbit ICs
+        """Calculate orbit initial conditions.
+
+        Uses the Fortran orbitstart/orbitstart_bar binary by default, or
+        dynamite.random_ic's Agama-backed sampler if orblib_settings'
+        ic_generator is set to 'random'.
         """
+        if self.settings.get('ic_generator', 'grid') == 'random':
+            from dynamite import random_ic
+            self.logger.info(f'Calculating initial conditions (random/Agama)'
+                             f' for {self.mod_dir}.')
+            random_ic.generate_ic_files(self)
+            return
         cur_dir = os.getcwd()
         os.chdir(self.mod_dir)
         self.logger.info(f'Calculating initial conditions for {self.mod_dir}.')
