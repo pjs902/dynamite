@@ -207,3 +207,45 @@ def nfw_to_agama_density(rho_c, r_c, rcutoff=None):
     return agama.Density(type='spheroid', alpha=1, beta=3, gamma=1,
                          densitynorm=rho_c, scaleradius=r_c,
                          outercutoffradius=rcutoff)
+
+
+def sample_seed_points(density, potential, n_bundles, box_fraction, beta,
+                       random_seed):
+    """Sample orbit seed positions and velocities via Agama's native
+    axisymmetric-Jeans density sampling.
+
+    A `box_fraction` of seeds get vy forced to zero after sampling
+    (box-family), matching dynamite's existing a priori box-orbit
+    convention -- Agama/Forstand itself has no such split (confirmed:
+    no "box" orbit family anywhere in Agama's schwarzlib.py or
+    example_forstand.py), this is purely to keep feeding dynamite's
+    existing two-Fortran-integrator-binary architecture unchanged.
+
+    Parameters
+    ----------
+    density : agama.Density -- the combined stellar+halo density to draw
+        positions from (same object passed into build_agama_potential)
+    potential : agama.Potential -- full potential (stars+halo+BH), used
+        by Agama internally to solve the Jeans equations self-
+        consistently
+    n_bundles : int -- number of distinct orbit bundles to seed
+    box_fraction : float in [0, 1) -- fraction seeded as box-family
+    beta : float -- velocity anisotropy passed to Agama's Jeans solver
+        (0 = isotropic)
+    random_seed : int
+
+    Returns
+    -------
+    dict with keys x, y, z, vx, vy, vz, is_box (each shape (n_bundles,))
+    """
+    agama.setRandomSeed(random_seed)  # Agama has its own RNG (see
+                                      # example_forstand.py's agama.setRandomSeed)
+    points, _ = density.sample(n_bundles, potential=potential, beta=beta)
+    x, y, z, vx, vy, vz = points.T
+
+    rng = np.random.default_rng(random_seed)
+    is_box = rng.random(n_bundles) < box_fraction
+    vy = np.where(is_box, 0.0, vy)
+
+    return {'x': x, 'y': y, 'z': z, 'vx': vx, 'vy': vy, 'vz': vz,
+           'is_box': is_box}
