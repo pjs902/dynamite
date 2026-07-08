@@ -210,10 +210,20 @@ def nfw_to_agama_density(rho_c, r_c, rcutoff=None):
 
 
 def sample_seed_points(density, potential, n_bundles, box_fraction, beta,
-                       random_seed):
+                       random_seed, kappa=None):
     """Sample orbit seed positions and velocities via Agama's native
-    spherical-Jeans density sampling (via density.sample(..., potential=...,
-    beta=...) with no kappa= parameter).
+    Jeans density sampling -- spherical if kappa is None, axisymmetric
+    with net rotation if kappa is a nonzero float (Agama's `kappa=1/-1`
+    convention for rotation sense).
+
+    **kappa must be exposed, not hardcoded away.** An earlier draft of
+    this function assumed dynamite's targets (e.g. omega Centauri) are
+    non-rotating and omitted kappa entirely -- omega Cen is in fact a
+    well-documented rotating cluster, so any real application of this
+    function to it needs kappa set to a nonzero value. This plan's own
+    tests still exercise the kappa=None/spherical default, since the
+    small synthetic validation config used in Task 8 has no rotation to
+    model -- but the parameter itself must exist.
 
     A `box_fraction` of seeds get vy forced to zero after sampling
     (box-family), matching dynamite's existing a priori box-orbit
@@ -234,6 +244,9 @@ def sample_seed_points(density, potential, n_bundles, box_fraction, beta,
     beta : float -- velocity anisotropy passed to Agama's Jeans solver
         (0 = isotropic)
     random_seed : int
+    kappa : float or None -- rotation sense passed to Agama's Jeans
+        solver (None = spherical/no rotation, nonzero = axisymmetric
+        with rotation in that sense)
 
     Returns
     -------
@@ -241,7 +254,10 @@ def sample_seed_points(density, potential, n_bundles, box_fraction, beta,
     """
     agama.setRandomSeed(random_seed)  # Agama has its own RNG (see
                                       # example_forstand.py's agama.setRandomSeed)
-    points, _ = density.sample(n_bundles, potential=potential, beta=beta)
+    sample_kwargs = dict(potential=potential, beta=beta)
+    if kappa is not None:
+        sample_kwargs['kappa'] = kappa
+    points, _ = density.sample(n_bundles, **sample_kwargs)
     x, y, z, vx, vy, vz = points.T
 
     rng = np.random.default_rng(random_seed)
