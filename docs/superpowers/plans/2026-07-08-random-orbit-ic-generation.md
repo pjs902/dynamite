@@ -1288,10 +1288,30 @@ def generate_ic_files(orblib_instance):
     )
     dh_density = None
     if dh_component is not None:
-        dh_density = nfw_to_agama_density(
-            rho_c=parset[f'rho_c-{dh_component.name}'],
-            r_c=parset[f'r_c-{dh_component.name}'],
-        )  # adjust parset key names to match Task 4b's Step 1 findings
+        # Task 4b found: dynamite's NFW component is parametrized by
+        # (c, f) — concentration and dark-matter mass fraction — NOT
+        # (rho_c, r_c) directly. The conversion happens only inside
+        # legacy_fortran/dmpotent.f90's dm_setup(), case(1):
+        #   rho_c = (200/3) * rho_crit * c^3 / (ln(1+c) - c/(1+c))
+        #   r_c = (3 / (800*pi*rho_crit*c^3) * f * M_stars_tot) ** (1/3)
+        # replicated here in Python. system.RHO_CRIT (set in
+        # config_reader.py:474-475) is numerically identical to the
+        # Fortran's rho_crit, in the SAME units (Msun/km^3, r_c in km —
+        # confirmed by the Fortran's own print statement) — NOT the
+        # kpc-based units mge_to_agama_density/nfw_to_agama_density use
+        # elsewhere in this module. Convert before passing in.
+        c = parset[f'c-{dh_component.name}']
+        f = parset[f'f-{dh_component.name}']
+        M_stars_tot = stars.get_M_stars_tot(system.distMPc, parset)
+        rho_crit_km = system.RHO_CRIT  # Msun/km^3
+        rho_c_km = (200.0 / 3.0) * rho_crit_km * c ** 3 \
+            / (np.log(1 + c) - c / (1 + c))
+        r_c_km = (3.0 / (800.0 * np.pi * rho_crit_km * c ** 3)
+                 * f * M_stars_tot) ** (1.0 / 3.0)
+        km_per_kpc = 3.0856775814913673e16  # 1 kpc in km
+        rho_c_kpc = rho_c_km * km_per_kpc ** 3  # Msun/km^3 -> Msun/kpc^3
+        r_c_kpc = r_c_km / km_per_kpc  # km -> kpc
+        dh_density = nfw_to_agama_density(rho_c=rho_c_kpc, r_c=r_c_kpc)
     combined_density = agama.Density(stellar_density, dh_density) \
         if dh_density is not None else stellar_density
     potential = build_agama_potential(
