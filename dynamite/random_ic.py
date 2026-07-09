@@ -686,9 +686,27 @@ def generate_ic_files(orblib_instance):
     # seeds are built separately via make_box_seeds (from rest at
     # turning points, matching the classic Schwarzschild recipe), so we
     # only request the non-box (tube) pool here.
-    tube_seeds = sample_seed_points(combined_density, potential, n_bundles,
-                                    beta=0.0, random_seed=random_seed,
-                                    kappa=kappa)
+    #
+    # ic_generator_regimes is optional and additive: when absent, this
+    # takes the exact same code path (single sample_seed_points call,
+    # beta=0.0) already validated at chi2 ratio 6.01x/4.08x (480/960
+    # orbits) -- default behavior is provably unchanged, not merely
+    # behaviorally similar via a length-1 regime list. When present, it
+    # must be a list of [beta, kappa] pairs (kappa may be null/None per
+    # pair), each getting an EQUAL share of n_bundles -- see
+    # sample_multi_regime_seeds's docstring for why equal shares matter.
+    regimes = settings.get('ic_generator_regimes', None)
+    if regimes is not None:
+        tube_seeds = sample_multi_regime_seeds(
+            combined_density, potential, n_bundles,
+            regimes=[tuple(r) for r in regimes],
+            random_seed=random_seed,
+        )
+    else:
+        tube_seeds = sample_seed_points(combined_density, potential,
+                                        n_bundles, beta=0.0,
+                                        random_seed=random_seed,
+                                        kappa=kappa)
     box_seeds = make_box_seeds(tube_seeds, potential)
     # NOTE: dither_seeds (Task 6, unchanged) adds a small velocity
     # perturbation for dithering>1 that isn't aware box orbits should
