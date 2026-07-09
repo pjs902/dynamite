@@ -8,7 +8,6 @@ them without any changes.
 
 import numpy as np
 import agama
-from scipy.optimize import brentq
 
 # Column widths matching Fortran format (3I5, 9ES30.10, I4)
 _INT_WIDTH = 5
@@ -437,43 +436,6 @@ def write_ic_file(path, seeds, potential, nE, nI2, nI3):
                 rcirc=rcirc[i], tcirc=tcirc[i], vcirc=vcirc[i], noreg=0,
             )
             f.write(line + '\n')
-
-
-def compute_orbit_energy(potential, x, y, z, vx, vy, vz):
-    """Total (specific) orbital energy: potential + kinetic, in the
-    potential's own units (kpc/km/s-consistent internally -- this value
-    is only ever compared to itself, so no unit conversion is needed
-    here regardless of what units downstream file-writing uses)."""
-    return potential.potential(x, y, z) + 0.5 * (vx**2 + vy**2 + vz**2)
-
-
-def find_turning_point_radius(potential, direction, energy,
-                              r_max_kpc=1e4):
-    """Find r such that potential.potential(r*direction) == energy, via
-    bisection. For any physically sensible mass distribution (density
-    peak at/near the origin, Phi monotonically increasing outward from
-    a negative value toward 0 at infinity), and a bound orbit's energy
-    (energy < 0), Phi(r=0-ish) <= energy <= Phi(r_max) for a sufficiently
-    large r_max, so brentq has a valid bracket.
-
-    Parameters
-    ----------
-    potential : agama.Potential
-    direction : (3,) unit vector
-    energy : float -- the orbit's total energy (from compute_orbit_energy)
-    r_max_kpc : float -- outer bracket for the root-find; must be large
-        enough that potential.potential(r_max_kpc*direction) > energy
-        for every orbit energy this system produces -- 1e4 kpc is a very
-        generous default for a stellar system.
-
-    Returns
-    -------
-    float -- turning-point radius
-    """
-    def f(r):
-        pos = r * direction
-        return potential.potential(pos[0], pos[1], pos[2]) - energy
-    return brentq(f, 1e-8, r_max_kpc)
 
 
 def make_box_seeds(tube_seeds, potential):
