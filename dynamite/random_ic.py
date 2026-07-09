@@ -657,18 +657,29 @@ def generate_ic_files(orblib_instance):
     # must be a list of [beta, kappa] pairs (kappa may be null/None per
     # pair), each getting an EQUAL share of n_bundles -- see
     # sample_multi_regime_seeds's docstring for why equal shares matter.
-    regimes = settings.get('ic_generator_regimes', None)
-    if regimes is not None:
-        tube_seeds = sample_multi_regime_seeds(
-            combined_density, potential, n_bundles,
-            regimes=[tuple(r) for r in regimes],
-            random_seed=random_seed,
+    if settings.get('ic_generator') == 'random_jeans':
+        from dynamite import random_ic_jeans
+        anisotropy_b = settings.get('anisotropy_b', 1.0)
+        perturbation_scales = settings.get('jeans_perturbation_scales',
+                                           None)
+        tube_seeds = random_ic_jeans.sample_jeans_regimes(
+            potential, combined_density, p, q, n_bundles,
+            settings['nE'], settings['logrmin'], settings['logrmax'],
+            anisotropy_b, perturbation_scales, random_seed,
         )
     else:
-        tube_seeds = sample_seed_points(combined_density, potential,
-                                        n_bundles, beta=0.0,
-                                        random_seed=random_seed,
-                                        kappa=kappa)
+        regimes = settings.get('ic_generator_regimes', None)
+        if regimes is not None:
+            tube_seeds = sample_multi_regime_seeds(
+                combined_density, potential, n_bundles,
+                regimes=[tuple(r) for r in regimes],
+                random_seed=random_seed,
+            )
+        else:
+            tube_seeds = sample_seed_points(combined_density, potential,
+                                            n_bundles, beta=0.0,
+                                            random_seed=random_seed,
+                                            kappa=kappa)
     box_seeds = make_box_seeds(tube_seeds, potential)
     # NOTE: dither_seeds (Task 6, unchanged) adds a small velocity
     # perturbation for dithering>1 that isn't aware box orbits should

@@ -111,9 +111,11 @@ class Settings(object):
             self.orblib_settings['ic_generator'] = 'grid'
             self.logger.info("No value given for orblib setting "
                              "ic_generator - set to its default 'grid'.")
-        if self.orblib_settings['ic_generator'] not in ('grid', 'random'):
-            text = "orblib_settings: ic_generator must be 'grid' or " \
-                   f"'random', but is {self.orblib_settings['ic_generator']!r}."
+        if self.orblib_settings['ic_generator'] not in \
+                ('grid', 'random', 'random_jeans'):
+            text = "orblib_settings: ic_generator must be 'grid', " \
+                "'random', or 'random_jeans', but is " \
+                f"{self.orblib_settings['ic_generator']!r}."
             self.logger.error(text)
             raise ValueError(text)
         self.logger.debug('Settings validated.')

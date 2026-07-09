@@ -474,7 +474,7 @@ class LegacyOrbitLibrary(OrbitLibrary):
         dynamite.random_ic's Agama-backed sampler if orblib_settings'
         ic_generator is set to 'random'.
         """
-        if self.settings.get('ic_generator', 'grid') == 'random':
+        if self.settings.get('ic_generator', 'grid') in ('random', 'random_jeans'):
             from dynamite import random_ic
             self.logger.info(f'Calculating initial conditions (random/Agama)'
                              f' for {self.mod_dir}.')
