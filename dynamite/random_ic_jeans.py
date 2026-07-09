@@ -153,3 +153,83 @@ def jeans_moments_batch(R, z, potential, density, anisotropy_b=1.0,
 
     return {'v_streaming': v_streaming, 'sigma_R': sigma_R,
             'sigma_z': sigma_z, 'sigma_phi': np.sqrt(sigma_phi2)}
+
+
+def sample_jeans_seeds(potential, density, p, q, n_bundles, nE, logrmin,
+                       logrmax, anisotropy_b, random_seed,
+                       streaming_scale=1.0):
+    """One regime: sample positions via sample_shell_positions, assign
+    velocities via jeans_moments_batch, draw a Gaussian velocity around
+    the streaming mean in cylindrical (R, phi, z) and convert to
+    Cartesian.
+
+    streaming_scale multiplies the Jeans-derived v_streaming before
+    adding dispersion -- used by sample_jeans_regimes to build
+    perturbation regimes without duplicating this function's body.
+
+    Returns
+    -------
+    dict with keys x, y, z, vx, vy, vz (each shape matching
+    sample_shell_positions' output for n_bundles/nE)
+    """
+    pos = sample_shell_positions(p, q, n_bundles, nE, logrmin, logrmax,
+                                 random_seed)
+    x, y, z = pos['x'], pos['y'], pos['z']
+    R = np.sqrt(x ** 2 + y ** 2)
+    moments = jeans_moments_batch(R, z, potential, density, anisotropy_b)
+
+    rng = np.random.default_rng(random_seed + 1)
+    phi = np.arctan2(y, x)
+    vR = rng.normal(0.0, moments['sigma_R'])
+    vz = rng.normal(0.0, moments['sigma_z'])
+    vphi = (streaming_scale * moments['v_streaming']
+           + rng.normal(0.0, moments['sigma_phi']))
+    vx = vR * np.cos(phi) - vphi * np.sin(phi)
+    vy = vR * np.sin(phi) + vphi * np.cos(phi)
+    return {'x': x, 'y': y, 'z': z, 'vx': vx, 'vy': vy, 'vz': vz}
+
+
+def sample_jeans_regimes(potential, density, p, q, n_bundles, nE,
+                         logrmin, logrmax, anisotropy_b,
+                         perturbation_scales, random_seed):
+    """Center regime (self-consistent Jeans solve, streaming_scale=1.0,
+    anisotropy_b as given) plus a fixed set of perturbation regimes
+    (scaled streaming and/or scaled anisotropy_b), equal shares,
+    concatenated -- same equal-share philosophy as
+    random_ic.sample_multi_regime_seeds, applied to Jeans-derived
+    velocities instead of Agama's beta/kappa.
+
+    Parameters
+    ----------
+    perturbation_scales : dict or None -- e.g.
+        {'streaming': [0.5, 1.5], 'anisotropy_b': [0.5, 2.0]}. None or
+        {} means center-regime-only (no perturbations) -- in that case
+        this function returns EXACTLY what sample_jeans_seeds(...,
+        streaming_scale=1.0) would, since it becomes a single-regime
+        equal share of the full n_bundles.
+
+    Returns
+    -------
+    dict with keys x, y, z, vx, vy, vz. If n_bundles is not evenly
+    divisible by the regime count, the total is silently smaller than
+    n_bundles -- same convention as sample_multi_regime_seeds.
+    """
+    perturbation_scales = perturbation_scales or {}
+    streaming_scales = perturbation_scales.get('streaming', [])
+    aniso_scales = perturbation_scales.get('anisotropy_b', [])
+
+    regime_specs = [(1.0, anisotropy_b)]
+    regime_specs += [(s, anisotropy_b) for s in streaming_scales]
+    regime_specs += [(1.0, anisotropy_b * s) for s in aniso_scales]
+
+    n_regimes = len(regime_specs)
+    share = n_bundles // n_regimes
+    seed_lists = {key: [] for key in ('x', 'y', 'z', 'vx', 'vy', 'vz')}
+    for i, (stream_scale, aniso_b) in enumerate(regime_specs):
+        seeds = sample_jeans_seeds(potential, density, p, q, share, nE,
+                                   logrmin, logrmax, aniso_b,
+                                   random_seed=random_seed + i,
+                                   streaming_scale=stream_scale)
+        for key in seed_lists:
+            seed_lists[key].append(seeds[key])
+    return {key: np.concatenate(arrays) for key, arrays in seed_lists.items()}
