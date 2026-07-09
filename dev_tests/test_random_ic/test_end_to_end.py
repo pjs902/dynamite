@@ -280,3 +280,67 @@ def test_multi_regime_produces_valid_orbit_library_and_comparable_chi2(monkeypat
         f"orbit library collapsed onto a single classification type -- "
         f"counts: {counts}"
     )
+
+
+@pytest.mark.slow
+def test_symmetric_kappa_captures_more_rotation_than_single_kappa(monkeypatch):
+    """Validates Open Item #2 from docs/superpowers/plans/2026-07-09-
+    random-ic-go-forward-plan.md: a single fixed-sign
+    ic_generator_kappa under-represents a rotating target's velocity
+    field (confirmed this session: single-kappa v range was [-67,42]
+    km/s vs. the NGC6278 mock's grid-model v range of [-448,366] km/s).
+    Symmetric +/-kappa pairs across a beta spread should let NNLS
+    discover more of the rotation signal than a single positive kappa
+    can, since only that one regime's orbits are available to build up
+    net rotation."""
+    monkeypatch.chdir(CONFIG_DIR)
+    from dynamite import config_reader, model as dyn_model, analysis
+
+    c_single = config_reader.Configuration(
+        'user_test_config_ml_random_ic.yaml', reset_existing_output=True)
+    c_sym = config_reader.Configuration(
+        'user_test_config_ml_random_ic_symkappa.yaml',
+        reset_existing_output=True)
+
+    model_single = dyn_model.Model(config=c_single,
+                                   parset=c_single.parspace.get_parset())
+    model_single.setup_directories()
+    _register_model_in_all_models_table(c_single, model_single)
+    model_sym = dyn_model.Model(config=c_sym,
+                                parset=c_sym.parspace.get_parset())
+    model_sym.setup_directories()
+    _register_model_in_all_models_table(c_sym, model_sym)
+
+    orblib_single = model_single.get_orblib()
+    orblib_sym = model_sym.get_orblib()
+    model_single.get_weights(orblib_single)
+    model_sym.get_weights(orblib_sym)
+
+    chi2_single = model_single.chi2
+    chi2_sym = model_sym.chi2
+    print(f'chi2_single_kappa={chi2_single}, chi2_symmetric_kappa={chi2_sym}')
+
+    assert np.isfinite(chi2_single)
+    assert np.isfinite(chi2_sym)
+    assert chi2_sym < 3 * chi2_single, (
+        f"symmetric-kappa chi2 ({chi2_sym}) is more than 3x the "
+        f"single-kappa baseline ({chi2_single}) -- regression, not the "
+        "expected improvement"
+    )
+
+    a_single = analysis.Analysis(config=c_single, model=model_single, kin_set=0)
+    a_sym = analysis.Analysis(config=c_sym, model=model_sym, kin_set=0)
+    v_single = a_single.get_gh_model_kinematic_maps(
+        v_sigma_option='fit', kinematics_as='table')['v']
+    v_sym = a_sym.get_gh_model_kinematic_maps(
+        v_sigma_option='fit', kinematics_as='table')['v']
+    range_single = float(v_single.max() - v_single.min())
+    range_sym = float(v_sym.max() - v_sym.min())
+    print(f'v range single-kappa={range_single:.1f} km/s, '
+          f'symmetric-kappa={range_sym:.1f} km/s')
+
+    assert range_sym > range_single, (
+        f"symmetric-kappa v range ({range_sym:.1f} km/s) did not exceed "
+        f"single-kappa v range ({range_single:.1f} km/s) -- Open Item "
+        "#2's hypothesis not confirmed on this mock"
+    )
