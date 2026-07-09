@@ -82,43 +82,41 @@ def test_make_box_seeds_zero_velocity_same_direction_matching_energy():
     end-to-end validation found box_fraction=1.0 forcing vy=0 does NOT
     guarantee L=0, and produced zero actually-box-classified orbits
     after real Fortran integration). The correct recipe launches each
-    box orbit from rest at the turning point of its paired tube orbit's
-    energy, along the tube orbit's own direction -- this test checks all
-    three properties directly against a real agama.Potential."""
-    from dynamite.random_ic import (sample_seed_points, make_box_seeds,
-                                    compute_orbit_energy)
+    box orbit from rest AT THE TUBE SEED'S OWN POSITION -- this test
+    checks all properties directly against a real agama.Potential.
+
+    CORRECTION (2026-07-09): assertion (c) used to check that the box
+    orbit's potential energy (at rest) equalled the paired tube orbit's
+    TOTAL energy (potential + kinetic), found via a turning-point
+    root-find along the tube orbit's direction. A real diagnostic on an
+    integrated random-IC orbit library found that recipe pushes box
+    seed radii systematically outward of the tube seed's own radius
+    (100% of a real sampled population had r_turn > r_seed, mean ratio
+    2.23x) -- outer box seeds are more exposed to triaxial-torque
+    angular-momentum growth during integration, which was root-caused
+    as the reason random-IC box classification (5.0%) fell far short of
+    the grid method's (27.9%) at matched orbit counts. The fix seeds
+    box orbits at rest at the tube seed's OWN position (no kinetic-
+    energy term added, matching legacy_fortran/orbitstart_f.f90's own
+    convention: Epot(i) = ip_potent(rcirc(i)) is potential-only). This
+    still guarantees L=0 trivially (v=0 at any position has L = r x v =
+    0 regardless of energy), so assertion (a) is unaffected; assertions
+    (b)/(c) are simplified below since there's no root-find any more --
+    the box position IS the tube seed's position by construction, not
+    merely same-direction/same-energy."""
+    from dynamite.random_ic import sample_seed_points, make_box_seeds
     density, potential = _test_density_and_potential()
     tube_seeds = sample_seed_points(density, potential, n_bundles=50,
                                     beta=0.0, random_seed=42)
     box_seeds = make_box_seeds(tube_seeds, potential)
 
-    # (a) velocities are exactly zero
+    # (a) velocities are exactly zero -- L = r x v = 0 trivially
     for key in ('vx', 'vy', 'vz'):
         assert np.all(box_seeds[key] == 0.0)
     assert np.all(box_seeds['is_box'])
 
-    # (b) box positions lie along the same direction as the tube seeds
-    tube_pos = np.stack([tube_seeds['x'], tube_seeds['y'],
-                         tube_seeds['z']], axis=1)
-    box_pos = np.stack([box_seeds['x'], box_seeds['y'],
-                        box_seeds['z']], axis=1)
-    tube_dir = tube_pos / np.linalg.norm(tube_pos, axis=1, keepdims=True)
-    box_dir = box_pos / np.linalg.norm(box_pos, axis=1, keepdims=True)
-    np.testing.assert_allclose(box_dir, tube_dir, atol=1e-8)
-
-    # (c) potential energy at the box position (v=0) equals the tube
-    # seed's total energy (position + kinetic), to reasonable precision
-    tube_energy = np.array([
-        compute_orbit_energy(potential, tube_seeds['x'][i],
-                             tube_seeds['y'][i], tube_seeds['z'][i],
-                             tube_seeds['vx'][i], tube_seeds['vy'][i],
-                             tube_seeds['vz'][i])
-        for i in range(len(tube_seeds['x']))
-    ])
-    box_energy = np.array([
-        potential.potential(box_seeds['x'][i], box_seeds['y'][i],
-                            box_seeds['z'][i])
-        for i in range(len(box_seeds['x']))
-    ])
-    np.testing.assert_allclose(box_energy, tube_energy, rtol=1e-6,
-                               atol=1e-10)
+    # (b)/(c) box position is now IDENTICAL to the paired tube seed's
+    # position -- exact by construction, no root-find/energy comparison
+    # needed any more.
+    for key in ('x', 'y', 'z'):
+        np.testing.assert_array_equal(box_seeds[key], tube_seeds[key])

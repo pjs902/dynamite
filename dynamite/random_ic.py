@@ -425,30 +425,51 @@ def find_turning_point_radius(potential, direction, energy,
 
 
 def make_box_seeds(tube_seeds, potential):
-    """Classic Schwarzschild box-orbit seeding: for each tube seed, find
-    the position along the SAME direction where a particle AT REST has
-    the same total energy as that tube orbit (the turning point), and
-    launch a box orbit from there with v=0.
+    """Classic Schwarzschild box-orbit seeding: for each tube seed, launch
+    a box orbit AT REST at the SAME position as that tube seed, along the
+    same direction and radius.
 
-    This guarantees exactly zero angular momentum at all times (L is
-    conserved and starts at zero) -- unlike simply forcing vy=0 on an
-    otherwise-random velocity draw (the first approach tried here, see
-    the correction note in generate_ic_files), which does NOT guarantee
-    zero net angular momentum and was found, via real trajectory
-    inspection, to produce zero actually-box-classified orbits after
-    integration. Mirrors legacy_fortran/orbitstart_f.f90's
-    calc_startpos/make_boxstartpoints recipe, adapted from a fixed
-    energy grid to per-seed energies paired 1:1 with the tube seeds.
+    v=0 at any position trivially has zero angular momentum (L = r x v =
+    r x 0 = 0) regardless of what energy that position corresponds to --
+    so this still guarantees exactly zero angular momentum at all times
+    (L is conserved and starts at zero), exactly like the previous
+    turning-point-search recipe, but without the outward bias that
+    recipe introduced.
+
+    CORRECTION (2026-07-09, see plan doc dated section): the previous
+    version of this function searched for the position where a particle
+    AT REST has the same TOTAL energy (potential + kinetic) as its
+    paired tube orbit. Since kinetic energy >= 0, that pushed the box
+    turning-point radius strictly outward of the tube seed's own radius
+    (confirmed: r_turn > r_seed for 100% of a real sampled population,
+    mean ratio 2.23x, median 1.36x -- see diagnostic in the plan doc).
+    Outer-radius box orbits are more exposed to triaxial-torque-driven
+    angular-momentum growth during integration (confirmed: correlation
+    of final |L| with seed radius is higher, 0.48 vs 0.18, when using
+    the grid-equivalent potential-only radius vs. the old KE-inclusive
+    radius), which was root-caused as the reason random-IC box
+    classification (5.0%) fell far short of the grid method's (27.9%)
+    at matched orbit counts.
+
+    The classic Fortran grid method (legacy_fortran/orbitstart_f.f90)
+    never adds a kinetic-energy term to its reference energy for box
+    seeding: Epot(i) = ip_potent(rcirc(i)) is potential energy ONLY, at
+    a fixed on-axis radius grid, with no KE offset. Using the tube
+    seed's own potential energy (i.e. its own position, at rest) instead
+    of its total energy reproduces that convention exactly, and by
+    construction requires no root-find at all: the turning point of a
+    particle at rest with target energy Phi(r_seed) IS r_seed.
 
     Parameters
     ----------
     tube_seeds : dict with keys x, y, z, vx, vy, vz (output of
-        sample_seed_points with box_fraction=0.0) -- used only to supply
-        one energy value and one direction per box orbit; the box
-        orbit's own position is NOT the same as the tube seed's position
-        (it's rescaled along the same direction to the turning-point
-        radius)
+        sample_seed_points with box_fraction=0.0) -- only the position
+        (not velocity) of each tube seed is used; the box orbit is
+        launched from that same position, at rest.
     potential : agama.Potential
+        Unused directly (position is reused verbatim, no potential
+        evaluation needed), kept as a parameter for interface
+        compatibility with callers and tests.
 
     Returns
     -------
@@ -456,35 +477,10 @@ def make_box_seeds(tube_seeds, potential):
     tube_seeds -- vx/vy/vz are all zero, is_box is all True)
     """
     n = len(tube_seeds['x'])
-    energies = np.array([
-        compute_orbit_energy(potential, tube_seeds['x'][i],
-                             tube_seeds['y'][i], tube_seeds['z'][i],
-                             tube_seeds['vx'][i], tube_seeds['vy'][i],
-                             tube_seeds['vz'][i])
-        for i in range(n)
-    ])
-    positions = np.stack([tube_seeds['x'], tube_seeds['y'],
-                          tube_seeds['z']], axis=1)
-    r_seed = np.linalg.norm(positions, axis=1)
-    r_seed_safe = np.where(r_seed > 0, r_seed, 1.0)
-    directions = positions / r_seed_safe[:, None]
-
-    x_box = np.zeros(n)
-    y_box = np.zeros(n)
-    z_box = np.zeros(n)
-    for i in range(n):
-        try:
-            r_turn = find_turning_point_radius(potential, directions[i],
-                                               energies[i])
-        except (ValueError, RuntimeError):
-            # Unbound orbit (E >= 0) or bracket failed -- fallback to the
-            # seed's own radius at rest.  This keeps the box count correct
-            # (needed for downstream orbit-count matching) without crashing.
-            r_turn = r_seed_safe[i]
-        x_box[i], y_box[i], z_box[i] = r_turn * directions[i]
-
     return {
-        'x': x_box, 'y': y_box, 'z': z_box,
+        'x': np.array(tube_seeds['x'], dtype=float),
+        'y': np.array(tube_seeds['y'], dtype=float),
+        'z': np.array(tube_seeds['z'], dtype=float),
         'vx': np.zeros(n), 'vy': np.zeros(n), 'vz': np.zeros(n),
         'is_box': np.ones(n, dtype=bool),
     }

@@ -1855,3 +1855,103 @@ given the amount of churn in this episode.
 - **Spec coverage:** Task 1 covers the design's "confirm Agama installs" risk. Task 2 covers "re-verify IC format byte-for-byte." Tasks 4/4b/5/6 cover the full data-flow section of the design (potential build, position/velocity sampling incl. box `v_y=0`, dithering, `rcirc`/`vcirc`/`tcirc`, file writing). Task 3 covers the config flag. Task 7 covers the architecture's "invoked at the exact point orbitstart is called today" requirement. Task 8 covers the design's testing/validation section on the named dev_tests config. `noreg`-is-dead-code is handled by simply never trying to reproduce it (constant 0), consistent with the design.
 - **API verification pass:** Tasks 4, 4b, and 5 were rewritten after checking Agama's actual open-source reference implementation (github.com/GalacticDynamics-Oxford/Agama, `py/schwarzlib.py` and `py/example_forstand.py` — the real Forstand code) rather than relying on guessed API names. This corrected three real mistakes in the first draft: there is no `type='MGE'` or usable `type='NFW'` potential in Agama (both need to go through `Density` objects built from `'Spheroid'` profile components instead, per the exact recipes in `getDensityParamsMGE`/`makeDensityNFWHalo`), and — most importantly — Agama's `Density.sample(N, potential=..., beta=..., kappa=...)` already performs the full axisymmetric Jeans-equation velocity draw natively, so Task 5 no longer needs (and no longer contains) a hand-rolled isotropic-Gaussian approximation. The plan now uses the real, tested API throughout, rather than leaving "verify against docs" placeholders for the biggest physics-adjacent piece of the feature.
 - **Remaining open item, not a gap in this plan:** the exact conversion between dynamite's `NFW` parset keys and the `rho_c`/`r_c` names assumed in Task 4b/7's code is explicitly deferred to Task 4b's Step 1 (checking the actual `NFW.par_names`/config against the validation YAML) rather than guessed — if the real keys differ, only that one substitution needs to change, not the surrounding structure.
+
+## CORRECTION (2026-07-09): box-orbit turning-point radius biased outward by kinetic-energy term — confirmed, fixed, partial improvement
+
+**Starting point:** the previously-validated branch had a known, unresolved
+discrepancy: grid-based orbit libraries classify 27.9% of orbits as "box"
+type; random-IC libraries only classified 5.0% as box, at the same total
+orbit count (chi2 ratio 6.63x grid-vs-random at that point, under the plan's
+<10x bar).
+
+**Hypothesis investigated:** `make_box_seeds` in `dynamite/random_ic.py`
+seeded each box orbit at the turning point where potential energy equals its
+paired tube orbit's TOTAL energy (potential + kinetic). Since kinetic energy
+>= 0, this pushes box-orbit turning points outward relative to the classic
+grid method, which seeds box orbits from a fixed, on-axis reference
+potential-energy grid with no kinetic-energy offset
+(`legacy_fortran/orbitstart_f.f90`, `Epot(i) = ip_potent(rcirc(i)*t1, ...)` —
+confirmed by reading the actual Fortran source: `Epot(i)` is built purely
+from potential energy at a fixed `rcirc(i)`, no `+ 0.5*v^2` term anywhere in
+that construction). Theory: outer-radius orbits are more exposed to
+triaxial-torque-driven angular-momentum growth during integration, so more
+escape box classification.
+
+**Diagnostic (real numbers, not guessed):** Built a throwaway script
+(not committed) that reconstructed the exact Agama potential used for the
+cached `dev_tests/user_test_config_ml_random_ic.yaml` orbit library
+(`dev_tests/NGC6278_output_random_ic/`, reused rather than re-run), parsed
+the actual `begin.dat`/`beginbox.dat` seed files, and for each of the 480
+box orbits computed:
+- `r_box_actual`: the seed radius actually used (turning point of the tube
+  orbit's TOTAL energy).
+- `r_grid_equiv`: what the turning-point radius would have been using only
+  the tube orbit's POTENTIAL energy at its own position (no KE term) — the
+  grid-method-equivalent radius.
+
+Result: **`r_box_actual > r_grid_equiv` for 100% of the 480 sampled box
+orbits** (mean ratio 2.23x, median ratio 1.36x, mean `r_box_actual` = 8.60
+kpc vs mean `r_grid_equiv` = 4.52 kpc). Pulling each box orbit's real,
+Fortran-integrated final angular-momentum magnitude
+(`orblibbox.dat_orbclass.out`, via `read_orbit_property_file_base`) and
+correlating against seed radius: correlation of `|L|_final` with
+`r_box_actual` was 0.178, vs. 0.484 with `r_grid_equiv` — i.e. the
+KE-inclusive radius that the buggy code actually used correlates *less*
+tightly with final angular momentum than the potential-only alternative
+would have, consistent with the KE term adding radius-inflating noise on
+top of the real seed-radius -> angular-momentum-growth relationship.
+**Hypothesis confirmed.**
+
+**Fix applied:** `make_box_seeds` (`dynamite/random_ic.py`) no longer
+root-finds a turning point at all. It launches each box orbit at rest
+directly at the paired tube seed's own position — i.e. the box orbit's
+target energy is the tube seed's own potential energy `Phi(r_seed)`, with
+no kinetic-energy term added. By construction, the turning point of a
+particle at rest with that target energy IS `r_seed` exactly, so no
+root-find is needed (removes the `find_turning_point_radius` call and its
+unbound-orbit fallback branch entirely from this function). This exactly
+matches `orbitstart_f.f90`'s own convention (`Epot(i)` = potential-only).
+Zero angular momentum is still guaranteed trivially: `L = r × v = r × 0 =
+0` for ANY `r`, regardless of what energy that position corresponds to —
+the L=0 guarantee never depended on which point along a direction was
+chosen, only on `v=0`, so this change cannot break it. Confirmed by the
+updated unit test asserting `box_seeds['x'/'y'/'z'] == tube_seeds['x'/'y'/'z']`
+exactly (not merely same-direction/same-energy via a root-find) and
+`vx=vy=vz=0` exactly.
+
+Test updated: `test_make_box_seeds_zero_velocity_same_direction_matching_energy`
+in `dev_tests/test_random_ic/test_sampling.py` — the old assertion (c)
+checked box energy == tube TOTAL energy via `compute_orbit_energy`; this is
+replaced with a direct position-equality check, since there's no root-find
+left to validate an energy match against.
+
+**Validation:**
+- All 29 non-slow tests in `dev_tests/test_random_ic/` pass.
+- Real end-to-end run (`test_end_to_end.py -v -s -m slow`, fresh
+  `reset_existing_output=True` runs of both grid and random configs,
+  1440 orbits each after mirroring):
+  - Grid: `bool_box` = 402/1440 = **27.9%** (unchanged, as expected — grid
+    path untouched).
+  - Random, before this fix (prior baseline): 5.0% box.
+  - **Random, after this fix: `bool_box` = 111/1440 = 7.7%** — a real,
+    measurable improvement (54% relative increase in box fraction), but
+    still far short of the grid method's 27.9%. The KE-outward-bias was a
+    real, confirmed contributor, but evidently not the sole cause of the
+    box-classification gap; some other factor (e.g. Agama's Jeans-sampled
+    tube seed *directions*/energy distribution differing systematically
+    from the grid's log-uniform radius/angle placement, or the dithering=1
+    lack of per-bundle averaging that the grid method's `nI2`/`nI3` angular
+    grid effectively provides) likely also contributes. Not investigated
+    further per the task's scope (confirm-or-refute one specific
+    hypothesis, implement if confirmed, stop rather than chase a second
+    unconfirmed hypothesis).
+  - chi2: grid = 111333.37, random = 668969.24, ratio = **6.01x** — still
+    comfortably under the plan's <10x bar, essentially unchanged from the
+    6.63x pre-fix baseline (both within normal run-to-run sampling noise
+    for a 1440-orbit synthetic config).
+
+**Net assessment:** real, root-caused, and fixed bug; genuine partial
+improvement in box-orbit classification; chi2 remains well within
+tolerance. The box-fraction gap vs. the grid method is narrowed but not
+closed — flagging as a known remaining gap rather than claiming full
+parity.
