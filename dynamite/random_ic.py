@@ -268,6 +268,58 @@ def sample_seed_points(density, potential, n_bundles, beta,
     return {'x': x, 'y': y, 'z': z, 'vx': vx, 'vy': vy, 'vz': vz}
 
 
+def sample_multi_regime_seeds(density, potential, n_bundles, regimes,
+                              random_seed):
+    """Sample orbit seeds from multiple (beta, kappa) regimes in EQUAL
+    shares, concatenated into one pool.
+
+    This is the mechanism for building an unbiased phase-space basis:
+    the orbit library must contain genuinely different anisotropy/
+    rotation regimes (e.g. symmetric +kappa/-kappa pairs, a spread of
+    beta values) so the NNLS weight solver can discover a system's real
+    radial anisotropy and rotation profile from the data, rather than
+    having that structure hard-coded into the sampling. Equal shares
+    per regime are load-bearing, not a style choice -- weighting
+    regimes toward an expected answer defeats the point.
+
+    Matches Forstand's own pattern (example_forstand.py:576-580: two
+    separate scalar-beta/kappa density.sample() calls concatenated),
+    generalised from 2 fixed regimes to an arbitrary list.
+
+    Parameters
+    ----------
+    density : agama.Density
+    potential : agama.Potential
+    n_bundles : int -- total seeds across all regimes combined
+    regimes : list of (beta, kappa) tuples -- kappa may be None per tuple
+    random_seed : int -- base seed; each regime gets a distinct derived
+        seed (random_seed + regime_index) so regimes don't sample
+        identical underlying random streams
+
+    Returns
+    -------
+    dict with keys x, y, z, vx, vy, vz (each shape (n_bundles,), or
+    (n_regimes * (n_bundles // n_regimes),) if n_bundles doesn't divide
+    evenly -- see note below)
+
+    If n_bundles is not evenly divisible by len(regimes), the total
+    returned count is (n_bundles // len(regimes)) * len(regimes),
+    silently smaller than n_bundles -- callers should choose n_bundles
+    as a multiple of len(regimes).
+    """
+    n_regimes = len(regimes)
+    share = n_bundles // n_regimes
+    seed_lists = {key: [] for key in ('x', 'y', 'z', 'vx', 'vy', 'vz')}
+    for i, (beta, kappa) in enumerate(regimes):
+        regime_seeds = sample_seed_points(
+            density, potential, share, beta,
+            random_seed=random_seed + i, kappa=kappa,
+        )
+        for key in seed_lists:
+            seed_lists[key].append(regime_seeds[key])
+    return {key: np.concatenate(arrays) for key, arrays in seed_lists.items()}
+
+
 _DITHER_POS_SCALE = 0.1   # kpc-equivalent internal-unit spread; adjust to match rcirc scale
 _DITHER_VEL_FRAC = 0.05   # fraction of local circular velocity
 

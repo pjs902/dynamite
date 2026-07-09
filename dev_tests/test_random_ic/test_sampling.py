@@ -120,3 +120,77 @@ def test_make_box_seeds_zero_velocity_same_direction_matching_energy():
     # needed any more.
     for key in ('x', 'y', 'z'):
         np.testing.assert_array_equal(box_seeds[key], tube_seeds[key])
+
+
+def test_sample_multi_regime_seeds_equal_shares():
+    """n_bundles must be split into EQUAL shares across regimes -- this
+    is the core unbiasedness requirement, not a style choice."""
+    from dynamite.random_ic import sample_multi_regime_seeds
+    density, potential = _test_density_and_potential()
+    regimes = [(0.0, None), (0.3, 0.6), (0.3, -0.6)]
+    seeds = sample_multi_regime_seeds(density, potential, n_bundles=99,
+                                      regimes=regimes, random_seed=42)
+    for key in ('x', 'y', 'z', 'vx', 'vy', 'vz'):
+        assert seeds[key].shape == (99,)
+    assert np.all(np.isfinite(seeds['x']))
+    assert np.all(np.isfinite(seeds['vx']))
+
+
+def test_sample_multi_regime_seeds_uses_each_regime(monkeypatch):
+    """Every (beta, kappa) pair in regimes must actually reach
+    sample_seed_points -- regression test against a silent no-op regime
+    list (e.g. always using regimes[0])."""
+    import dynamite.random_ic as random_ic
+    density, potential = _test_density_and_potential()
+    calls = []
+    original = random_ic.sample_seed_points
+
+    def spy(density_arg, potential_arg, n_bundles, beta, random_seed,
+            kappa=None):
+        calls.append((beta, kappa, n_bundles))
+        return original(density_arg, potential_arg, n_bundles, beta,
+                        random_seed, kappa=kappa)
+
+    monkeypatch.setattr(random_ic, 'sample_seed_points', spy)
+    regimes = [(0.0, None), (0.3, 0.6), (0.3, -0.6)]
+    random_ic.sample_multi_regime_seeds(density, potential, n_bundles=90,
+                                        regimes=regimes, random_seed=42)
+    assert len(calls) == 3
+    seen_regimes = [(c[0], c[1]) for c in calls]
+    assert seen_regimes == regimes
+
+
+def test_sample_multi_regime_seeds_equal_share_counts(monkeypatch):
+    """Each regime's n_bundles argument must be equal (not weighted)."""
+    import dynamite.random_ic as random_ic
+    density, potential = _test_density_and_potential()
+    calls = []
+    original = random_ic.sample_seed_points
+
+    def spy(density_arg, potential_arg, n_bundles, beta, random_seed,
+            kappa=None):
+        calls.append(n_bundles)
+        return original(density_arg, potential_arg, n_bundles, beta,
+                        random_seed, kappa=kappa)
+
+    monkeypatch.setattr(random_ic, 'sample_seed_points', spy)
+    regimes = [(0.0, None), (0.3, 0.6), (0.3, -0.6)]
+    random_ic.sample_multi_regime_seeds(density, potential, n_bundles=90,
+                                        regimes=regimes, random_seed=42)
+    assert calls == [30, 30, 30]
+
+
+def test_sample_multi_regime_seeds_single_regime_matches_direct_call():
+    """A single-element regime list must reproduce sample_seed_points's
+    own output exactly (same seed) -- proves the multi-regime function
+    is a strict superset of the existing validated behavior, not a
+    different code path that happens to agree."""
+    from dynamite.random_ic import sample_seed_points, sample_multi_regime_seeds
+    density, potential = _test_density_and_potential()
+    direct = sample_seed_points(density, potential, n_bundles=50,
+                                beta=0.0, random_seed=42, kappa=None)
+    via_multi = sample_multi_regime_seeds(density, potential, n_bundles=50,
+                                          regimes=[(0.0, None)],
+                                          random_seed=42)
+    np.testing.assert_array_equal(direct['x'], via_multi['x'])
+    np.testing.assert_array_equal(direct['vx'], via_multi['vx'])
