@@ -211,3 +211,72 @@ def test_random_ic_chi2_is_comparable_to_grid(monkeypatch):
         f"random-IC chi2 ({chi2_random}) is more than 10x grid chi2 "
         f"({chi2_grid}) -- investigate before treating this as viable"
     )
+
+
+@pytest.mark.slow
+def test_multi_regime_produces_valid_orbit_library_and_comparable_chi2(monkeypatch):
+    """Runs the 3-regime symmetric beta/kappa config end to end (real
+    Fortran integration) and checks: (a) it doesn't crash, (b) orbit
+    classification shows healthy diversity (not everything chaotic),
+    (c) chi2 stays in the same order of magnitude as the single-regime
+    baseline."""
+    monkeypatch.chdir(CONFIG_DIR)
+    from dynamite import config_reader, model as dyn_model
+
+    grid_config = 'user_test_config_ml_multiregime_grid_baseline.yaml'
+    multiregime_config = 'user_test_config_ml_random_ic_multiregime.yaml'
+
+    c_grid = config_reader.Configuration(grid_config,
+                                         reset_existing_output=True)
+    c_multi = config_reader.Configuration(multiregime_config,
+                                          reset_existing_output=True)
+
+    parset_grid = c_grid.parspace.get_parset()
+    parset_multi = c_multi.parspace.get_parset()
+
+    model_grid = dyn_model.Model(config=c_grid, parset=parset_grid)
+    model_multi = dyn_model.Model(config=c_multi, parset=parset_multi)
+    model_grid.setup_directories()
+    model_multi.setup_directories()
+    _register_model_in_all_models_table(c_grid, model_grid)
+    _register_model_in_all_models_table(c_multi, model_multi)
+
+    orblib_grid = model_grid.get_orblib()
+    orblib_multi = model_multi.get_orblib()
+    model_grid.get_weights(orblib_grid)
+    model_multi.get_weights(orblib_multi)
+
+    chi2_grid = model_grid.chi2
+    chi2_multi = model_multi.chi2
+    print(f'chi2_grid={chi2_grid}, chi2_multiregime={chi2_multi}')
+
+    assert np.isfinite(chi2_multi)
+    assert chi2_multi < 20 * chi2_grid, (
+        f"multi-regime chi2 ({chi2_multi}) is more than 20x grid chi2 "
+        f"({chi2_grid}) -- investigate before trusting this mechanism, "
+        "even though this test isn't claiming multi-regime should beat "
+        "the single-regime baseline on this non-rotating mock system"
+    )
+
+    orblib_multi.read_orbit_property_file()
+    orblib_multi.classify_orbits()
+    classification = orblib_multi.orb_classification
+    n_total = classification['bool_box'].size
+    counts = {
+        key: int(np.sum(mask)) for key, mask in classification.items()
+    }
+    print(f'multiregime n_total={n_total} counts={counts}')
+    n_other = counts['bool_other']
+    assert n_other < 0.5 * n_total, (
+        f"{n_other}/{n_total} orbits classified as 'other' (unclassifiable) "
+        f"-- sampling may be producing unstable/degenerate orbits. Full "
+        f"classification counts: {counts}"
+    )
+    n_classified_types = sum(1 for k in
+                             ('bool_box', 'bool_xtish', 'bool_ytish',
+                              'bool_ztish')
+                             if counts[k] > 0)
+    assert n_classified_types >= 2, (
+        f"orbit library collapsed onto a single classification type -- "
+        f"counts: {counts}"
+    )
