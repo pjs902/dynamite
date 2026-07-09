@@ -1,4 +1,40 @@
+import os
+
 import pytest
+
+
+CONFIG_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def test_symkappa_config_orbit_count_divisible_by_regime_count(monkeypatch):
+    """The symmetric-kappa validation config's nE*nI2*nI3 must divide
+    evenly by len(ic_generator_regimes), or sample_multi_regime_seeds
+    silently truncates the orbit pool (see its docstring) -- lock this
+    down as a config regression test rather than relying on someone
+    noticing a quietly smaller orbit library after an edit."""
+    monkeypatch.chdir(CONFIG_DIR)
+    from dynamite import config_reader
+    c = config_reader.Configuration(
+        'user_test_config_ml_random_ic_symkappa.yaml',
+        reset_existing_output=False)
+    s = c.settings.orblib_settings
+    regimes = s['ic_generator_regimes']
+    n_bundles = (s['nE'] * s['nI2'] * s['nI3']) // (s['dithering'] ** 3)
+    assert n_bundles % len(regimes) == 0, (
+        f"n_bundles={n_bundles} not divisible by {len(regimes)} regimes "
+        "-- sample_multi_regime_seeds will silently truncate the pool"
+    )
+    assert regimes == [[-0.4, 0.6], [-0.4, -0.6], [0.2, 0.6], [0.2, -0.6],
+                       [0.8, 0.6], [0.8, -0.6]]
+    # symmetric coverage: every beta value appears with both a positive
+    # and a negative kappa
+    betas = {beta for beta, kappa in regimes}
+    for beta in betas:
+        kappas_for_beta = {kappa for b, kappa in regimes if b == beta}
+        assert kappas_for_beta == {0.6, -0.6}, (
+            f"beta={beta} does not have a symmetric +/-kappa pair: "
+            f"{kappas_for_beta}"
+        )
 
 
 def test_ic_generator_defaults_to_grid():
