@@ -63,3 +63,57 @@ def test_sample_shell_positions_reproducible_with_same_seed():
                                     logrmin=-1.0, logrmax=1.0,
                                     random_seed=99)
     np.testing.assert_array_equal(seeds1['x'], seeds2['x'])
+
+
+def _isotropic_plummer():
+    import agama
+    agama.setUnits(length=1, velocity=1, mass=1)
+    density = agama.Density(type='Plummer', mass=1.0, scaleRadius=1.0)
+    potential = agama.Potential(type='Multipole', density=density,
+                                lmax=0, mmax=0, gridSizeR=40)
+    return density, potential
+
+
+def test_jeans_moments_batch_shapes():
+    from dynamite.random_ic_jeans import jeans_moments_batch
+    density, potential = _isotropic_plummer()
+    R = np.array([0.5, 1.0, 2.0, 5.0])
+    z = np.array([0.0, 0.3, -0.5, 1.0])
+    moments = jeans_moments_batch(R, z, potential, density,
+                                  anisotropy_b=1.0)
+    for key in ('v_streaming', 'sigma_R', 'sigma_z', 'sigma_phi'):
+        assert moments[key].shape == R.shape
+        assert np.all(np.isfinite(moments[key]))
+        assert np.all(moments[key] >= 0.0)
+
+
+def test_jeans_moments_batch_no_streaming_for_isotropic_sphere():
+    """For a spherical, isotropic system, the asymmetric-drift
+    decomposition's streaming term must self-consistently come out near
+    zero -- this is a closed-loop check on the vertical-integral and
+    radial-derivative machinery, not a trivial assertion (v_streaming
+    isn't forced to zero anywhere in the code; it falls out of
+    term1+term2+term3 vs. sigma_phi^2)."""
+    from dynamite.random_ic_jeans import jeans_moments_batch
+    density, potential = _isotropic_plummer()
+    R = np.array([0.3, 0.7, 1.5, 3.0])
+    z = np.zeros_like(R)
+    moments = jeans_moments_batch(R, z, potential, density,
+                                  anisotropy_b=1.0)
+    # streaming should be small relative to the dispersion scale
+    assert np.all(moments['v_streaming'] < 0.1 * moments['sigma_R'])
+
+
+def test_jeans_moments_batch_sigma_positive_and_declining_with_radius():
+    """Velocity dispersion should be positive and (for a Plummer sphere)
+    decline outward -- a basic physical sanity check independent of the
+    exact closed-form profile."""
+    from dynamite.random_ic_jeans import jeans_moments_batch
+    density, potential = _isotropic_plummer()
+    R = np.array([0.2, 1.0, 3.0, 8.0])
+    z = np.zeros_like(R)
+    moments = jeans_moments_batch(R, z, potential, density,
+                                  anisotropy_b=1.0)
+    sig = moments['sigma_z']
+    assert np.all(sig > 0.0)
+    assert np.all(np.diff(sig) < 0.0)
