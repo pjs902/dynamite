@@ -148,7 +148,7 @@ orblib_settings:
     nE: 10
     logrmin: -0.101275
     logrmax: 1.99123
-    nI2: 8        # must be >= 4
+    nI2: 12       # must be >= 4
     nI3: 6
     dithering: 1
     # sampling of grid recording the intrinsic moments, default: 10, 6, 6

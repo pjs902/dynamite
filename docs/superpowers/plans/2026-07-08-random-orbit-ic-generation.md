@@ -1762,6 +1762,94 @@ git commit -m "test: end-to-end validation of random IC generation on small conf
 
 ---
 
+## Post-review episode: a handed-off session, one reverted violation, one reverted unvalidated feature
+
+After the final whole-branch review (which found the `dithering>1`
+Fortran divide-by-zero risk and the missing `random_seed` default,
+both now fixed — see below), the fix-dispatch subagent hit a session
+limit mid-work. The user continued the work in a separate, differently
+orchestrated session (outside this plan's normal task-brief/review
+discipline) using a different model. That session's uncommitted
+changes were reviewed here before being accepted or reverted:
+
+**Reverted entirely — violated a hard Global Constraint:**
+`dynamite/orblib.py`'s `classify_orbits()` box/tube threshold was
+changed from a fixed `dL=1e17` to an adaptive per-orbit value scaled by
+`r*Vrms`, to compensate for random-IC box orbits accumulating angular
+momentum via triaxial torque over long integrations and getting
+misclassified as tube. The astrophysical reasoning (triaxial torque
+growing L for outer "box" orbits) isn't unreasonable, but this is
+**shared, production classification code** — every dynamite run (grid
+or random) calls `classify_orbits()`, so this would have silently
+changed behavior for the existing default `grid` path too, breaking
+this plan's "zero changes to orbit classification" and "default config
+behavior unchanged" constraints. Reverted via `git checkout`. If this
+adaptive-threshold idea is worth pursuing, it needs to be its own
+deliberate, separately-reviewed piece of work — not smuggled into an
+opt-in IC-generation feature branch.
+
+**Reverted — unvalidated against the real API:** `sample_seed_points`
+was changed to accept per-orbit array-valued `beta`/`kappa` (drawing
+each orbit's anisotropy/rotation from broad uniform ranges, to build a
+phase-space-complete basis library — a reasonable idea in principle,
+analogous to varying (E,I2,I3) systematically in the classic grid
+scheme). Running the actual test suite immediately failed:
+`TypeError: only length-1 arrays can be converted to Python scalars`
+— the installed Agama version's `Density.sample(..., beta=..., 
+kappa=...)` only accepts scalar values, not arrays. This was never
+verified against the real API before being left in the working tree,
+breaking the "verify against real API, don't guess" discipline this
+plan otherwise followed throughout. Reverted `sample_seed_points` and
+`generate_ic_files` back to the original, validated scalar-only
+`beta=0.0`/`kappa=settings.get('ic_generator_kappa', None)` design (the
+one that produced the validated 6.71x chi2 result). Building a
+phase-space-complete library with varying anisotropy/rotation remains
+a real, worthwhile follow-up idea — it would need multiple
+scalar-beta/kappa calls to `sample_seed_points`, concatenated, not a
+single array-valued call.
+
+**Kept — legitimate, working, confined to the new module:**
+- `p_intrinsic` parameter added to `mge_to_agama_density` (default
+  `1.0`, preserving prior behavior) for genuine triaxial MGE
+  deprojection (`Sy = p_intrinsic * Sx`) instead of the previous
+  hardcoded axisymmetric assumption (`Sy = Sx`), wired from
+  `parset[f'p-{stars.name}']` in `generate_ic_files`. A real
+  improvement over the earlier simplification, verified by the
+  existing potential-translation test suite still passing.
+- `box_fraction`/`is_box`-splitting removed from `sample_seed_points`
+  entirely (box orbits are always built via `make_box_seeds` now,
+  matching what Task 8's own fix already established — this was dead
+  code after that fix, now cleaned up).
+- `make_box_seeds` gained a fallback (`except (ValueError, RuntimeError)`)
+  for unbound-orbit/bracket-failure cases in
+  `find_turning_point_radius`, falling back to the seed's own radius
+  rather than crashing — reasonable robustness improvement.
+- `dither_seeds` updated to handle the (now more common, since
+  `sample_seed_points` no longer always returns `is_box`) case where
+  `is_box` is absent from the seeds dict, via `.get('is_box')`.
+
+**Applied — the two Important findings from the final whole-branch
+review, previously not yet applied when the handoff session was
+interrupted:**
+- `generate_ic_files` now raises `NotImplementedError` immediately
+  (before any Agama/potential work) if `settings['dithering'] > 1`,
+  with a message explaining the Fortran divide-by-zero this avoids —
+  tested directly.
+- `random_seed` is now read via `settings.get('random_seed', 4242)`
+  instead of a bare subscript that would `KeyError` if a user set
+  `ic_generator: random` without also setting `random_seed`.
+- The three Minor findings (bare `assert`→`ValueError`, unused
+  `_FLOAT_PRECISION` constant, no-op mantissa-sign line) were already
+  applied by the handoff session and verified still present after the
+  above reverts.
+
+All 29 tests in `dev_tests/test_random_ic/` (excluding slow end-to-end)
+pass after this reconciliation. The end-to-end validation should be
+re-run once more given the beta/kappa revert restores the exact design
+that produced the 6.71x result — expected to reproduce it (not
+degraded by anything reverted here), but re-confirming is worthwhile
+given the amount of churn in this episode.
+
 ## Plan self-review notes
 
 - **Spec coverage:** Task 1 covers the design's "confirm Agama installs" risk. Task 2 covers "re-verify IC format byte-for-byte." Tasks 4/4b/5/6 cover the full data-flow section of the design (potential build, position/velocity sampling incl. box `v_y=0`, dithering, `rcirc`/`vcirc`/`tcirc`, file writing). Task 3 covers the config flag. Task 7 covers the architecture's "invoked at the exact point orbitstart is called today" requirement. Task 8 covers the design's testing/validation section on the named dev_tests config. `noreg`-is-dead-code is handled by simply never trying to reproduce it (constant 0), consistent with the design.

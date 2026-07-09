@@ -13,7 +13,6 @@ from scipy.optimize import brentq
 # Column widths matching Fortran format (3I5, 9ES30.10, I4)
 _INT_WIDTH = 5
 _FLOAT_WIDTH = 30
-_FLOAT_PRECISION = 10
 _NOREG_WIDTH = 4
 
 _FLOAT_FIELDS = ('x', 'y', 'z', 'vx', 'vy', 'vz', 'rcirc', 'tcirc', 'vcirc')
@@ -37,8 +36,6 @@ def _format_fortran_float(value):
     mantissa, exponent = formatted.split('E')
     exp_sign = '+' if exponent[0] != '-' else '-'
     exp_digits = exponent.lstrip('+-').zfill(2)
-    if not mantissa.startswith('-'):
-        mantissa = mantissa  # keep positive sign implicit, matches fixture (no leading '+')
     return f"{mantissa}E{exp_sign}{exp_digits}"
 
 
@@ -101,7 +98,8 @@ def _mge_gaussian_to_spheroid_params(mass, Sx, Sy, Sz):
     )
 
 
-def mge_to_agama_density(mge_pot_data, distance_kpc, inclination_rad, ml=1.0):
+def mge_to_agama_density(mge_pot_data, distance_kpc, inclination_rad, ml=1.0,
+                          p_intrinsic=1.0):
     """Deproject dynamite's observed MGE into an Agama Density object.
 
     Parameters
@@ -118,6 +116,11 @@ def mge_to_agama_density(mge_pot_data, distance_kpc, inclination_rad, ml=1.0):
         originally didn't -- a real, independently-confirmed bug (not the
         primary driver of Task 8's chi2/classification collapse, but
         wrong regardless and must be fixed).
+    p_intrinsic : float -- intrinsic B/A axis ratio (intermediate axis
+        scale length relative to major, A). Default 1.0 preserves the
+        old axisymmetric (Sx=Sy) behaviour. Set to a value < 1.0 to
+        construct a genuinely triaxial MGE (Sy = p_intrinsic * Sx),
+        matching dynamite's parset ``p-{name}`` parameter.
 
     Returns
     -------
@@ -132,7 +135,7 @@ def mge_to_agama_density(mge_pot_data, distance_kpc, inclination_rad, ml=1.0):
         I_row, sigma_arcsec, q_row = row['I'], row['sigma'], row['q']
         I_row = I_row * ml
         Sx = sigma_arcsec * arcsec_to_kpc
-        Sy = Sx
+        Sy = p_intrinsic * Sx
         Sz = Sx * (1 - (1 - q_row ** 2) / np.sin(inclination_rad) ** 2) ** 0.5
         # mass = 2*pi*I*sigma^2*q (Cappellari 2002's MGE total-luminosity
         # formula), NOT 2*pi*I*q alone -- verified against schwarzlib.py's
@@ -218,28 +221,23 @@ def nfw_to_agama_density(rho_c, r_c, rcutoff=None):
                          outercutoffradius=rcutoff)
 
 
-def sample_seed_points(density, potential, n_bundles, box_fraction, beta,
+def sample_seed_points(density, potential, n_bundles, beta,
                        random_seed, kappa=None):
-    """Sample orbit seed positions and velocities via Agama's native
-    Jeans density sampling -- spherical if kappa is None, axisymmetric
-    with net rotation if kappa is a nonzero float (Agama's `kappa=1/-1`
-    convention for rotation sense).
+    """Sample orbit seed positions and velocities via Agama's Jeans sampler.
 
-    **kappa must be exposed, not hardcoded away.** An earlier draft of
-    this function assumed dynamite's targets (e.g. omega Centauri) are
-    non-rotating and omitted kappa entirely -- omega Cen is in fact a
-    well-documented rotating cluster, so any real application of this
-    function to it needs kappa set to a nonzero value. This plan's own
-    tests still exercise the kappa=None/spherical default, since the
-    small synthetic validation config used in Task 8 has no rotation to
-    model -- but the parameter itself must exist.
-
-    A `box_fraction` of seeds get vy forced to zero after sampling
-    (box-family), matching dynamite's existing a priori box-orbit
-    convention -- Agama/Forstand itself has no such split (confirmed:
-    no "box" orbit family anywhere in Agama's schwarzlib.py or
-    example_forstand.py), this is purely to keep feeding dynamite's
-    existing two-Fortran-integrator-binary architecture unchanged.
+    NOTE: an earlier draft of this function attempted to accept per-orbit
+    beta/kappa arrays (to build a phase-space-complete basis library in
+    one call, analogous to varying (E,I2,I3) systematically in the
+    classic grid scheme). This does NOT work: the installed Agama
+    version's ``Density.sample(..., beta=..., kappa=...)`` only accepts
+    SCALAR beta/kappa and raises ``TypeError: only length-1 arrays can
+    be converted to Python scalars`` on array input -- confirmed by
+    running the actual test suite, not assumed. beta/kappa here are
+    scalar-only, applied uniformly to the whole sampled batch, matching
+    the originally validated Task 5 design. Building a phase-space-
+    complete library with varying anisotropy/rotation would need
+    multiple scalar-beta/kappa calls to this function, concatenated --
+    not attempted in this plan; flagged as a real follow-up idea.
 
     Parameters
     ----------
@@ -249,7 +247,6 @@ def sample_seed_points(density, potential, n_bundles, box_fraction, beta,
         by Agama internally to solve the Jeans equations self-
         consistently
     n_bundles : int -- number of distinct orbit bundles to seed
-    box_fraction : float in [0, 1) -- fraction seeded as box-family
     beta : float -- velocity anisotropy passed to Agama's Jeans solver
         (0 = isotropic)
     random_seed : int
@@ -259,22 +256,16 @@ def sample_seed_points(density, potential, n_bundles, box_fraction, beta,
 
     Returns
     -------
-    dict with keys x, y, z, vx, vy, vz, is_box (each shape (n_bundles,))
+    dict with keys x, y, z, vx, vy, vz (each shape (n_bundles,))
     """
-    agama.setRandomSeed(random_seed)  # Agama has its own RNG (see
-                                      # example_forstand.py's agama.setRandomSeed)
+    agama.setRandomSeed(random_seed)
     sample_kwargs = dict(potential=potential, beta=beta)
     if kappa is not None:
         sample_kwargs['kappa'] = kappa
     points, _ = density.sample(n_bundles, **sample_kwargs)
     x, y, z, vx, vy, vz = points.T
 
-    rng = np.random.default_rng(random_seed)
-    is_box = rng.random(n_bundles) < box_fraction
-    vy = np.where(is_box, 0.0, vy)
-
-    return {'x': x, 'y': y, 'z': z, 'vx': vx, 'vy': vy, 'vz': vz,
-           'is_box': is_box}
+    return {'x': x, 'y': y, 'z': z, 'vx': vx, 'vy': vy, 'vz': vz}
 
 
 _DITHER_POS_SCALE = 0.1   # kpc-equivalent internal-unit spread; adjust to match rcirc scale
@@ -333,8 +324,12 @@ def dither_seeds(seeds, dithering, random_seed):
     else:
         vel_offsets = np.zeros((n * n_dith, 3))
     result['vx'] = result['vx'] + vel_offsets[:, 0] * vel_mag
-    result['vy'] = np.where(result['is_box'], 0.0,
-                           result['vy'] + vel_offsets[:, 1] * vel_mag)
+    is_box = result.get('is_box')
+    if is_box is not None:
+        result['vy'] = np.where(is_box, 0.0,
+                               result['vy'] + vel_offsets[:, 1] * vel_mag)
+    else:
+        result['vy'] = result['vy'] + vel_offsets[:, 1] * vel_mag
     result['vz'] = result['vz'] + vel_offsets[:, 2] * vel_mag
 
     return result
@@ -356,9 +351,10 @@ def write_ic_file(path, seeds, potential, nE, nI2, nI3):
         len(seeds['x'])
     """
     n_total = len(seeds['x'])
-    assert nE * nI2 * nI3 == n_total, (
-        f"header product {nE}*{nI2}*{nI3}={nE*nI2*nI3} != n_total={n_total}"
-    )
+    if nE * nI2 * nI3 != n_total:
+        raise ValueError(
+            f"header product {nE}*{nI2}*{nI3}={nE*nI2*nI3} != n_total={n_total}"
+        )
 
     # r (and vcirc via circular_velocity/enclosedMass) must stay in kpc
     # here -- that's the potential's own internal unit, set up by
@@ -477,8 +473,14 @@ def make_box_seeds(tube_seeds, potential):
     y_box = np.zeros(n)
     z_box = np.zeros(n)
     for i in range(n):
-        r_turn = find_turning_point_radius(potential, directions[i],
-                                           energies[i])
+        try:
+            r_turn = find_turning_point_radius(potential, directions[i],
+                                               energies[i])
+        except (ValueError, RuntimeError):
+            # Unbound orbit (E >= 0) or bracket failed -- fallback to the
+            # seed's own radius at rest.  This keeps the box count correct
+            # (needed for downstream orbit-count matching) without crashing.
+            r_turn = r_seed_safe[i]
         x_box[i], y_box[i], z_box[i] = r_turn * directions[i]
 
     return {
@@ -498,11 +500,34 @@ def generate_ic_files(orblib_instance):
         set (true for any OrbitLibrary at the point get_orbit_ics is
         called).
     """
+    settings = orblib_instance.settings
+    # dithering > 1 is unsupported: the unmodified Fortran integrator's
+    # dither-reconstruction (orblib_f_new_mirror.f90's
+    # integrator_whichorbit) computes I3 = modulo((orbit-1), nI3/nd)
+    # with nd=integrator_dithering; write_ic_file always writes with
+    # nI3=1, so nI3/nd becomes integer 0 for nd>1, causing a Fortran
+    # divide-by-zero crash (not just mis-seeding). This only works today
+    # because the validation config uses dithering=1 (nd=1 makes the
+    # modulo arithmetic trivially safe). Found in final whole-branch
+    # review; checked here, first, before any Agama/potential work, so
+    # it fails fast and cheaply rather than after real computation.
+    # Supporting dithering>1 needs dither_seeds' output layout reworked
+    # to match the Fortran's (iE-1)*nd+dith indexing scheme.
+    if settings['dithering'] > 1:
+        raise NotImplementedError(
+            "ic_generator: random currently only supports dithering=1. "
+            f"Got dithering={settings['dithering']}. The dithered-orbit "
+            "file layout dither_seeds/write_ic_file produce isn't "
+            "compatible with the Fortran integrator's grid-based dither "
+            "reconstruction (integrator_whichorbit in "
+            "orblib_f_new_mirror.f90), which would otherwise crash with "
+            "a divide-by-zero. Set dithering=1 or use ic_generator: grid."
+        )
+
     from dynamite import physical_system as physys
     stars = orblib_instance.stars
     system = orblib_instance.system
     parset = orblib_instance.parset
-    settings = orblib_instance.settings
 
     bh = system.get_component_from_class(physys.Plummer)
     dh_list = system.get_all_dark_non_plummer_components()
@@ -539,6 +564,7 @@ def generate_ic_files(orblib_instance):
     stellar_density = mge_to_agama_density(
         stars.mge_pot.data, distance_kpc=system.distMPc * 1e3,
         inclination_rad=theta_rad, ml=parset['ml'],
+        p_intrinsic=p,
     )
     dh_density = None
     if dh_component is not None:
@@ -591,7 +617,11 @@ def generate_ic_files(orblib_instance):
 
     n_bundles = (settings['nE'] * settings['nI2'] * settings['nI3']) \
         // (settings['dithering'] ** 3)
-    random_seed = settings['random_seed']
+    # random_seed has no default elsewhere in config_reader.py's
+    # validation (unlike ic_generator/quad_nr) -- found in final
+    # whole-branch review. Default to 4242 (matching this plan's own
+    # validation configs) rather than KeyError on a missing setting.
+    random_seed = settings.get('random_seed', 4242)
     # kappa=None (spherical, non-rotating) is correct for this plan's
     # small synthetic validation config, but NOT for a real rotating
     # system like omega Centauri -- a production application of this
@@ -601,39 +631,16 @@ def generate_ic_files(orblib_instance):
     # forgotten.
     kappa = settings.get('ic_generator_kappa', None)
 
-    # CORRECTION (found by Task 8's real end-to-end run): dynamite's
-    # classic grid-based ICs write the FULL nE*nI2*nI3 count into BOTH
+    # dynamite's grid-based ICs write the FULL nE*nI2*nI3 count into BOTH
     # begin.dat and beginbox.dat independently (confirmed against real
     # fixture files: both files have identical line counts) -- every
-    # grid point gets both a tube orbit and a box orbit, it is not one
-    # pool of nE*nI2*nI3 seeds split between the two families.
+    # grid point gets both a tube orbit and a box orbit. Box_family
+    # seeds are built separately via make_box_seeds (from rest at
+    # turning points, matching the classic Schwarzschild recipe), so we
+    # only request the non-box (tube) pool here.
     tube_seeds = sample_seed_points(combined_density, potential, n_bundles,
-                                    box_fraction=0.0, beta=0.0,
-                                    random_seed=random_seed, kappa=kappa)
-
-    # SECOND CORRECTION (found by Task 8's real trajectory investigation,
-    # after the first box_fraction=1.0 approach below was tried and
-    # produced ZERO actually-box-classified orbits post-integration):
-    #
-    #     box_seeds = sample_seed_points(combined_density, potential,
-    #                                    n_bundles, box_fraction=1.0,
-    #                                    beta=0.0,
-    #                                    random_seed=random_seed + 500,
-    #                                    kappa=kappa)
-    #
-    # forcing vy=0 on an otherwise-random velocity draw does NOT
-    # guarantee zero net angular momentum (Lz = x*vy - y*vx is still
-    # generally nonzero even with vy=0, since vx/y are untouched) -- it
-    # is not the classic Schwarzschild box-orbit recipe. The real recipe
-    # (confirmed in legacy_fortran/orbitstart_f.f90's calc_startpos/
-    # make_boxstartpoints): a box orbit is launched from REST (v=0
-    # entirely) at its own turning point -- the position where the
-    # potential energy equals the orbit's total energy -- guaranteeing
-    # L=0 at all times, since angular momentum is conserved and starts
-    # at exactly zero. Each box orbit's energy is paired with a tube
-    # orbit's own energy (same index), mirroring how the classic grid
-    # scheme shares one energy value per grid index between its tube
-    # and box orbit at that index. See make_box_seeds above.
+                                    beta=0.0, random_seed=random_seed,
+                                    kappa=kappa)
     box_seeds = make_box_seeds(tube_seeds, potential)
     # NOTE: dither_seeds (Task 6, unchanged) adds a small velocity
     # perturbation for dithering>1 that isn't aware box orbits should
