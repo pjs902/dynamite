@@ -194,3 +194,47 @@ def test_sample_multi_regime_seeds_single_regime_matches_direct_call():
                                           random_seed=42)
     np.testing.assert_array_equal(direct['x'], via_multi['x'])
     np.testing.assert_array_equal(direct['vx'], via_multi['vx'])
+
+
+def test_symmetric_kappa_regimes_produce_opposite_rotation_sense():
+    """Physical characterization test for Open Item #2 (docs/superpowers/
+    plans/2026-07-09-random-ic-go-forward-plan.md): a regimes list
+    containing a +kappa/-kappa pair must produce two seed populations
+    rotating in OPPOSITE senses (net specific angular momentum Lz flips
+    sign), not merely receive a kappa kwarg of the right sign. This is
+    the physical assumption the symmetric-kappa fix for the random-IC
+    rotation-capture gap depends on."""
+    import numpy as np
+    from dynamite.random_ic import sample_multi_regime_seeds
+    density, potential = _test_density_and_potential()
+    n_bundles = 6000
+    seeds = sample_multi_regime_seeds(
+        density, potential, n_bundles,
+        regimes=[(0.0, 0.6), (0.0, -0.6)], random_seed=99,
+    )
+    share = n_bundles // 2
+    x_pro, y_pro = seeds['x'][:share], seeds['y'][:share]
+    vx_pro, vy_pro = seeds['vx'][:share], seeds['vy'][:share]
+    x_retro, y_retro = seeds['x'][share:], seeds['y'][share:]
+    vx_retro, vy_retro = seeds['vx'][share:], seeds['vy'][share:]
+
+    Lz_pro = x_pro * vy_pro - y_pro * vx_pro
+    Lz_retro = x_retro * vy_retro - y_retro * vx_retro
+
+    mean_pro, mean_retro = Lz_pro.mean(), Lz_retro.mean()
+    se_pro = Lz_pro.std() / np.sqrt(share)
+    se_retro = Lz_retro.std() / np.sqrt(share)
+
+    assert abs(mean_pro) > 5 * se_pro, (
+        f"+kappa regime's mean Lz ({mean_pro:.4g}) is not significantly "
+        f"nonzero (SE={se_pro:.4g}) -- no detectable net rotation"
+    )
+    assert abs(mean_retro) > 5 * se_retro, (
+        f"-kappa regime's mean Lz ({mean_retro:.4g}) is not significantly "
+        f"nonzero (SE={se_retro:.4g}) -- no detectable net rotation"
+    )
+    assert np.sign(mean_pro) != np.sign(mean_retro), (
+        f"+kappa regime mean Lz ({mean_pro:.4g}) and -kappa regime mean "
+        f"Lz ({mean_retro:.4g}) do not have opposite signs -- symmetric "
+        "kappa pairs are not producing opposite rotation senses"
+    )
