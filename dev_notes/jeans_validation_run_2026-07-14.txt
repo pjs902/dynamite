@@ -1,0 +1,172 @@
+ERROR conda.cli.main_run:execute(125): `conda run python -m pytest dev_tests/test_random_ic/test_end_to_end.py::test_jeans_ic_improves_box_fraction_and_rotation_vs_single_kappa -v -s -m slow` failed. (See above for error)
+============================= test session starts ==============================
+platform darwin -- Python 3.11.15, pytest-9.1.1, pluggy-1.6.0 -- /opt/miniconda3/envs/gc-diag/bin/python
+cachedir: .pytest_cache
+rootdir: /Users/pesmith/research/dynamite
+collecting ... collected 1 item
+
+dev_tests/test_random_ic/test_end_to_end.py::test_jeans_ic_improves_box_fraction_and_rotation_vs_single_kappa FAILED
+
+=================================== FAILURES ===================================
+_______ test_jeans_ic_improves_box_fraction_and_rotation_vs_single_kappa _______
+
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x1066060d0>
+
+    @pytest.mark.slow
+    def test_jeans_ic_improves_box_fraction_and_rotation_vs_single_kappa(monkeypatch):
+        """Validates the design doc's two success criteria
+        (docs/superpowers/specs/2026-07-09-jeans-phase-space-basis-design.md):
+        the random_jeans generator's box-orbit fraction should be closer to
+        grid's (27.9% at prior matched-N runs, re-measured here for this
+        run's exact N) than the existing Agama-kappa single-regime path's,
+        and its fitted v-range should exceed the ~126 km/s ceiling observed
+        with kappa tuning (kappa=0.6 and kappa=1.0 both saturated near this
+        value on this mock)."""
+        monkeypatch.chdir(CONFIG_DIR)
+        from dynamite import config_reader, model as dyn_model, analysis
+    
+        c_grid = config_reader.Configuration(
+            'user_test_config_ml.yaml', reset_existing_output=True)
+        c_single = config_reader.Configuration(
+            'user_test_config_ml_random_ic.yaml', reset_existing_output=True)
+        c_jeans = config_reader.Configuration(
+            'user_test_config_ml_random_ic_jeans.yaml',
+            reset_existing_output=True)
+    
+        models = {}
+        for label, c in (('grid', c_grid), ('single', c_single),
+                         ('jeans', c_jeans)):
+            m = dyn_model.Model(config=c, parset=c.parspace.get_parset())
+            m.setup_directories()
+            _register_model_in_all_models_table(c, m)
+            orblib = m.get_orblib()
+>           m.get_weights(orblib)
+
+/Users/pesmith/research/dynamite/dev_tests/test_random_ic/test_end_to_end.py:377: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+/Users/pesmith/research/dynamite/dynamite/model.py:1228: in get_weights
+    weights, chi2_tot, chi2_kin, chi2_kinmap = weight_solver.solve(orblib)
+                                               ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/Users/pesmith/research/dynamite/dynamite/weight_solvers.py:859: in solve
+    orblib.read_vel_histograms()  # sets orblib.vel_histograms,
+    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/Users/pesmith/research/dynamite/dynamite/orblib.py:1277: in read_vel_histograms
+    tube_orblib, tube_density_3D = self.read_orbit_base('orblib',
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <dynamite.orblib.LegacyOrbitLibrary object at 0x11759c050>
+fileroot = 'orblib', return_intrinsic_moments = False, pops = False
+
+    def read_orbit_base(self,
+                        fileroot,
+                        return_intrinsic_moments=False,
+                        pops=False):
+        """
+        Read orbit library from file datfil/{fileroot}.dat.bz2'
+    
+        Depending on the DYNAMITE version, the orbit library will reside in
+        either datfil/{fileroot}.dat.bz2 (legacy behavior) or in separate
+        files datfil/{fileroot}_qgrid.dat.bz2 and one or both of
+        datfil/{fileroot}_losvd_hist.dat.bz2 and
+        datfil/{fileroot}_pm_hist.dat.bz2 (new behavior).
+        If both "legacy" and "new" files exist, default to the new behavior.
+        With 'new behavior', populations data (projected masses) may exist in
+        datfil/{fileroot}_pops.dat.bz2 and can be read by setting pops=True.
+    
+        Parameters
+        ----------
+        fileroot : string
+            This will probably be either 'orblib' or 'orblibbox'.
+        return_intrinsic_moments: boolean, optional
+            Whether to return_intrinsic_moments of the orblib.
+            The default is False.
+        pops: boolean, optional
+            False: only read the orbit library and velocity
+            histograms, as needed by the weight solvers.
+            True: only read the population data's orbit densities.
+            The default is False.
+    
+        Returns
+        -------
+        If return_intrinsic_moments is False:
+        pops==False will return a tuple of type (list, array) where the
+        orbit library velocities are stored in the list of Histogram objects,
+        and the 3D density of the orbits are stored in the array object.
+        pops==True will return a tuple of type (list, None) where the
+        populations' projected masses are in the list of Histogram objects.
+    
+        return_intrinsic_moments=True will return a tuple (array, list)
+        where the array stores the intrinsic moments of the orblib and the
+        list contains the bin edges of the 3D grid.
+    
+        """
+        stars = self.stars
+        norb = self.settings['nE'] * self.settings['nI2'] * self.settings['nI3']
+        ml = self.parset['ml']
+        cur_dir = os.getcwd()
+        os.chdir(self.mod_dir)
+        check = os.path.isfile(f'datfil/{fileroot}_qgrid.dat.bz2')
+        os.chdir(cur_dir)
+        legacy_file = False if check else True
+        if pops and legacy_file:
+            err_msg = f'Pops data not available in legacy mode: {self.mod_dir}.'
+            self.logger.error(err_msg)
+            raise ValueError(err_msg)
+        if pops and return_intrinsic_moments:
+            err_msg = 'Pops=True not compatible with return_intrinsic_moments' \
+                      f'=True, will set pops to False: {self.mod_dir}.'
+            self.logger.warning(err_msg)
+            pops = False
+    
+        if not pops:  # need orbit properties in 'non-populations' mode only
+            os.chdir(self.mod_dir)
+            if legacy_file:
+                orblib_file = f'datfil/{fileroot}.dat.bz2'
+                tmpfname = f'datfil/{fileroot}_{ml}.dat'
+            else:
+                orblib_file = f'datfil/{fileroot}_qgrid.dat.bz2'
+                tmpfname = f'datfil/{fileroot}_qgrid_{ml}.dat'
+            # unzip orblib to a temporary file with ml value attached
+            # ml value is needed to prevent different processes clashing
+            subprocess.run(f'bunzip2 -c {orblib_file} > {tmpfname}', shell=True)
+            # read the fortran file
+            orblib_in = FortranFile(tmpfname, 'r')
+            # read size of orbit library
+            # from integrator_setup_write, lines 506 - 5129:
+            norb_read, _, _, _, ndith = orblib_in.read_ints(np.int32)
+            if norb_read != norb:
+                error_msg = f'Number of orbits in {self.mod_dir}{orblib_file}' \
+                            f' is {norb_read}, but expected {norb}.'
+                self.logger.error(error_msg)
+                orblib_in.close()
+                os.remove(tmpfname)
+                os.chdir(cur_dir)
+>               raise ValueError(error_msg)
+E               ValueError: Number of orbits in NGC6278_output_jeans/models/orblib_000_000/datfil/orblib_qgrid.dat.bz2 is 450, but expected 480.
+
+/Users/pesmith/research/dynamite/dynamite/orblib.py:883: ValueError
+------------------------------ Captured log call -------------------------------
+ERROR    dynamite.orblib.LegacyOrbitLibrary:orblib.py:879 Number of orbits in NGC6278_output_jeans/models/orblib_000_000/datfil/orblib_qgrid.dat.bz2 is 450, but expected 480.
+ERROR    dynamite.orblib.LegacyOrbitLibrary:orblib.py:1280 Something went seriously wrong when reading the tube orbit library. Check disk quota, file integrity, and consistent config files. Model: NGC6278_output_jeans/models/orblib_000_000/.
+=============================== warnings summary ===============================
+dev_tests/test_random_ic/test_end_to_end.py: 57 warnings
+  /opt/miniconda3/envs/gc-diag/lib/python3.11/site-packages/cmasher/utils.py:1368: MatplotlibDeprecationWarning: Passing 'N' to ListedColormap is deprecated since 3.11 and will be removed in 3.13. Please ensure the list of passed colors is the required length instead.
+    cmap_mpl = LC(colorlist, "cmr." + name, N=cmap_N)
+
+dev_tests/test_random_ic/test_end_to_end.py: 57 warnings
+  /opt/miniconda3/envs/gc-diag/lib/python3.11/site-packages/cmasher/utils.py:1369: MatplotlibDeprecationWarning: Passing 'N' to ListedColormap is deprecated since 3.11 and will be removed in 3.13. Please ensure the list of passed colors is the required length instead.
+    cmap_cmr = LC(colorlist, name, N=cmap_N)
+
+dev_tests/test_random_ic/test_end_to_end.py::test_jeans_ic_improves_box_fraction_and_rotation_vs_single_kappa
+  /Users/pesmith/research/dynamite/dynamite/coloring.py:13: UserWarning: ⚠️ VorBin is deprecated and superseded by PowerBin https://pypi.org/project/powerbin/ 
+    from vorbin.voronoi_2d_binning import voronoi_2d_binning
+
+dev_tests/test_random_ic/test_end_to_end.py: 15 warnings
+  /Users/pesmith/research/dynamite/dynamite/random_ic_jeans.py:127: DeprecationWarning: `trapz` is deprecated. Use `trapezoid` instead, or one of the numerical integration functions in `scipy.integrate`.
+    return np.trapz(nu * dPhi_dz, zp, axis=1)
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+FAILED dev_tests/test_random_ic/test_end_to_end.py::test_jeans_ic_improves_box_fraction_and_rotation_vs_single_kappa
+================= 1 failed, 130 warnings in 123.89s (0:02:03) ==================
+
