@@ -9,11 +9,11 @@ reference implementation this module's Jeans solve is adapted from
 using Agama's analytic potential.force() instead of a finite-differenced
 potential).
 """
+
 import numpy as np
 
 
-def sample_shell_positions(p, q, n_bundles, nE, logrmin, logrmax,
-                           random_seed):
+def sample_shell_positions(p, q, n_bundles, nE, logrmin, logrmax, random_seed):
     """Sample orbit seed POSITIONS stratified by log-uniform radial
     shell, with continuous random angles on the system's intrinsic
     (p, q) ellipsoidal shape within each shell.
@@ -39,27 +39,34 @@ def sample_shell_positions(p, q, n_bundles, nE, logrmin, logrmax,
     p, q : float -- intrinsic axis ratios (B/A, C/A), same convention as
         parset['p-<stars>'], parset['q-<stars>']
     n_bundles : int -- total seeds; split evenly across nE shells. If
-        n_bundles is not evenly divisible by nE, the total returned
-        count is (n_bundles // nE) * nE, silently smaller than
-        n_bundles -- same convention as sample_multi_regime_seeds.
+        n_bundles is not evenly divisible by nE, the remainder is
+        distributed across the first (n_bundles % nE) shells by
+        incrementing their count by one -- each shell gets either
+        (n_bundles // nE) or (n_bundles // nE + 1) seeds, totaling
+        exactly n_bundles.
     nE, logrmin, logrmax : from orblib_settings, same meaning as the
         grid scheme's own radial grid
     random_seed : int
 
     Returns
     -------
-    dict with keys x, y, z, r (each shape ((n_bundles // nE) * nE,)) --
+    dict with keys x, y, z, r (each shape (n_bundles,)) --
     r is the radius each point was drawn at (for reuse by the Jeans
     solver, which needs cylindrical R, not spherical r, computed by the
     caller from x, y).
     """
     rng = np.random.default_rng(random_seed)
     share = n_bundles // nE
+    remainder = n_bundles % nE
+    # First `remainder` shells get share+1 seeds, rest get share --
+    # totals exactly n_bundles (remainder * (share+1) + (nE-remainder) * share)
+    counts = np.full(nE, share, dtype=int)
+    counts[:remainder] += 1
     log_edges = np.linspace(logrmin, logrmax, nE + 1)
 
-    shell_idx = np.repeat(np.arange(nE), share)
+    shell_idx = np.repeat(np.arange(nE), counts)
     log_r = rng.uniform(log_edges[shell_idx], log_edges[shell_idx + 1])
-    r = 10.0 ** log_r
+    r = 10.0**log_r
 
     cos_theta = rng.uniform(-1.0, 1.0, size=r.shape)
     theta = np.arccos(cos_theta)
@@ -68,11 +75,10 @@ def sample_shell_positions(p, q, n_bundles, nE, logrmin, logrmax,
     x = r * np.sin(theta) * np.cos(phi)
     y = r * p * np.sin(theta) * np.sin(phi)
     z = r * q * np.cos(theta)
-    return {'x': x, 'y': y, 'z': z, 'r': r}
+    return {"x": x, "y": y, "z": z, "r": r}
 
 
-def jeans_moments_batch(R, z, potential, density, anisotropy_b=1.0,
-                        z_integ_factor=10.0, n_integ=200, dR=1e-3):
+def jeans_moments_batch(R, z, potential, density, anisotropy_b=1.0, z_integ_factor=10.0, n_integ=200, dR=1e-3):
     """Solve the axisymmetric asymmetric-drift Jeans equations for a
     batch of (R, z) positions, following SchwarMax's decomposition
     (~/research/SchwarMax/jeans.py's get_jeans_moments), reimplemented
@@ -119,8 +125,7 @@ def jeans_moments_batch(R, z, potential, density, anisotropy_b=1.0,
         z_lo = np.abs(z)[:, None]
         zp = z_lo + t * (z_max[:, None] - z_lo)
         Rp = np.broadcast_to(R_eval[:, None], zp.shape)
-        pts = np.stack([Rp.ravel(), np.zeros(Rp.size), zp.ravel()],
-                       axis=1)
+        pts = np.stack([Rp.ravel(), np.zeros(Rp.size), zp.ravel()], axis=1)
         nu = density.density(pts).reshape(zp.shape)
         force = potential.force(pts).reshape(zp.shape + (3,))
         dPhi_dz = -force[..., 2]
@@ -151,13 +156,12 @@ def jeans_moments_batch(R, z, potential, density, anisotropy_b=1.0,
     v_streaming2 = np.maximum(vphi_total2 - sigma_phi2, 0.0)
     v_streaming = np.sqrt(v_streaming2)
 
-    return {'v_streaming': v_streaming, 'sigma_R': sigma_R,
-            'sigma_z': sigma_z, 'sigma_phi': np.sqrt(sigma_phi2)}
+    return {"v_streaming": v_streaming, "sigma_R": sigma_R, "sigma_z": sigma_z, "sigma_phi": np.sqrt(sigma_phi2)}
 
 
-def sample_jeans_seeds(potential, density, p, q, n_bundles, nE, logrmin,
-                       logrmax, anisotropy_b, random_seed,
-                       streaming_scale=1.0):
+def sample_jeans_seeds(
+    potential, density, p, q, n_bundles, nE, logrmin, logrmax, anisotropy_b, random_seed, streaming_scale=1.0
+):
     """One regime: sample positions via sample_shell_positions, assign
     velocities via jeans_moments_batch, draw a Gaussian velocity around
     the streaming mean in cylindrical (R, phi, z) and convert to
@@ -172,26 +176,24 @@ def sample_jeans_seeds(potential, density, p, q, n_bundles, nE, logrmin,
     dict with keys x, y, z, vx, vy, vz (each shape matching
     sample_shell_positions' output for n_bundles/nE)
     """
-    pos = sample_shell_positions(p, q, n_bundles, nE, logrmin, logrmax,
-                                 random_seed)
-    x, y, z = pos['x'], pos['y'], pos['z']
-    R = np.sqrt(x ** 2 + y ** 2)
+    pos = sample_shell_positions(p, q, n_bundles, nE, logrmin, logrmax, random_seed)
+    x, y, z = pos["x"], pos["y"], pos["z"]
+    R = np.sqrt(x**2 + y**2)
     moments = jeans_moments_batch(R, z, potential, density, anisotropy_b)
 
     rng = np.random.default_rng(random_seed + 1)
     phi = np.arctan2(y, x)
-    vR = rng.normal(0.0, moments['sigma_R'])
-    vz = rng.normal(0.0, moments['sigma_z'])
-    vphi = (streaming_scale * moments['v_streaming']
-           + rng.normal(0.0, moments['sigma_phi']))
+    vR = rng.normal(0.0, moments["sigma_R"])
+    vz = rng.normal(0.0, moments["sigma_z"])
+    vphi = streaming_scale * moments["v_streaming"] + rng.normal(0.0, moments["sigma_phi"])
     vx = vR * np.cos(phi) - vphi * np.sin(phi)
     vy = vR * np.sin(phi) + vphi * np.cos(phi)
-    return {'x': x, 'y': y, 'z': z, 'vx': vx, 'vy': vy, 'vz': vz}
+    return {"x": x, "y": y, "z": z, "vx": vx, "vy": vy, "vz": vz}
 
 
-def sample_jeans_regimes(potential, density, p, q, n_bundles, nE,
-                         logrmin, logrmax, anisotropy_b,
-                         perturbation_scales, random_seed):
+def sample_jeans_regimes(
+    potential, density, p, q, n_bundles, nE, logrmin, logrmax, anisotropy_b, perturbation_scales, random_seed
+):
     """Center regime (self-consistent Jeans solve, streaming_scale=1.0,
     anisotropy_b as given) plus a fixed set of perturbation regimes
     (scaled streaming and/or scaled anisotropy_b), equal shares,
@@ -210,13 +212,15 @@ def sample_jeans_regimes(potential, density, p, q, n_bundles, nE,
 
     Returns
     -------
-    dict with keys x, y, z, vx, vy, vz. If n_bundles is not evenly
-    divisible by the regime count, the total is silently smaller than
-    n_bundles -- same convention as sample_multi_regime_seeds.
+    dict with keys x, y, z, vx, vy, vz.
+    If n_bundles is not evenly divisible by the regime count, the
+    remainder is distributed across the first (n_bundles % n_regimes)
+    regimes by incrementing their share by one -- totaling exactly
+    n_bundles.
     """
     perturbation_scales = perturbation_scales or {}
-    streaming_scales = perturbation_scales.get('streaming', [])
-    aniso_scales = perturbation_scales.get('anisotropy_b', [])
+    streaming_scales = perturbation_scales.get("streaming", [])
+    aniso_scales = perturbation_scales.get("anisotropy_b", [])
 
     regime_specs = [(1.0, anisotropy_b)]
     regime_specs += [(s, anisotropy_b) for s in streaming_scales]
@@ -224,12 +228,25 @@ def sample_jeans_regimes(potential, density, p, q, n_bundles, nE,
 
     n_regimes = len(regime_specs)
     share = n_bundles // n_regimes
-    seed_lists = {key: [] for key in ('x', 'y', 'z', 'vx', 'vy', 'vz')}
+    remainder = n_bundles % n_regimes
+    # First `remainder` regimes get share+1 seeds, rest get share
+    regime_counts = np.full(n_regimes, share, dtype=int)
+    regime_counts[:remainder] += 1
+    seed_lists = {key: [] for key in ("x", "y", "z", "vx", "vy", "vz")}
     for i, (stream_scale, aniso_b) in enumerate(regime_specs):
-        seeds = sample_jeans_seeds(potential, density, p, q, share, nE,
-                                   logrmin, logrmax, aniso_b,
-                                   random_seed=random_seed + i,
-                                   streaming_scale=stream_scale)
+        seeds = sample_jeans_seeds(
+            potential,
+            density,
+            p,
+            q,
+            regime_counts[i],
+            nE,
+            logrmin,
+            logrmax,
+            aniso_b,
+            random_seed=random_seed + i,
+            streaming_scale=stream_scale,
+        )
         for key in seed_lists:
             seed_lists[key].append(seeds[key])
     return {key: np.concatenate(arrays) for key, arrays in seed_lists.items()}
