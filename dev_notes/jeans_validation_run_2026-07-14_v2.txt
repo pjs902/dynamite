@@ -1,0 +1,98 @@
+ERROR conda.cli.main_run:execute(125): `conda run python -m pytest dev_tests/test_random_ic/test_end_to_end.py::test_jeans_ic_improves_box_fraction_and_rotation_vs_single_kappa -v -s -m slow` failed. (See above for error)
+============================= test session starts ==============================
+platform darwin -- Python 3.11.15, pytest-9.1.1, pluggy-1.6.0 -- /opt/miniconda3/envs/gc-diag/bin/python
+cachedir: .pytest_cache
+rootdir: /Users/pesmith/research/dynamite
+collecting ... collected 1 item
+
+dev_tests/test_random_ic/test_end_to_end.py::test_jeans_ic_improves_box_fraction_and_rotation_vs_single_kappa chi2: {'grid': np.float64(111333.36641181275), 'single': np.float64(676431.9024865766), 'jeans': np.float64(1327469.5526686842)}
+box fraction: single=0.077, jeans=0.029
+FAILED
+
+=================================== FAILURES ===================================
+_______ test_jeans_ic_improves_box_fraction_and_rotation_vs_single_kappa _______
+
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x105d49150>
+
+    @pytest.mark.slow
+    def test_jeans_ic_improves_box_fraction_and_rotation_vs_single_kappa(monkeypatch):
+        """Validates the design doc's two success criteria
+        (docs/superpowers/specs/2026-07-09-jeans-phase-space-basis-design.md):
+        the random_jeans generator's box-orbit fraction should be closer to
+        grid's (27.9% at prior matched-N runs, re-measured here for this
+        run's exact N) than the existing Agama-kappa single-regime path's,
+        and its fitted v-range should exceed the ~126 km/s ceiling observed
+        with kappa tuning (kappa=0.6 and kappa=1.0 both saturated near this
+        value on this mock)."""
+        monkeypatch.chdir(CONFIG_DIR)
+        from dynamite import config_reader, model as dyn_model, analysis
+    
+        c_grid = config_reader.Configuration(
+            'user_test_config_ml.yaml', reset_existing_output=True)
+        c_single = config_reader.Configuration(
+            'user_test_config_ml_random_ic.yaml', reset_existing_output=True)
+        c_jeans = config_reader.Configuration(
+            'user_test_config_ml_random_ic_jeans.yaml',
+            reset_existing_output=True)
+    
+        models = {}
+        for label, c in (('grid', c_grid), ('single', c_single),
+                         ('jeans', c_jeans)):
+            m = dyn_model.Model(config=c, parset=c.parspace.get_parset())
+            m.setup_directories()
+            _register_model_in_all_models_table(c, m)
+            orblib = m.get_orblib()
+            m.get_weights(orblib)
+            models[label] = (c, m, orblib)
+    
+        chi2 = {label: m.chi2 for label, (c, m, orblib) in models.items()}
+        print(f"chi2: {chi2}")
+        assert np.isfinite(chi2['jeans'])
+        assert chi2['jeans'] < 20 * chi2['grid'], (
+            f"jeans chi2 ({chi2['jeans']}) is more than 20x grid chi2 "
+            f"({chi2['grid']}) -- regression, investigate before trusting "
+            "this generator"
+        )
+    
+        box_frac = {}
+        for label in ('single', 'jeans'):
+            c, m, orblib = models[label]
+            orblib.read_orbit_property_file()
+            orblib.classify_orbits()
+            n_total = orblib.orb_classification['bool_box'].size
+            n_box = int(np.sum(orblib.orb_classification['bool_box']))
+            box_frac[label] = n_box / n_total
+        print(f"box fraction: single={box_frac['single']:.3f}, "
+             f"jeans={box_frac['jeans']:.3f}")
+>       assert box_frac['jeans'] > box_frac['single'], (
+            f"jeans box fraction ({box_frac['jeans']:.3f}) did not exceed "
+            f"single-kappa box fraction ({box_frac['single']:.3f}) -- "
+            "radial-shell position sampling did not improve box-orbit "
+            "coverage as hypothesized"
+        )
+E       AssertionError: jeans box fraction (0.029) did not exceed single-kappa box fraction (0.077) -- radial-shell position sampling did not improve box-orbit coverage as hypothesized
+E       assert 0.029166666666666667 > 0.07708333333333334
+
+/Users/pesmith/research/dynamite/dev_tests/test_random_ic/test_end_to_end.py:399: AssertionError
+=============================== warnings summary ===============================
+dev_tests/test_random_ic/test_end_to_end.py: 57 warnings
+  /opt/miniconda3/envs/gc-diag/lib/python3.11/site-packages/cmasher/utils.py:1368: MatplotlibDeprecationWarning: Passing 'N' to ListedColormap is deprecated since 3.11 and will be removed in 3.13. Please ensure the list of passed colors is the required length instead.
+    cmap_mpl = LC(colorlist, "cmr." + name, N=cmap_N)
+
+dev_tests/test_random_ic/test_end_to_end.py: 57 warnings
+  /opt/miniconda3/envs/gc-diag/lib/python3.11/site-packages/cmasher/utils.py:1369: MatplotlibDeprecationWarning: Passing 'N' to ListedColormap is deprecated since 3.11 and will be removed in 3.13. Please ensure the list of passed colors is the required length instead.
+    cmap_cmr = LC(colorlist, name, N=cmap_N)
+
+dev_tests/test_random_ic/test_end_to_end.py::test_jeans_ic_improves_box_fraction_and_rotation_vs_single_kappa
+  /Users/pesmith/research/dynamite/dynamite/coloring.py:13: UserWarning: ⚠️ VorBin is deprecated and superseded by PowerBin https://pypi.org/project/powerbin/ 
+    from vorbin.voronoi_2d_binning import voronoi_2d_binning
+
+dev_tests/test_random_ic/test_end_to_end.py: 15 warnings
+  /Users/pesmith/research/dynamite/dynamite/random_ic_jeans.py:132: DeprecationWarning: `trapz` is deprecated. Use `trapezoid` instead, or one of the numerical integration functions in `scipy.integrate`.
+    return np.trapz(nu * dPhi_dz, zp, axis=1)
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+FAILED dev_tests/test_random_ic/test_end_to_end.py::test_jeans_ic_improves_box_fraction_and_rotation_vs_single_kappa
+================= 1 failed, 130 warnings in 137.16s (0:02:17) ==================
+
