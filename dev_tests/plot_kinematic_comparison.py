@@ -1,11 +1,42 @@
 """Produce kinematic map PNGs comparing grid vs. single-kappa vs.
-symmetric-kappa random-IC models on the NGC6278 mock."""
+symmetric-kappa vs. max-kappa random-IC models on the NGC6278 mock."""
 import os
+import numpy as np
 import matplotlib
 matplotlib.use('Agg')
 import dynamite as dyn
 
 os.chdir('dev_tests')
+
+
+def _register_model(config, model):
+    """Add a row for `model` to config.all_models.table if one isn't
+    already there -- LegacyOrbitLibrary.get_orblib() needs it (see
+    dev_tests/test_random_ic/test_end_to_end.py's identical helper for
+    the full explanation)."""
+    all_models = config.all_models
+    par_names = config.parspace.par_names
+    parset_vals = tuple(float(v) for v in model.parset[par_names])
+    for row in all_models.table[par_names]:
+        if np.allclose(tuple(row), parset_vals):
+            return
+    output_directory = config.settings.io_settings['output_directory']
+    prefix = output_directory + 'models/'
+    directory_suffix = model.directory[len(prefix):] \
+        if model.directory.startswith(prefix) else model.directory
+    row = list(parset_vals)
+    for col in all_models.table.colnames[len(par_names):]:
+        if col == 'time_modified':
+            row.append(str(np.datetime64('now', 's')))
+        elif col == 'which_iter':
+            row.append(0)
+        elif col == 'directory':
+            row.append(directory_suffix)
+        elif col in ('orblib_done', 'weights_done', 'all_done'):
+            row.append(False)
+        else:
+            row.append(np.nan)
+    all_models.table.add_row(row)
 
 CASES = [
     ('Grid', 'user_test_config_ml.yaml', 'kinematic_maps_grid.png'),
@@ -14,6 +45,9 @@ CASES = [
     ('Random-IC (symmetric kappa)',
      'user_test_config_ml_random_ic_symkappa.yaml',
      'kinematic_maps_symkappa.png'),
+    ('Random-IC (max kappa=+-1)',
+     'user_test_config_ml_random_ic_maxkappa.yaml',
+     'kinematic_maps_maxkappa.png'),
 ]
 
 results = []
@@ -23,6 +57,7 @@ for label, config_file, png_name in CASES:
     parset = c.parspace.get_parset()
     model = dyn.model.Model(config=c, parset=parset)
     model.setup_directories()
+    _register_model(c, model)
     orblib = model.get_orblib()
     model.get_weights(orblib)
 
