@@ -344,3 +344,77 @@ def test_symmetric_kappa_captures_more_rotation_than_single_kappa(monkeypatch):
         f"single-kappa v range ({range_single:.1f} km/s) -- Open Item "
         "#2's hypothesis not confirmed on this mock"
     )
+
+
+@pytest.mark.slow
+def test_jeans_ic_improves_box_fraction_and_rotation_vs_single_kappa(monkeypatch):
+    """Validates the design doc's two success criteria
+    (docs/superpowers/specs/2026-07-09-jeans-phase-space-basis-design.md):
+    the random_jeans generator's box-orbit fraction should be closer to
+    grid's (27.9% at prior matched-N runs, re-measured here for this
+    run's exact N) than the existing Agama-kappa single-regime path's,
+    and its fitted v-range should exceed the ~126 km/s ceiling observed
+    with kappa tuning (kappa=0.6 and kappa=1.0 both saturated near this
+    value on this mock)."""
+    monkeypatch.chdir(CONFIG_DIR)
+    from dynamite import config_reader, model as dyn_model, analysis
+
+    c_grid = config_reader.Configuration(
+        'user_test_config_ml.yaml', reset_existing_output=True)
+    c_single = config_reader.Configuration(
+        'user_test_config_ml_random_ic.yaml', reset_existing_output=True)
+    c_jeans = config_reader.Configuration(
+        'user_test_config_ml_random_ic_jeans.yaml',
+        reset_existing_output=True)
+
+    models = {}
+    for label, c in (('grid', c_grid), ('single', c_single),
+                     ('jeans', c_jeans)):
+        m = dyn_model.Model(config=c, parset=c.parspace.get_parset())
+        m.setup_directories()
+        _register_model_in_all_models_table(c, m)
+        orblib = m.get_orblib()
+        m.get_weights(orblib)
+        models[label] = (c, m, orblib)
+
+    chi2 = {label: m.chi2 for label, (c, m, orblib) in models.items()}
+    print(f"chi2: {chi2}")
+    assert np.isfinite(chi2['jeans'])
+    assert chi2['jeans'] < 20 * chi2['grid'], (
+        f"jeans chi2 ({chi2['jeans']}) is more than 20x grid chi2 "
+        f"({chi2['grid']}) -- regression, investigate before trusting "
+        "this generator"
+    )
+
+    box_frac = {}
+    for label in ('single', 'jeans'):
+        c, m, orblib = models[label]
+        orblib.read_orbit_property_file()
+        orblib.classify_orbits()
+        n_total = orblib.orb_classification['bool_box'].size
+        n_box = int(np.sum(orblib.orb_classification['bool_box']))
+        box_frac[label] = n_box / n_total
+    print(f"box fraction: single={box_frac['single']:.3f}, "
+         f"jeans={box_frac['jeans']:.3f}")
+    assert box_frac['jeans'] > box_frac['single'], (
+        f"jeans box fraction ({box_frac['jeans']:.3f}) did not exceed "
+        f"single-kappa box fraction ({box_frac['single']:.3f}) -- "
+        "radial-shell position sampling did not improve box-orbit "
+        "coverage as hypothesized"
+    )
+
+    v_range = {}
+    for label in ('single', 'jeans'):
+        c, m, orblib = models[label]
+        a = analysis.Analysis(config=c, model=m, kin_set=0)
+        v = a.get_gh_model_kinematic_maps(v_sigma_option='fit',
+                                          kinematics_as='table')['v']
+        v_range[label] = float(v.max() - v.min())
+    print(f"v range: single={v_range['single']:.1f} km/s, "
+         f"jeans={v_range['jeans']:.1f} km/s")
+    assert v_range['jeans'] > v_range['single'], (
+        f"jeans v range ({v_range['jeans']:.1f} km/s) did not exceed "
+        f"single-kappa v range ({v_range['single']:.1f} km/s) -- the "
+        "Jeans-based generator did not improve rotation capture as "
+        "hypothesized"
+    )
