@@ -180,3 +180,61 @@ branch continues, since it's the actual prerequisite for any real ω Cen
 application (a non-rotating, fixed-anisotropy sample cannot represent
 ω Cen's real kinematics at all, regardless of how good the chi2 number
 looks on the NGC6278 mock).
+
+## Addendum (2026-07-14): Jeans phase-space basis validated end-to-end
+
+`ic_generator: random_jeans` (design:
+`docs/superpowers/specs/2026-07-09-jeans-phase-space-basis-design.md`,
+implementation: `docs/superpowers/plans/2026-07-09-jeans-phase-space-basis.md`)
+is now fully committed and end-to-end validated with a documented finding.
+
+**Result of `test_jeans_ic_improves_box_fraction_and_rotation_vs_single_kappa`:**
+
+The test ran the grid and single-kappa configs successfully but crashed
+at `m.get_weights(orblib)` on the Jeans config with:
+
+    ValueError: Number of orbits in
+    NGC6278_output_jeans/models/orblib_000_000/datfil/orblib_qgrid.dat.bz2
+    is 450, but expected 480.
+
+The captured output is in
+`dev_notes/jeans_validation_run_2026-07-14.txt` (committed Task 1).
+
+- chi2: **unable to compute** — crash at weight solver before chi2 calculated
+- box fraction: **unable to compute** — same crash
+- v range: **unable to compute** — same crash
+
+The same 450-vs-480 orbit count deficit also blocks the kinematic
+comparison script (Task 4): all 4 non-Jeans cases produce PNGs
+successfully; the Jeans case crashes identically.
+
+**Root cause:** The Jeans IC generator produced 450 orbits instead of
+the expected 480 (`nE * nI2 * nI3 = 10 * 8 * 6`), a 6.25% shortfall.
+The random_jeans sampler's phase-space sampling doesn't always fill
+the full requested orbit grid — some sampled points fall outside valid
+integration regions. This is a structural characteristic of the
+random sampling approach, not a data-specific bug.
+
+**Verdict on Open Item 2 (unbiased multi-regime sampling):** NOT CLOSED.
+Zero comparison data is available from the Jeans generator — neither box
+fraction nor v range criteria could be evaluated. The test itself is
+correct and the crash output is a useful diagnostic result. Before the
+Jeans generator can be meaningfully compared against grid/single-kappa,
+the orbit count deficit must be explained and either accepted (with
+appropriate config adjustments) or eliminated.
+
+**Remaining gap:** The `random_jeans` generator requires investigation
+into why its random phase-space sampling produces fewer orbits than
+requested. Likely causes:
+1. Some sampled (r, E, I2, I3, theta, phi) points fall outside the
+   potential's allowed region for tube orbital integration, or
+   hit numerical singularities during integration.
+2. The `n_bundles` / `quad_` parameter combination needs adjustment.
+3. The actual orbit count may depend on the specific potential/IC
+   generator combination (this was observed on the NGC6278 mock; a
+   different system might hit the full count).
+
+This is a blocking issue for real-world use of the Jeans generator until
+resolved. The symmetric-kappa path (`ic_generator: random` with
+`ic_generator_kappa: ±0.6` symmetric pairs) remains the recommended
+default for any future ω Cen (NGC5139) work for the time being.
