@@ -146,6 +146,7 @@ system_parameters:
 
 orblib_settings:
     ic_generator: random  # Agama-backed IC sampler (vs. default 'grid')
+    ic_generator_kappa: 0.6
     nE: 10
     logrmin: -0.101275
     logrmax: 1.99123

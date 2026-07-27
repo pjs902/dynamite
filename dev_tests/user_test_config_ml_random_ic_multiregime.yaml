@@ -153,9 +153,9 @@ orblib_settings:
     nI3: 6
     dithering: 1
     ic_generator_regimes:
-        - [0.0, null]
+        - [0.0, 0.6]
         - [0.3, 0.6]
-        - [0.3, -0.6]
+        - [-0.4, 0.6]
     # sampling of grid recording the intrinsic moments, default: 10, 6, 6
     quad_nr: 10
     quad_nth: 6
