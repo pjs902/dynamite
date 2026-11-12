@@ -925,7 +925,7 @@ class ModelInnerIterator(object):
             if self.has_chi2_ext:
                 orb_done, wts_done, chi2, kinchi2, kinmapchi2, chi2_ext, \
                     all_done, time = output[i]
-                self.all_models.table['chi2_ext_added'] = chi2_ext
+                self.all_models.table['chi2_ext_added'][row] = chi2_ext
             else:
                 orb_done, wts_done, \
                     chi2, kinchi2, kinmapchi2, all_done, time = output[i]

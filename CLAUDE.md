@@ -212,3 +212,18 @@ python dev_tests/run_comparison_real.py --output-dir comparison_YYYYMMDD_HHMMSS 
 **Results (2026-06-17, large orblib):** BayesOpt 5814 chi2 at ml=3.88 vs GridWalk 6352 at ml=4.0 — ~540 unit advantage, and finds non-grid ml values. Small orblib (nE≤5) gives wrong landscape; use nE≥11. `LOG_PARAMS={'c-dh','f-dh'}` controls log10-transform for plotting (all_models stores linear values).
 
 **Upstream merge note:** `iniparam_f.f90` must declare `quad_nr`, `quad_nth`, `quad_nph` as public integers and read them from unit 13. `orblib.py` must write them after `dithering`. All config YAMLs need `quad_nr: 10`, `quad_nth: 6`, `quad_nph: 6` under `orblib_settings`.
+
+### Known feasibility constraint (`feature/escape-feasibility`, 2026-11-12)
+
+`generator_settings.escape_feasibility: {module, class, args}` gives
+BayesOptGenerator a KNOWN constraint object (e.g.
+`dynamite_analysis.escape_feasibility.EscapeFeasibility`, P(all fast stars
+bound)) with `setup(config)`, exact `log_p_rows(config, table)`,
+differentiable `log_p_torch(phys)`, and `log_p_incumbent` / `log_p_propose`.
+The GP still models the plain chi2. The acquisition adds log P per batch
+point before the q reduction (EI x P), the incumbent / trust-region centre
+use only rows with log P >= log_p_incumbent, and every proposal path
+(`_sobol_in_box`, final batch) refuses points below log_p_propose. Tests:
+`dev_tests/test_bayesopt_feasibility.py`. Also fixes
+`write_output_to_all_models_table` writing `chi2_ext_added` to the whole
+column instead of `[row]`.

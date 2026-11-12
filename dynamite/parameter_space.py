@@ -1531,13 +1531,79 @@ class BayesOptGenerator(ParameterGenerator):
         # proposed a model.
         self._checked_once = False
 
+        # Optional KNOWN feasibility constraint (e.g. fast-star escape):
+        # {module, class, args}. The object provides setup(config),
+        # log_p_rows(config, table) (exact), log_p_torch(phys dict)
+        # (differentiable) and log_p_incumbent / log_p_propose thresholds.
+        # Kept out of the chi2 the GP models; enters the acquisition as a
+        # per-point probability (constrained EI), the incumbent/trust-region
+        # centre, and a hard gate on what gets integrated.
+        self._feas_spec = gen.get("escape_feasibility")
+        self._feas = None
+
+    # --- known feasibility constraint --------------------------------
+
+    def _feasibility(self):
+        """The feasibility object, built and fitted on first use (or None)."""
+        if self._feas_spec is None:
+            return None
+        if self._feas is None:
+            import importlib
+
+            spec = self._feas_spec
+            cls = getattr(importlib.import_module(spec["module"]), spec["class"])
+            self._feas = cls(**spec.get("args", {})).setup(self.current_models.config)
+            self.logger.info(
+                f"escape feasibility active: {spec['class']}, "
+                f"p_incumbent={np.exp(self._feas.log_p_incumbent):.4f}, "
+                f"p_propose={np.exp(self._feas.log_p_propose):.4f}"
+            )
+        return self._feas
+
+    def _feasible_rows(self, table):
+        """Mask over `table` rows with log P >= log_p_incumbent (all True if
+        no constraint is configured)."""
+        f = self._feasibility()
+        if f is None or len(table) == 0:
+            return np.ones(len(table), dtype=bool)
+        return f.log_p_rows(self.current_models.config, table) >= f.log_p_incumbent
+
+    def _log_p_unit(self, X_unit):
+        """Surrogate log P at unit-space points (torch in, torch out, `...`)."""
+        import torch
+
+        lo_raw, hi_raw = self._norm_bounds_arrays()
+        X = torch.as_tensor(X_unit, dtype=torch.double)
+        raw = torch.as_tensor(lo_raw) + X * torch.as_tensor(hi_raw - lo_raw)
+        phys = {}
+        for j, p in enumerate(self.free_params):
+            phys[p.name] = 10.0 ** raw[..., j] if p.logarithmic else raw[..., j]
+        return self._feasibility().log_p_torch(phys)
+
+    def _propose_ok(self, X_unit):
+        """Bool mask: unit points allowed to be integrated."""
+        f = self._feasibility()
+        X_unit = np.atleast_2d(np.asarray(X_unit, dtype=float))
+        if f is None:
+            return np.ones(X_unit.shape[0], dtype=bool)
+        import torch
+
+        with torch.no_grad():
+            lp = self._log_p_unit(torch.as_tensor(X_unit)).numpy()
+        return lp >= f.log_p_propose
+
     def _best_known_unit(self, table):
-        """Normalized coords of the valid row with the lowest chi2."""
+        """Normalized coords of the valid row with the lowest chi2 (among
+        rows passing the feasibility constraint, when one is configured and
+        any row passes)."""
         done = np.asarray(table["all_done"], dtype=bool)
         chi2 = np.asarray(table[self.chi2], dtype=float)
         ok = done & np.isfinite(chi2)
         if not np.any(ok):
             return None
+        feas = ok & self._feasible_rows(table)
+        if np.any(feas):
+            ok = feas
         rows = table[np.where(ok)[0]]
         X_norm, _, _, _, _ = extract_gp_training_data(
             rows, self.par_space, which_chi2=self.chi2
@@ -1652,10 +1718,24 @@ class BayesOptGenerator(ParameterGenerator):
         for _ in range(10):
             cand = draw(n)
             inside = np.all((cand >= lo - 1e-9) & (cand <= hi + 1e-9), axis=1)
-            kept = np.vstack([kept, cand[inside]])
+            cand = cand[inside]
+            kept = np.vstack([kept, cand[self._propose_ok(cand)] if len(cand) else cand])
             if kept.shape[0] >= n:
                 return kept[:n]
-        return np.vstack([kept, draw(n - kept.shape[0])])[:n]
+        if self._feasibility() is None:
+            return np.vstack([kept, draw(n - kept.shape[0])])[:n]
+        # escape gate: never fall back to points that fail it, even outside
+        # the box; an all-infeasible region is a configuration error
+        for _ in range(50):
+            if kept.shape[0] >= n:
+                break
+            cand = self._project_unit_to_feasible_qpu(self._sobol_unit(16 * n))
+            kept = np.vstack([kept, cand[self._propose_ok(cand)]])
+        if kept.shape[0] < n:
+            raise RuntimeError(
+                "could not draw enough points passing the escape feasibility gate"
+            )
+        return kept[:n]
 
     def _snap_to_grid(self, unit_matrix, box=None):
         """Snap non-ml columns of unit_matrix to their normalized grid steps.
@@ -2155,20 +2235,41 @@ class BayesOptGenerator(ParameterGenerator):
             )
         eta = self._exploration_eta(self._gp_batches_done)
         kw = {} if eta is None else {"eta": eta}
+        # Known feasibility: the incumbent is the best FEASIBLE model, and
+        # each candidate's log-improvement gets + log P(x) before the q
+        # reduction, i.e. EI x P(feasible) per batch point.
+        feas = self._feasibility()
+        base_mask = np.ones(len(X_norm), dtype=bool)
+        if feas is not None:
+            done = np.asarray(table["all_done"], dtype=bool)
+            valid = done & np.isfinite(np.asarray(table[self.chi2], dtype=float))
+            base_mask = self._feasible_rows(table[np.where(valid)[0]])
+            if not np.any(base_mask):
+                base_mask[:] = True
         if self.acquisition_type == "qLogNEI":
             # No best_f: improvement is measured against the GP posterior AT
             # the evaluated points, so noise in any single observation cannot
             # set an unreachable target. prune_baseline drops baseline points
             # that cannot plausibly be the incumbent, which keeps the cost
             # down as the table grows.
-            acqf = qLogNoisyExpectedImprovement(
-                model=model,
-                X_baseline=torch.tensor(X_norm, dtype=torch.double),
+            acq_cls, acq_kw = qLogNoisyExpectedImprovement, dict(
+                X_baseline=torch.tensor(X_norm[base_mask], dtype=torch.double),
                 prune_baseline=True,
-                **kw,
             )
         else:
-            acqf = qLogExpectedImprovement(model=model, best_f=Y_t.max(), **kw)
+            acq_cls, acq_kw = qLogExpectedImprovement, dict(
+                best_f=Y_t[torch.as_tensor(base_mask)].max()
+            )
+        if feas is not None:
+            log_p_unit = self._log_p_unit
+
+            class _FeasibilityWeighted(acq_cls):
+                def _non_reduced_forward(self, X):
+                    # sample x batch x q  +  batch x q
+                    return super()._non_reduced_forward(X) + log_p_unit(X)
+
+            acq_cls = _FeasibilityWeighted
+        acqf = acq_cls(model=model, **acq_kw, **kw)
 
         nonlinear, linear = self._make_triaxiality_constraints()
         # TODO(2026-09-01, higher-dimensional runs): num_restarts=10,
@@ -2205,6 +2306,16 @@ class BayesOptGenerator(ParameterGenerator):
             n_annealed = min(self.n_annealed_members, self.batch_size - 1)
             annealed = self._sample_annealed_members(n_annealed, tau, tr)
             cand_np = np.vstack([cand_np[: self.batch_size - n_annealed], annealed])
+            cand_np = self._dedup_and_fill(cand_np, tr)
+        # Escape gate: snapping or a high-EI optimum can still land below
+        # p_propose; such a model is never integrated. Replace it with
+        # gate-passing draws (_sobol_in_box applies the gate) and re-dedup.
+        bad = ~self._propose_ok(cand_np)
+        if np.any(bad):
+            self.logger.info(
+                f"escape gate: replacing {int(bad.sum())} of {len(cand_np)} proposals"
+            )
+            cand_np = np.vstack([cand_np[~bad], self._sobol_in_box(int(bad.sum()), tr)])
             cand_np = self._dedup_and_fill(cand_np, tr)
         raw_free = denormalize_to_raw(cand_np, lo_raw, hi_raw)
         import torch as _torch
@@ -2290,7 +2401,9 @@ class BayesOptGenerator(ParameterGenerator):
             return
         done = np.asarray(table["all_done"], dtype=bool)
         chi2 = np.asarray(table[self.chi2], dtype=float)
-        best = float(np.nanmin(np.where(done & np.isfinite(chi2), chi2, np.inf)))
+        ok = done & np.isfinite(chi2)
+        feas = ok & self._feasible_rows(table)
+        best = float(np.nanmin(np.where(feas if np.any(feas) else ok, chi2, np.inf)))
         if self._tr_center is not None:
             if best < self._tr_best_seen - 1e-12:
                 self._tr_side = min(self._tr_side * self.tr_grow, self.tr_max_side)
