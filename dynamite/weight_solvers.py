@@ -1223,6 +1223,36 @@ def _solve_watchdog(func):
     return wrapper
 
 
+def _enforce_mkl_threads(logger):
+    """Make this thread's MKL use MKL_NUM_THREADS, and say if it was lower.
+
+    v4 iterations 2-3 (2026-11) ran every weight solve on ONE MKL thread
+    (24-33 h instead of 2-11 h) although the grid driver resets MKL's
+    thread-local count after fork; the cause sits between fork and solve and
+    was not pinned down. Checking and setting it here, in the solving thread
+    right before the Gram/ADMM BLAS work, holds whatever happened earlier.
+    No-op without MKL or without MKL_NUM_THREADS (e.g. OpenBLAS envs, which
+    must stay single-threaded). No threadpoolctl here: its scan can SIGABRT
+    in forked workers.
+    """
+    want = os.environ.get("MKL_NUM_THREADS")
+    if not want:
+        return
+    import ctypes
+    try:
+        mkl = ctypes.CDLL("libmkl_rt.so.3", mode=os.RTLD_NOLOAD | os.RTLD_GLOBAL)
+    except OSError:
+        return                       # MKL not loaded in this process
+    want = int(want)
+    have = mkl.MKL_Get_Max_Threads()
+    if have != want:
+        logger.warning(f"MKL threads in this solve were {have}, resetting to "
+                       f"MKL_NUM_THREADS={want} (pid {os.getpid()})")
+        mkl.MKL_Set_Num_Threads_Local(want)
+    else:
+        logger.info(f"MKL threads: {have} (pid {os.getpid()})")
+
+
 class NNLS(WeightSolver):
     """Python implementations of NNLS weight solving
 
@@ -2785,6 +2815,7 @@ class NNLS(WeightSolver):
 
         """
         self.logger.info(f"Using WeightSolver: {__class__.__name__}/{self.nnls_solver}")
+        _enforce_mkl_threads(self.logger)
         if (not ignore_existing_weights) and self.weight_file_exists():
             results = ascii.read(self.weight_file, format="ecsv")
             self.logger.info("NNLS solution read from existing output")
