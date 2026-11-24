@@ -1399,6 +1399,11 @@ module aperture
     integer(kind=i4b), public                          :: ap_hist2d_n
     ! histogram dimension for each aperture (0=0D, 1=1D, 2=2D)
     integer(kind=i4b), public, allocatable, dimension(:) :: ap_hist_dim
+    ! Speed histograms: input dimension 3 is stored as a 2D histogram over
+    ! (sqrt(pmx^2 + pmy^2), |v_los|) instead of (pmx, pmy). Used for the
+    ! fast-star term (veldist docs/fast-star-term.md); everything downstream
+    ! treats it as an ordinary 2D histogram.
+    logical, public, allocatable, dimension(:) :: ap_speed_hist
 
     ! number of bins in aperture
     integer(kind=i4b), public, allocatable, dimension(:) :: aperture_size
@@ -1418,6 +1423,7 @@ contains
             deallocate (aperture_size)
             deallocate (aperture_start)
             deallocate (ap_hist_dim)
+            if (allocated(ap_speed_hist)) deallocate (ap_speed_hist)
         end if
         print *, "  * Aperture module stopped"
 
@@ -1663,6 +1669,8 @@ contains
         allocate (aperture_start(aperture_n))
         allocate (aperture_psf(aperture_n))
         allocate (ap_hist_dim(aperture_n))
+        allocate (ap_speed_hist(aperture_n))
+        ap_speed_hist(:) = .false.
         print *, "  * using ", aperture_n, " aperture(s)"
 
         ap_hist0d_n = 0
@@ -1687,8 +1695,13 @@ contains
             print *, "  * Histogram dimensions for this aperture (0, 1, or 2)?"
             read *, ap_hist_dim(i)
             print *, "  * The histograms are ", ap_hist_dim(i), " dimensional."
+            if (ap_hist_dim(i) == 3) then
+                print *, "  * (speed histogram: |v_2D|, |v_los|)"
+                ap_speed_hist(i) = .true.
+                ap_hist_dim(i) = 2
+            end if
             if (ap_hist_dim(i) < 0 .or. ap_hist_dim(i) > 2) then
-                stop "  Histogram dimension must be 0, 1, or 2!"
+                stop "  Histogram dimension must be 0, 1, 2 or 3 (speed)!"
             end if
             if (ap_hist_dim(i) == 0) ap_hist0d_n = ap_hist0d_n + 1
             if (ap_hist_dim(i) == 2) ap_hist2d_n = ap_hist2d_n + 1
@@ -2136,7 +2149,7 @@ contains
 
     !++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
     subroutine histogram_velbin(pf, vel1d, vel2d, bin1d, bin2d)
-        use aperture, only: aperture_psf, ap_hist_dim
+        use aperture, only: aperture_psf, ap_hist_dim, ap_speed_hist
         integer(kind=i4b), intent(in) :: pf
         real(kind=dp), dimension(:), intent(in) :: vel1d
         real(kind=dp), dimension(:, :), intent(in) :: vel2d
@@ -2180,7 +2193,12 @@ contains
             width2 = h_width(ap, :)
             bins2 = h_bin(ap, :)
             do i = 1, size(vel2d, 1)
-                v2 = vel2d(i, :)
+                if (ap_speed_hist(ap)) then
+                    v2(1) = sqrt(vel2d(i, 1)**2 + vel2d(i, 2)**2)
+                    v2(2) = abs(vel1d(i))
+                else
+                    v2 = vel2d(i, :)
+                end if
                 do dim = 1, size(vel2d, 2)
                     if (v2(dim) > beg2(dim)) then
                         if (v2(dim) < hend2(dim)) then
