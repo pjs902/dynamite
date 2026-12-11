@@ -578,14 +578,56 @@ class Configuration(object):
                            f"{value['orblib_chunks']}."
                     logger.error(text)
                     raise ValueError(text)
-                if value['orblib_chunks'] > 1:
+                for key_ch in ('orblib_box_chunks', 'orblib_tube_chunks'):
+                    if key_ch in value and value[key_ch] is not None:
+                        try:
+                            value[key_ch] = int(value[key_ch])
+                        except (TypeError, ValueError):
+                            text = f"{key_ch} must be an integer >= 1, not {value[key_ch]}."
+                            logger.error(text)
+                            raise ValueError(text)
+                        if value[key_ch] < 1:
+                            text = f"{key_ch} must be >= 1, not {value[key_ch]}."
+                            logger.error(text)
+                            raise ValueError(text)
+                    else:
+                        value[key_ch] = None
+                if 'orblib_box_chunk_weights' not in value:
+                    value['orblib_box_chunk_weights'] = None
+                for key_int in ('orblib_workers', 'orblib_mkl_threads'):
+                    if key_int in value and value[key_int] is not None:
+                        try:
+                            value[key_int] = int(value[key_int])
+                        except (TypeError, ValueError):
+                            text = f"{key_int} must be an integer >= 1, not {value[key_int]}."
+                            logger.error(text)
+                            raise ValueError(text)
+                        if value[key_int] < 1:
+                            text = f"{key_int} must be >= 1, not {value[key_int]}."
+                            logger.error(text)
+                            raise ValueError(text)
+                    else:
+                        value[key_int] = None
+                n_box = value['orblib_box_chunks'] or value['orblib_chunks']
+                n_tube = value['orblib_tube_chunks'] or value['orblib_chunks']
+                if value['modeliterator'] == 'PooledModelIterator':
+                    workers = value['orblib_workers'] or value['total_cores']
+                    logger.info(
+                        f"... PooledModelIterator: {n_box} box chunk(s) "
+                        f"(weights={value['orblib_box_chunk_weights']}), "
+                        f"{n_tube} tube chunk(s), shared pool capped at "
+                        f"{workers} worker(s) / {value['total_cores']} total cores."
+                    )
+                elif n_box > 1 or n_tube > 1:
                     # each chunk of each orbit family is one process, and the
                     # chunked script always runs both families concurrently
-                    n_proc = value['ncpus']*value['orblib_chunks']*2
-                    logger.info("... splitting each orbit family into "
-                                f"{value['orblib_chunks']} chunks "
-                                f"({n_proc} orbit integration processes for "
-                                f"{value['ncpus']} concurrent models).")
+                    n_proc = value['ncpus'] * (n_box + n_tube)
+                    logger.info(
+                        f"... splitting orbit families into {n_box} box and "
+                        f"{n_tube} tube chunk(s) "
+                        f"({n_proc} orbit integration processes for "
+                        f"{value['ncpus']} concurrent models)."
+                    )
                     if n_proc > self.get_n_cpus():
                         logger.warning(
                             f'{n_proc} orbit integration processes exceeds '

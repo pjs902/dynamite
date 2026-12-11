@@ -162,10 +162,12 @@ class LegacyOrbitLibrary(OrbitLibrary):
         self.in_dir = config.settings.io_settings["input_directory"]
         weight_solver = config.settings.weight_solver_settings["type"]
         self.LegacyWeightSolver = weight_solver == "LegacyWeightSolver"
-        self.orblibs_in_parallel = config.settings.multiprocessing_settings[
-            "orblibs_in_parallel"
-        ]
-        self.n_chunks = config.settings.multiprocessing_settings["orblib_chunks"]
+        mp = config.settings.multiprocessing_settings
+        self.orblibs_in_parallel = mp["orblibs_in_parallel"]
+        self.n_chunks = mp["orblib_chunks"]
+        self.n_box_chunks = mp.get("orblib_box_chunks") or self.n_chunks
+        self.n_tube_chunks = mp.get("orblib_tube_chunks") or self.n_chunks
+        self.box_chunk_weights = mp.get("orblib_box_chunk_weights", None)
         # populated by removes_decompressed_files around the read methods
         self._decompressed = []
         # {(src .bz2, decompressed file): decompressed file} kept for reuse inside hold_decompressed
@@ -281,8 +283,8 @@ class LegacyOrbitLibrary(OrbitLibrary):
                         self.get_orbit_ics_start_grid()
                     else:
                         self.get_orbit_ics()
-                if self.n_chunks > 1 and self.can_chunk_orbits():
-                    self.get_orbit_library_chunked(self.n_chunks)
+                if self.is_chunked():
+                    self.get_orbit_library_chunked()
                 elif self.orblibs_in_parallel:
                     self.get_orbit_library_par()
                 else:
@@ -544,7 +546,7 @@ class LegacyOrbitLibrary(OrbitLibrary):
             time.sleep(poll_interval)
             waited += poll_interval
 
-    def create_fortran_input_orblib(self, path):
+    def create_fortran_input_orblib(self, path, family_bounds=None):
         """write input files for Fortran orbit library programs
 
         Parameters
@@ -881,21 +883,22 @@ class LegacyOrbitLibrary(OrbitLibrary):
         write_orblib_dot_in(box=True)
         # when integrating in chunks, each process needs its own input file
         # naming its own orbit range and its own output files
-        if self.n_chunks > 1 and self.can_chunk_orbits():
-            bounds = self.orbit_chunk_bounds(self.n_chunks)
-            for start, number, tag in bounds:
+        if family_bounds is None and self.is_chunked():
+            family_bounds = self.family_chunk_bounds()
+        if family_bounds is not None:
+            for start, number, tag in family_bounds["orblib"]:
                 write_orblib_dot_in(box=False, start=start, number=number, tag=tag)
+            for start, number, tag in family_bounds["orblibbox"]:
                 write_orblib_dot_in(box=True, start=start, number=number, tag=tag)
-            # get_orbit_library_chunked runs a bash script that reads these
-            # files by name right after this returns -- verify they actually
-            # landed (one retry for a transient write/NFS hiccup) rather than
-            # silently handing that script references to files that don't
-            # exist, which otherwise surfaces as a cryptic bash "No such
-            # file" failure and, upstream, an all-NaN chi2 iteration.
+            # get_orbit_library_chunked (and PooledModelIterator) run Fortran
+            # processes that read these files by name right after this returns
+            # -- verify they actually landed (one retry for a transient
+            # write/NFS hiccup) rather than silently handing scripts references
+            # to files that don't exist.
             expected = [
                 f"{path}{fileroot}{tag}.in"
                 for fileroot in ("orblib", "orblibbox")
-                for _, _, tag in bounds
+                for _, _, tag in family_bounds[fileroot]
             ]
             missing = [f for f in expected if not os.path.isfile(f)]
             if missing:
@@ -904,8 +907,9 @@ class LegacyOrbitLibrary(OrbitLibrary):
                     "file(s) missing right after writing them, retrying "
                     f"once: {missing}"
                 )
-                for start, number, tag in bounds:
+                for start, number, tag in family_bounds["orblib"]:
                     write_orblib_dot_in(box=False, start=start, number=number, tag=tag)
+                for start, number, tag in family_bounds["orblibbox"]:
                     write_orblib_dot_in(box=True, start=start, number=number, tag=tag)
                 missing = [f for f in expected if not os.path.isfile(f)]
                 if missing:
@@ -990,12 +994,13 @@ class LegacyOrbitLibrary(OrbitLibrary):
                 raise RuntimeError(text)
 
     @restores_cwd
-    def get_orbit_library_chunked(self, n_chunks):
+    def get_orbit_library_chunked(self, n_chunks=None):
         """Integrate the orbit library in chunks, then merge the results.
 
-        Splits each orbit family's starting points into ``n_chunks``
-        consecutive ranges, integrates all of them concurrently, merges each
-        family's output back into the usual single files and compresses them.
+        Splits each orbit family's starting points into consecutive ranges
+        (uniform or energy-graded for boxes), integrates all of them
+        concurrently, merges each family's output back into the usual single
+        files and compresses them.
 
         The merged library is **bit-identical** to the one produced by the
         unchunked path: the orbit range only selects which starting points a
@@ -1004,8 +1009,10 @@ class LegacyOrbitLibrary(OrbitLibrary):
 
         Parameters
         ----------
-        n_chunks : int
-            number of chunks per orbit family.
+        n_chunks : int, optional
+            override chunk count for both families; when None, uses
+            :meth:`family_chunk_bounds` (respecting ``orblib_box_chunks``,
+            ``orblib_tube_chunks``, and ``orblib_box_chunk_weights``).
 
         Raises
         ------
@@ -1016,12 +1023,18 @@ class LegacyOrbitLibrary(OrbitLibrary):
 
         """
         os.chdir(self.mod_dir)
-        bounds = self.orbit_chunk_bounds(n_chunks)
-        cmdstr = self.write_executable_for_integrate_orbits_chunked(bounds)
+        if n_chunks is not None:
+            common = self.orbit_chunk_bounds(n_chunks)
+            family_bounds = {"orblib": common, "orblibbox": common}
+        else:
+            family_bounds = self.family_chunk_bounds()
+        cmdstr = self.write_executable_for_integrate_orbits_chunked(family_bounds)
+        n_tube = len(family_bounds["orblib"])
+        n_box = len(family_bounds["orblibbox"])
         self.logger.info(
             f"Integrating orbit library for {self.mod_dir} in "
-            f"{len(bounds)} chunk(s) per family "
-            f"({2 * len(bounds)} processes)."
+            f"{n_tube} tube + {n_box} box chunk(s) "
+            f"({n_tube + n_box} processes)."
         )
         p = subprocess.run(
             "bash " + cmdstr,
@@ -1038,11 +1051,11 @@ class LegacyOrbitLibrary(OrbitLibrary):
             self.logger.warning(text + " Be wary: DYNAMITE may crash...")
             raise RuntimeError(text)
         # merge before compressing: the chunks are only meaningful together
-        tags = [tag for _, _, tag in bounds]
         n_orbits = self.n_orbit_starting_points()
         kinds = self.chunk_kinds()
         compressions = []
         for fileroot in ("orblib", "orblibbox"):
+            tags = [tag for _, _, tag in family_bounds[fileroot]]
             # Models sharing an orbit library may be evaluated
             # concurrently, in which case more than one of them integrates
             # into this directory. If another has already merged and
@@ -1095,6 +1108,194 @@ class LegacyOrbitLibrary(OrbitLibrary):
             f"Logfiles: {self.mod_dir}datfil/orblib.log, "
             f"{self.mod_dir}datfil/orblibbox.log."
         )
+
+    def prepare_chunked_build(self, tag_prefix=None):
+        """Prepare inputs, ICs, and chunk .in files for pooled integration.
+
+        Claims the orbit-library build lock, writes Fortran input files and
+        initial conditions, and returns a plan dictionary describing every
+        chunk to integrate. Does not launch Fortran integration processes;
+        the caller (:class:`PooledModelIterator`) schedules them and then
+        calls :meth:`finalize_chunked_build` or :meth:`abort_chunked_build`.
+
+        Returns
+        -------
+        dict
+            ``{'status': 'reuse'}`` if a matching library already exists;
+            ``{'status': 'claimed_elsewhere'}`` if another process holds the
+            build lock; otherwise ``{'status': 'ready', ...}`` with chunk
+            bounds, relative costs, executable name, and stream kinds.
+
+        """
+        reuse = os.path.isfile(self.mod_dir + "datfil/tube_box_done")
+        if reuse:
+            reuse = self._orblib_marker_matches_parset()
+        if reuse:
+            return {"status": "reuse"}
+        if not self.claim_orblib_build():
+            return {"status": "claimed_elsewhere"}
+        try:
+            family_bounds = self.family_chunk_bounds(tag_prefix=tag_prefix)
+            self.create_fortran_input_orblib(
+                self.mod_dir + "infil/", family_bounds=family_bounds
+            )
+            stars = self.stars
+            pops = [p for p in stars.population_data if p.kin_aper is None]
+            for data_set in stars.kinematic_data + pops:
+                shutil.copyfile(
+                    self.in_dir + data_set.aperturefile,
+                    self.mod_dir + f"infil/{data_set.aperturefile}",
+                )
+                shutil.copyfile(
+                    self.in_dir + data_set.binfile,
+                    self.mod_dir + f"infil/{data_set.binfile}",
+                )
+            file1 = "begin.dat"
+            file2 = "beginbox.dat"
+            check1 = os.path.isfile(self.mod_dir + f"datfil/{file1}")
+            check2 = os.path.isfile(self.mod_dir + f"datfil/{file2}")
+            if check1 and check2 and not self.ics_match_settings():
+                os.remove(self.mod_dir + f"datfil/{file1}")
+                os.remove(self.mod_dir + f"datfil/{file2}")
+                check1 = check2 = False
+            if check1 + check2 != 2:
+                if check1:
+                    os.remove(self.mod_dir + f"datfil/{file1}")
+                if check2:
+                    os.remove(self.mod_dir + f"datfil/{file2}")
+                if start_grid.enabled(self.settings):
+                    self.get_orbit_ics_start_grid()
+                else:
+                    self.get_orbit_ics()
+            for marker in ("tube_done", "box_done", "tube_box_done"):
+                mp_file = os.path.join(self.mod_dir, "datfil", marker)
+                if os.path.isfile(mp_file):
+                    os.remove(mp_file)
+            orb_prgrm = (
+                "orblib_bar"
+                if self.system.is_bar_disk_system()
+                else "orblib_new_mirror"
+            )
+            exe = os.path.join(self.legacy_directory, orb_prgrm)
+            if not os.path.isfile(exe):
+                raise FileNotFoundError(
+                    f"File {exe} not found. Check DYNAMITE legacy_fortran executables."
+                )
+            n_orbits = self.n_orbit_starting_points()
+            nE = self.settings.get("nE")
+            box_costs = orblib_chunks.chunk_costs(
+                family_bounds["orblibbox"], n_orbits,
+                weights=self.box_chunk_weights, nE=nE,
+            )
+            tube_costs = orblib_chunks.chunk_costs(
+                family_bounds["orblib"], n_orbits, weights=None, nE=nE,
+            )
+            return {
+                "status": "ready",
+                "mod_dir": self.mod_dir,
+                "exe": exe,
+                "orb_prgrm": orb_prgrm,
+                "family_bounds": family_bounds,
+                "kinds": self.chunk_kinds(),
+                "costs": {"orblibbox": box_costs, "orblib": tube_costs},
+            }
+        except Exception:
+            self.release_orblib_build_claim()
+            raise
+
+    def finalize_chunked_build(self, family_bounds):
+        """Merge chunk outputs, compress, compute MGE masses, and mark done.
+
+        Uses explicit paths without ``os.chdir``, so it is safe to run in a
+        worker thread while the scheduler dispatches other models' chunks.
+        Always releases the build claim on exit.
+        """
+        datfil = os.path.join(self.mod_dir, "datfil")
+        n_orbits = self.n_orbit_starting_points()
+        kinds = self.chunk_kinds()
+        try:
+            # concatenate per-chunk logs into the standard family log files
+            for fileroot in ("orblib", "orblibbox"):
+                log_out = os.path.join(datfil, f"{fileroot}.log")
+                with open(log_out, "ab") as out_f:
+                    for _, _, tag in family_bounds[fileroot]:
+                        ch_log = os.path.join(datfil, f"{fileroot}{tag}.log")
+                        if os.path.isfile(ch_log):
+                            with open(ch_log, "rb") as in_f:
+                                shutil.copyfileobj(in_f, out_f)
+                            os.remove(ch_log)
+            compressions = []
+            for fileroot in ("orblib", "orblibbox"):
+                tags = [tag for _, _, tag in family_bounds[fileroot]]
+                done = [
+                    os.path.join(datfil, f"{fileroot}_{kind}.dat.bz2")
+                    for kind in kinds
+                ]
+                if all(os.path.isfile(f) for f in done):
+                    orblib_chunks.remove_chunks(datfil, fileroot, tags, kinds)
+                    continue
+                out_tag = f".p{os.getpid()}"
+                merged = orblib_chunks.merge_chunks(
+                    datfil, fileroot, tags, n_orbits, kinds=kinds,
+                    out_tag=out_tag, dithering=self.settings["dithering"],
+                )
+                for f_name in merged:
+                    final = f_name[: -len(out_tag)] + ".bz2"
+                    compressions.append((
+                        f_name,
+                        subprocess.Popen(
+                            f"{_bzip2_cmd()} {shlex.quote(f_name)} > "
+                            f"{shlex.quote(f_name + '.bz2')} && "
+                            f"mv {shlex.quote(f_name + '.bz2')} {shlex.quote(final)} && "
+                            f"rm -f {shlex.quote(f_name)}",
+                            shell=True,
+                        ),
+                    ))
+                self.logger.debug(
+                    f"{self.mod_dir}: merged {len(tags)} {fileroot} chunks."
+                )
+            for f_name, proc in compressions:
+                if proc.wait() != 0:
+                    text = (
+                        f"{self.mod_dir}: compressing {f_name} failed "
+                        f"with exit code {proc.returncode}."
+                    )
+                    self.logger.error(text)
+                    raise RuntimeError(text)
+            pathlib.Path(os.path.join(datfil, "tube_done")).touch()
+            pathlib.Path(os.path.join(datfil, "box_done")).touch()
+            if not self.LegacyWeightSolver:
+                model = self.config.all_models.get_model_from_parset(self.parset)
+                stars = self.stars
+                if self.system.is_bar_disk_system():
+                    mge = stars.mge_lum_tot
+                    len_mge_bulge = len(stars.mge_lum.data)
+                    _ = mge.get_intrinsic_masses(
+                        model, len_mge_bulge=len_mge_bulge, parallel=False
+                    )
+                else:
+                    mge = stars.mge_lum
+                    _ = mge.get_intrinsic_masses(model, parallel=False)
+            pathlib.Path(os.path.join(datfil, "tube_box_done")).touch()
+            with open(os.path.join(datfil, "orblib_parset.md5"), "w") as f:
+                f.write(self._orblib_parset_hash())
+            self.logger.info(
+                f"...done - pooled chunked orblib finalized for {self.mod_dir}."
+            )
+        finally:
+            self.release_orblib_build_claim()
+
+    def abort_chunked_build(self, family_bounds):
+        """Remove partial chunk files and release the build claim on failure."""
+        datfil = os.path.join(self.mod_dir, "datfil")
+        kinds = self.chunk_kinds()
+        try:
+            if family_bounds is not None:
+                for fileroot in ("orblib", "orblibbox"):
+                    tags = [tag for _, _, tag in family_bounds.get(fileroot, ())]
+                    orblib_chunks.remove_chunks(datfil, fileroot, tags, kinds)
+        finally:
+            self.release_orblib_build_claim()
 
     @restores_cwd
     def get_orbit_library_par(self):
@@ -1291,16 +1492,29 @@ class LegacyOrbitLibrary(OrbitLibrary):
             )
         return not has_pops and full and not self.LegacyWeightSolver
 
-    def orbit_chunk_bounds(self, n_chunks):
+    def is_chunked(self):
+        """Whether this library should be integrated in chunks."""
+        return (
+            (self.n_chunks > 1 or self.n_box_chunks > 1 or self.n_tube_chunks > 1)
+            and self.can_chunk_orbits()
+        )
+
+    def orbit_chunk_bounds(self, n_chunks, weights=None, tag_prefix=None):
         """Divide the orbit starting points into consecutive chunks.
 
-        The remainder is spread one per chunk rather than landing entirely on
-        the last one, so chunk sizes differ by at most one orbit.
+        When ``weights`` is None, the remainder is spread one per chunk so
+        chunk sizes differ by at most one orbit. When ``weights`` is provided
+        (e.g. ``'energy_graded'`` or per-shell weights), chunk sizes equalize
+        cumulative weight while remaining strictly consecutive.
 
         Parameters
         ----------
         n_chunks : int
             number of chunks. Clamped to the number of starting points.
+        weights : None, str, or sequence of float, optional
+            weight profile passed to :func:`orblib_chunks.weighted_chunk_bounds`.
+        tag_prefix : str, optional
+            prefix before ``_c{k}``; defaults to ``f'_p{os.getpid()}'``.
 
         Returns
         -------
@@ -1309,39 +1523,44 @@ class LegacyOrbitLibrary(OrbitLibrary):
             ``start`` is 1-based, matching the Fortran input file, and ``tag``
             is the suffix distinguishing this chunk's files.
 
-        Notes
-        -----
-        The tag carries the process id. Models sharing an orbit library may be
-        evaluated concurrently, and each such process integrates into the same
-        ``datfil`` directory; without the process id they would write over each
-        other's chunks, and one could merge another's half-written files. The
-        merged output does not carry the tag, so concurrent processes still
-        produce the same final library, exactly as the unchunked path does.
-
         """
         n_orbits = self.n_orbit_starting_points()
-        n_chunks = max(1, min(int(n_chunks), n_orbits))
-        base, rem = divmod(n_orbits, n_chunks)
-        bounds, start = [], 1
-        for k in range(n_chunks):
-            number = base + (1 if k < rem else 0)
-            bounds.append((start, number, f"_p{os.getpid()}_c{k}"))
-            start += number
-        return bounds
+        if tag_prefix is None:
+            tag_prefix = f"_p{os.getpid()}"
+        return orblib_chunks.weighted_chunk_bounds(
+            n_orbits,
+            n_chunks,
+            weights=weights,
+            nE=self.settings.get("nE"),
+            tag_prefix=tag_prefix,
+        )
+
+    def family_chunk_bounds(self, tag_prefix=None):
+        """Return ``{'orblib': tube_bounds, 'orblibbox': box_bounds}``."""
+        return {
+            "orblib": self.orbit_chunk_bounds(
+                self.n_tube_chunks, weights=None, tag_prefix=tag_prefix
+            ),
+            "orblibbox": self.orbit_chunk_bounds(
+                self.n_box_chunks,
+                weights=self.box_chunk_weights,
+                tag_prefix=tag_prefix,
+            ),
+        }
 
     def write_executable_for_integrate_orbits_chunked(self, bounds):
         """Write the bash script integrating both orbit families in chunks.
 
-        Every chunk of both families runs concurrently, giving
-        ``2 * len(bounds)`` processes. Unlike the unchunked scripts this one
-        does not compress its output: the chunks must be merged first, which
-        :meth:`get_orbit_library_chunked` does once the script returns.
+        Every chunk of both families runs concurrently. Unlike the unchunked
+        scripts this one does not compress its output: the chunks must be
+        merged first, which :meth:`get_orbit_library_chunked` does once the
+        script returns.
 
         Parameters
         ----------
-        bounds : list of tuple
-            ``(start, number, tag)`` per chunk, from
-            :meth:`orbit_chunk_bounds`.
+        bounds : list of tuple or dict
+            either a single ``[(start, number, tag), ...]`` used for both
+            families, or ``{'orblib': tube_bounds, 'orblibbox': box_bounds}``.
 
         Returns
         -------
@@ -1349,6 +1568,10 @@ class LegacyOrbitLibrary(OrbitLibrary):
             name of the script written.
 
         """
+        if isinstance(bounds, dict):
+            family_bounds = bounds
+        else:
+            family_bounds = {"orblib": bounds, "orblibbox": bounds}
         if self.system.is_bar_disk_system():
             orb_prgrm = "orblib_bar"
         else:
@@ -1369,11 +1592,12 @@ class LegacyOrbitLibrary(OrbitLibrary):
             + 'not found." && exit 127; }\n'
         )
         txt_file.write(
-            f"# integrate {len(bounds)} chunk(s) of each orbit family, all in parallel\n"
+            f"# integrate {len(family_bounds['orblib'])} tube + "
+            f"{len(family_bounds['orblibbox'])} box chunk(s), all in parallel\n"
         )
         pids = []
         for fileroot in ("orblib", "orblibbox"):
-            for _, _, tag in bounds:
+            for _, _, tag in family_bounds[fileroot]:
                 stem = f"datfil/{fileroot}{tag}"
                 # every stream this library writes, because output_setup opens
                 # them with status="new" and a stale chunk file from a failed

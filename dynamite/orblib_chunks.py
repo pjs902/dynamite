@@ -394,3 +394,192 @@ def merge_chunks(datfil, fileroot, chunk_tags, n_orbits,
                    n_orbits=n_orbits, dithering=dithering)
     remove_chunks(datfil, fileroot, chunk_tags, kinds)
     return merged
+
+
+# Empirical relative CPU cost per energy shell for plunging box orbits in an
+# IMBH potential, calibrated from NGC 5139 DR4 30-shell timing & retry profiles
+# across M_BH = 3.5e3 - 8.8e4 Msun (2026-12-11):
+#   - inner shells (u <= 0.27, shells 1-8): ~3.0x outer cost (~2 retries/orb)
+#   - IMBH retry peak (0.27 < u <= 0.54, shells 9-16): ~4.5x outer cost
+#     (peaks around shells 9-10 at low M_BH and shells 11-15 at high M_BH)
+#   - transition (0.54 < u <= 0.67, shells 17-20): ~2.0x outer cost
+#   - outer shells (u > 0.67, shells 21-30): 1.0x baseline
+# Stored as (upper_u_fraction, relative_weight) breakpoints in ascending u.
+BOX_ENERGY_GRADED_PROFILE = (
+    (0.27, 3.0),
+    (0.54, 4.5),
+    (0.67, 2.0),
+    (1.00, 1.0),
+)
+
+
+def _resolve_orbit_weights(n_orbits, weights, nE=None):
+    """Return a positive float64 weight array of length ``n_orbits``.
+
+    Parameters
+    ----------
+    n_orbits : int
+        total number of orbit starting points.
+    weights : None, str, or sequence of float
+        ``None`` for uniform weights; ``'energy_graded'`` or ``'imbh_box'``
+        for :data:`BOX_ENERGY_GRADED_PROFILE`; or a sequence of positive
+        floats (either one per energy shell when ``len == nE`` and ``nE``
+        divides ``n_orbits``, one per orbit when ``len == n_orbits``, or
+        resampled piecewise-constantly across ``[0, 1]``).
+    nE : int, optional
+        number of energy shells (outermost loop in ``begin*.dat``).
+
+    Returns
+    -------
+    numpy.ndarray
+        shape ``(n_orbits,)`` positive float64 weights.
+
+    """
+    n_orbits = int(n_orbits)
+    if weights is None:
+        return np.ones(n_orbits, dtype=np.float64)
+
+    if isinstance(weights, str):
+        key = weights.strip().lower()
+        if key not in ('energy_graded', 'imbh_box'):
+            raise ValueError(
+                f"Unknown chunk weight profile {weights!r}; expected "
+                "'energy_graded', 'imbh_box', or a sequence of positive floats."
+            )
+        # assign each energy shell (or orbit when nE is unknown) its weight
+        n_bins = int(nE) if (nE and n_orbits % int(nE) == 0) else n_orbits
+        shell_w = np.empty(n_bins, dtype=np.float64)
+        for s in range(n_bins):
+            u = (s + 0.5) / n_bins
+            for u_hi, val in BOX_ENERGY_GRADED_PROFILE:
+                if u <= u_hi:
+                    shell_w[s] = val
+                    break
+            else:
+                shell_w[s] = BOX_ENERGY_GRADED_PROFILE[-1][1]
+        if n_bins == n_orbits:
+            return shell_w
+        return np.repeat(shell_w, n_orbits // n_bins)
+
+    arr = np.asarray(weights, dtype=np.float64)
+    if arr.ndim != 1 or arr.size == 0 or not np.all(np.isfinite(arr)) or np.any(arr <= 0):
+        raise ValueError(
+            "Chunk weights must be a non-empty 1-D sequence of finite "
+            f"positive numbers, got {weights!r}."
+        )
+    if arr.size == n_orbits:
+        return arr.copy()
+    if nE and arr.size == int(nE) and n_orbits % int(nE) == 0:
+        return np.repeat(arr, n_orbits // int(nE))
+    # map arbitrary-length weight sequence across [0, 1)
+    idx = np.minimum((np.arange(n_orbits) * arr.size) // n_orbits, arr.size - 1)
+    return arr[idx]
+
+
+def weighted_chunk_bounds(n_orbits, n_chunks, weights=None, nE=None, tag_prefix=''):
+    """Partition ``1..n_orbits`` into ``n_chunks`` contiguous slices.
+
+    When ``weights is None``, slices have equal orbit counts (differing by at
+    most 1), matching the legacy uniform split exactly. When ``weights`` is
+    provided, slice boundaries equalize cumulative weight so expensive
+    low-energy shells get narrower chunks while preserving strict contiguity
+    required by :func:`merge_chunks`.
+
+    Parameters
+    ----------
+    n_orbits : int
+        total number of orbit starting points.
+    n_chunks : int
+        requested number of chunks (clamped to ``[1, n_orbits]``).
+    weights : None, str, or sequence of float, optional
+        see :func:`_resolve_orbit_weights`.
+    nE : int, optional
+        number of energy shells.
+    tag_prefix : str, optional
+        prefix placed before ``_c{k}`` in each chunk tag.
+
+    Returns
+    -------
+    list of tuple
+        ``(start, number, tag)`` in ascending 1-based orbit order.
+
+    """
+    n_orbits = int(n_orbits)
+    n_chunks = max(1, min(int(n_chunks), n_orbits))
+    if weights is None or n_chunks == 1:
+        base, rem = divmod(n_orbits, n_chunks)
+        bounds, start = [], 1
+        for k in range(n_chunks):
+            number = base + (1 if k < rem else 0)
+            bounds.append((start, number, f'{tag_prefix}_c{k}'))
+            start += number
+        return bounds
+
+    w = _resolve_orbit_weights(n_orbits, weights, nE=nE)
+    cum = np.cumsum(w)
+    total = float(cum[-1])
+    bounds = []
+    prev_end = 0  # 0-based exclusive end of previous chunk
+    for k in range(n_chunks):
+        if k == n_chunks - 1:
+            end = n_orbits
+        else:
+            target = total * (k + 1) / n_chunks
+            cand = int(np.searchsorted(cum, target, side='left')) + 1
+            # pick whichever of cand-1 or cand lands closer to target
+            if cand > prev_end + 1 and abs(cum[cand - 2] - target) < abs(cum[min(cand - 1, n_orbits - 1)] - target):
+                cand -= 1
+            # guarantee every chunk has at least 1 orbit and leaves >=1 for each remaining chunk
+            lo = prev_end + 1
+            hi = n_orbits - (n_chunks - 1 - k)
+            end = max(lo, min(cand, hi))
+        bounds.append((prev_end + 1, end - prev_end, f'{tag_prefix}_c{k}'))
+        prev_end = end
+    return bounds
+
+
+def chunk_costs(bounds, n_orbits, weights=None, nE=None):
+    """Estimate relative CPU cost for each chunk in ``bounds``.
+
+    Used by pooled schedulers to dispatch costliest chunks first (LPT).
+    """
+    w = _resolve_orbit_weights(n_orbits, weights, nE=nE)
+    costs = []
+    for start, number, _ in bounds:
+        costs.append(float(np.sum(w[start - 1:start - 1 + number])))
+    return costs
+
+
+def interpolgrid_ready(mod_dir):
+    """Return True iff ``<mod_dir>/interpolgrid`` is complete on disk.
+
+    Checks the unformatted Fortran layout written by ``interpolpotent.f90:ip_save``:
+      - record 1 (16 B payload): ``3, nphi, ntheta, nradius`` (four int32)
+      - record 2 (52 B payload): ``6`` (int32) + 6 float64 grid params
+      - record 3 (``3 * nphi * ntheta * nradius * 8`` B payload): force table
+
+    Checking both exact byte size and the trailing 4-byte record marker
+    guarantees ``ip_save()`` finished writing before other chunk processes
+    attempt ``ip_read()``.
+    """
+    path = os.path.join(mod_dir, 'interpolgrid')
+    try:
+        sz = os.path.getsize(path)
+        if sz < 84:
+            return False
+        with open(path, 'rb') as f:
+            r1_len, three, nphi, ntheta, nrad, r1_end = struct.unpack(
+                '<iiiiii', f.read(24)
+            )
+            if (r1_len != 16 or r1_end != 16 or three != 3
+                    or nphi <= 0 or ntheta <= 0 or nrad <= 0):
+                return False
+            rec3_bytes = 3 * nphi * ntheta * nrad * 8
+            expected_sz = 24 + 60 + 8 + rec3_bytes
+            if sz != expected_sz:
+                return False
+            f.seek(-4, os.SEEK_END)
+            trail = struct.unpack('<i', f.read(4))[0]
+            return trail == rec3_bytes
+    except (OSError, struct.error):
+        return False
