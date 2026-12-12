@@ -2360,6 +2360,28 @@ class LegacyOrbitLibrary(OrbitLibrary):
                 for b in hist_bins
             ]
         )
+        if _fast_orblib.available():
+            slots = np.arange(n_ap_file, dtype=np.int64) if keep is None else np.flatnonzero(keep).astype(np.int64)
+            if slots.size == 0:
+                return
+            aps_sel = ap_global[slots]
+            kins_sel = kin_idx_per_ap[aps_sel]
+            all_ok = True
+            for kin_id in np.unique(kins_sel):
+                m = kins_sel == kin_id
+                k_slots = slots[m]
+                k_loc = (aps_sel[m] - idx_ap_reset[kin_id] - ap_off).astype(np.int64)
+                ok = _fast_orblib.scatter_pm_hist(
+                    buf, norb, n_ap_file, k_slots, k_loc,
+                    start, ivmin0, ivmin1, n0, nv,
+                    int(centre0[kin_id]), int(centre1[kin_id]),
+                    velhist0[kin_id],
+                )
+                if not ok:
+                    all_ok = False
+                    break
+            if all_ok:
+                return
         if keep is not None:
             kept_aps = np.flatnonzero(keep)
             if kept_aps.size == 0:

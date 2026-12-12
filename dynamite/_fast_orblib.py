@@ -58,6 +58,23 @@ if os.path.isfile(_SO_PATH):
         _lib.dense_rowmajor_sparse_ata_upper_f64.argtypes = [_f64p, ctypes.c_int64, ctypes.c_int64, _f64p]
         _lib.dense_rowmajor_sparse_ata_upper_f64.restype = None
 
+        _lib.scatter_pm_hist_c.argtypes = [
+            _u8p, ctypes.c_int64, ctypes.c_int64,
+            _i64p, _i64p, ctypes.c_int64,
+            _i64p, _i64p, _i64p, _i64p, _i64p,
+            ctypes.c_int64, ctypes.c_int64,
+            _f64p, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,
+        ]
+        _lib.scatter_pm_hist_c.restype = None
+        _lib.scatter_pm_hist_f32_c.argtypes = [
+            _u8p, ctypes.c_int64, ctypes.c_int64,
+            _i64p, _i64p, ctypes.c_int64,
+            _i64p, _i64p, _i64p, _i64p, _i64p,
+            ctypes.c_int64, ctypes.c_int64,
+            ctypes.POINTER(ctypes.c_float), ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,
+        ]
+        _lib.scatter_pm_hist_f32_c.restype = None
+
         _LIB = _lib
     except OSError:
         _LIB = None
@@ -218,3 +235,32 @@ def sparse_ata_upper_f64(A_sp, G):
         int(A_c.shape[1]),
         G.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
     )
+
+
+def scatter_pm_hist(buf, norb, n_ap_file, kept_slots, kept_local_ap,
+                    start, ivmin0, ivmin1, n0, nv, centre0, centre1, out):
+    if _LIB is None or not out.flags["C_CONTIGUOUS"] or out.dtype not in (np.float64, np.float32):
+        return False
+    ks = np.ascontiguousarray(kept_slots, dtype=np.int64)
+    ka = np.ascontiguousarray(kept_local_ap, dtype=np.int64)
+    nv0, nv1, na = out.shape[1], out.shape[2], out.shape[3]
+    if out.dtype == np.float64:
+        fn, ctype = _LIB.scatter_pm_hist_c, ctypes.c_double
+    else:
+        fn, ctype = _LIB.scatter_pm_hist_f32_c, ctypes.c_float
+    fn(
+        buf.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+        int(norb), int(n_ap_file),
+        ks.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+        ka.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+        int(ks.size),
+        start.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+        ivmin0.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+        ivmin1.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+        n0.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+        nv.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+        int(centre0), int(centre1),
+        out.ctypes.data_as(ctypes.POINTER(ctype)),
+        int(nv0), int(nv1), int(na),
+    )
+    return True

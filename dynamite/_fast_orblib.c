@@ -295,3 +295,79 @@ void dense_rowmajor_sparse_ata_upper_f64(
     free(r_cnt); free(csr_idx); free(csr_val);
     free(c_cnt); free(csc_row); free(csc_val);
 }
+
+/* OpenMP-parallel scatter of 2D proper-motion histograms for one kinematic set
+ * directly from mmap buffer into output array `out` of shape (norb, nv0, nv1, na).
+ * Zero temporary arrays; bit-identical to _read_pm_hist_vectorised.
+ */
+void scatter_pm_hist_c(
+    const uint8_t *buf,
+    int64_t norb, int64_t n_ap_file,
+    const int64_t *kept_slots, const int64_t *kept_local_ap, int64_t n_kept,
+    const int64_t *start, const int64_t *ivmin0, const int64_t *ivmin1,
+    const int64_t *n0, const int64_t *nv,
+    int64_t centre0, int64_t centre1,
+    double *out, int64_t nv0, int64_t nv1, int64_t na)
+{
+    int64_t stride_orb = nv0 * nv1 * na;
+    int64_t stride_v0  = nv1 * na;
+    #pragma omp parallel for schedule(dynamic, 64)
+    for (int64_t o = 0; o < norb; o++) {
+        int64_t base_k = o * n_ap_file;
+        double *out_o = out + o * stride_orb;
+        for (int64_t j = 0; j < n_kept; j++) {
+            int64_t k = base_k + kept_slots[j];
+            int64_t cnt = nv[k];
+            if (cnt <= 0) continue;
+            int64_t a_loc = kept_local_ap[j];
+            const double *src = (const double *)(buf + start[k] * 4);
+            int64_t r0 = ivmin0[k] + centre0;
+            int64_t c0 = ivmin1[k] + centre1;
+            int64_t len0 = n0[k];
+            int64_t len1 = cnt / len0;
+            for (int64_t i1 = 0; i1 < len1; i1++) {
+                int64_t col = c0 + i1;
+                const double *src_c = src + i1 * len0;
+                for (int64_t i0 = 0; i0 < len0; i0++) {
+                    out_o[(r0 + i0) * stride_v0 + col * na + a_loc] = src_c[i0];
+                }
+            }
+        }
+    }
+}
+
+void scatter_pm_hist_f32_c(
+    const uint8_t *buf,
+    int64_t norb, int64_t n_ap_file,
+    const int64_t *kept_slots, const int64_t *kept_local_ap, int64_t n_kept,
+    const int64_t *start, const int64_t *ivmin0, const int64_t *ivmin1,
+    const int64_t *n0, const int64_t *nv,
+    int64_t centre0, int64_t centre1,
+    float *out, int64_t nv0, int64_t nv1, int64_t na)
+{
+    int64_t stride_orb = nv0 * nv1 * na;
+    int64_t stride_v0  = nv1 * na;
+    #pragma omp parallel for schedule(dynamic, 64)
+    for (int64_t o = 0; o < norb; o++) {
+        int64_t base_k = o * n_ap_file;
+        float *out_o = out + o * stride_orb;
+        for (int64_t j = 0; j < n_kept; j++) {
+            int64_t k = base_k + kept_slots[j];
+            int64_t cnt = nv[k];
+            if (cnt <= 0) continue;
+            int64_t a_loc = kept_local_ap[j];
+            const double *src = (const double *)(buf + start[k] * 4);
+            int64_t r0 = ivmin0[k] + centre0;
+            int64_t c0 = ivmin1[k] + centre1;
+            int64_t len0 = n0[k];
+            int64_t len1 = cnt / len0;
+            for (int64_t i1 = 0; i1 < len1; i1++) {
+                int64_t col = c0 + i1;
+                const double *src_c = src + i1 * len0;
+                for (int64_t i0 = 0; i0 < len0; i0++) {
+                    out_o[(r0 + i0) * stride_v0 + col * na + a_loc] = (float)src_c[i0];
+                }
+            }
+        }
+    }
+}

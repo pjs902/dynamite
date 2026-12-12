@@ -456,23 +456,22 @@ class NormalEquationAccumulator:
                 )
                 rnnz = _fast_orblib.count_row_nnz(A_g) if use_hybrid else None
                 if rnnz is not None:
-                    sp_thresh = min(8000, max(256, n_g // 5))
-                    sp_rows = np.flatnonzero((rnnz > 0) & (rnnz <= sp_thresh))
+                    sp_thresh = min(3500, max(256, n_g // 12)) if A_g.shape[0] >= 512 else 0
+                    sp_rows = np.flatnonzero((rnnz > 0) & (rnnz <= sp_thresh)) if sp_thresh > 0 else np.empty(0, dtype=np.intp)
                     dn_rows = np.flatnonzero(rnnz > sp_thresh)
                     if sp_rows.size > 0:
                         _fast_orblib.sparse_ata_upper_f64(A_g[sp_rows, :], self.G)
                     if dn_rows.size > 0:
                         A_dn = A_g[dn_rows, :]
+                        nz_c = np.flatnonzero(A_dn.any(axis=0))
                         if self.syrk_dtype == np.float32:
-                            nz_c = np.flatnonzero(A_dn.any(axis=0))
                             if nz_c.size > 0:
                                 A_sub = np.asfortranarray(A_dn[:, nz_c], dtype=np.float32)
                                 G_sub = ssyrk(1.0, A_sub, trans=1, lower=0)
                                 _fast_orblib.scatter_add_upper(self.G, G_sub, nz_c)
                                 del A_sub, G_sub
                         else:
-                            nz_c = np.flatnonzero(A_dn.any(axis=0))
-                            if nz_c.size > 0 and nz_c.size < int(0.75 * n_g):
+                            if nz_c.size > 0 and nz_c.size < int(0.60 * n_g):
                                 A_sub = np.asfortranarray(A_dn[:, nz_c], dtype=np.float64)
                                 G_sub = dsyrk(1.0, A_sub, trans=1, lower=0)
                                 _fast_orblib.scatter_add_upper(self.G, G_sub, nz_c)
@@ -2240,7 +2239,15 @@ class NNLS(WeightSolver):
         np.divide(
             con_intrinsic, econ_intrinsic, out=b_intrinsic, where=econ_intrinsic != 0
         )
-        acc.add(orb_int, b_intrinsic)
+        int_shape = getattr(orblib.intrinsic_masses, "shape", ())
+        if len(int_shape) >= 2 and int_shape[1] > 1 and self.n_intrinsic % int_shape[1] == 0:
+            n_r = int_shape[1]
+            shell_rows = self.n_intrinsic // n_r
+            for ir in range(n_r):
+                r0 = ir * shell_rows
+                acc.add(orb_int[r0 : r0 + shell_rows, :], b_intrinsic[r0 : r0 + shell_rows])
+        else:
+            acc.add(orb_int, b_intrinsic)
         del orb_int
 
         # projected masses + kinematics, per set (projected masses share the
