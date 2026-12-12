@@ -1055,6 +1055,7 @@ class PooledModelIterator(ModelInnerIterator):
         orblib = dyn_orblib.LegacyOrbitLibrary(
             config=self.config, mod_dir=mod_dir, parset=parset
         )
+        orblib.create_fortran_input_orblib(mod_dir + "infil/")
         from dynamite import start_grid
         if start_grid.enabled(orblib.settings):
             orblib.get_orbit_ics_start_grid()
