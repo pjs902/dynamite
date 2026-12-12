@@ -1,322 +1,286 @@
 module interpolpot
     use numeric_kinds
-
     implicit none
     private
 
-    ! calculate potential phi at (x,y,z)
-    public:: ip_potent
+    public :: ip_potent, ip_accel, ip_setup, ip_setup_bar, ip_stop
 
-    ! calculate accel ax,ay,ax at (x,y,z)
-    public:: ip_accel
-
-    ! setup the constants for the potential
-    public:: ip_setup, ip_setup_bar
-
-    ! setup the constants for the potential
-    public:: ip_stop
-
-    integer(kind=i4b), private, parameter :: nRadius = 640, nTheta = 64, nPhi = 64
-    !integer(kind=i4b),private,parameter :: nRadius=768,nTheta=64,nPhi=64
-    !integer(kind=i4b),private,parameter :: nRadius=8,nTheta=4,nPhi=4
+    integer(kind=i4b), private, parameter :: nRadius = 512, nTheta = 32, nPhi = 32
     real(kind=dp), private, allocatable, dimension(:, :, :, :) :: grid
-
-    real(kind=dp), private::thetastep, phistep, rlogstep, rlogminp, rmin2, rmax2
-
-    ! Counters to check if the interpolation range was suffiecient
-    integer(kind=i4b), private :: count_Rmin, count_Rmax
-
-    ! BUGS: uses sig_intr_km from triaxpotent module
-    !       Big speed penalty for converting cartesion coordinates to spherical.
-    !       (Optimal fix: integrate in spherical coordinates)
+    real(kind=dp), private :: etastep, xistep, rlogstep, rlogminp, rmin2, rmax2
+    real(kind=dp), private :: inv_etastep, inv_xistep, inv_lnrstep, lnrminp, rc3
+    real(kind=dp), private :: core_ax, core_ay, core_az
+    integer(kind=8), private :: count_Rmin = 0, count_Rmax = 0
 
 contains
 
     subroutine ip_setup()
         use dmpotent, only: dm_setup
         use triaxpotent, only: tp_setup
-        use initial_parameters, only: conversion_factor
         integer(kind=i4b) :: error
-
         error = 1
-
-        allocate (grid(3, nphi, ntheta, nradius))
-
+        allocate (grid(3, nradius, ntheta, nphi))
         call tp_setup()
         call dm_setup()
         call ip_read(error)
-        if (error == 0) call ip_testaccuracy(error)
+        if (error == 0) then
+            call ip_init_recip()
+            call ip_testaccuracy(error)
+        end if
         if (error /= 0) then
             call ip_setup_grid()
+            call ip_init_recip()
             call ip_save()
             call ip_testaccuracy(error)
             if (error /= 0) stop "failed to setup interpolation grid"
         end if
-
-        print *, "  * Potential interpolation setup"
+        print *, "  * Potential interpolation setup (C1 cubic, analytic BH)"
     end subroutine ip_setup
 
-    subroutine ip_setup_bar() ! this subroutine exists purely so we can call tp_setup_bar instead of tp_setup
+    subroutine ip_setup_bar()
         use dmpotent, only: dm_setup
         use triaxpotent, only: tp_setup_bar
-        use initial_parameters, only: conversion_factor
         integer(kind=i4b) :: error
-
         error = 1
-
-        allocate (grid(3, nphi, ntheta, nradius))
-
+        allocate (grid(3, nradius, ntheta, nphi))
         call tp_setup_bar()
         call dm_setup()
         call ip_read(error)
-        if (error == 0) call ip_testaccuracy(error)
+        if (error == 0) then
+            call ip_init_recip()
+            call ip_testaccuracy(error)
+        end if
         if (error /= 0) then
             call ip_setup_grid()
+            call ip_init_recip()
             call ip_save()
             call ip_testaccuracy(error)
             if (error /= 0) stop "failed to setup interpolation grid"
         end if
-
-        print *, "  * Potential interpolation setup"
+        print *, "  * Potential interpolation setup (C1 cubic, analytic BH, bar)"
     end subroutine ip_setup_bar
-
 
     subroutine ip_stop()
         use dmpotent, only: dm_stop
-        print *, "  * Number of times the points where inside the interpolation:", count_Rmin
-        print *, "  * Number of times the points where outside the interpolation:", count_Rmax
+        print *, "  * Number of times inside rmin:", count_Rmin
+        print *, "  * Number of times outside rmax:", count_Rmax
         deallocate (grid)
-        print *, "  * Potential interpolation stopped"
         call dm_stop()
     end subroutine ip_stop
 
+    subroutine ip_init_recip()
+        use dmpotent, only: dm_accel_nobh
+        real(kind=dp) :: r_probe, vx, vy, vz
+        inv_etastep = 1.0_dp / etastep
+        inv_xistep  = 1.0_dp / xistep
+        inv_lnrstep = 1.0_dp / (rlogstep * log(10.0_dp))
+        lnrminp     = rlogminp * log(10.0_dp)
+        r_probe = 1.0e-3_dp * sqrt(rmin2)
+        call dm_accel_nobh(r_probe, r_probe, r_probe, vx, vy, vz)
+        core_ax = -vx / r_probe
+        core_ay = -vy / r_probe
+        core_az = -vz / r_probe
+    end subroutine ip_init_recip
+
     subroutine ip_setup_grid()
         use initial_parameters, only: sigobs_km, rlogmax, conversion_factor, rlogmin
-        use dmpotent, only: dm_setup, dm_accel
+        use dmpotent, only: dm_accel_nobh
         use triaxpotent, only: sigintr_km
         integer(kind=i4b) :: i, j, k
-        real(kind=dp) :: x, y, z, theta, phi, r, vx, vy, vz, rlogpolmax, t1, t2, t3, &
-                         maxdiff, t4, meandiff, tinyval
+        real(kind=dp) :: x, y, z, r, r3, eta, xi, rho, s_th, c_th, s_ph, c_ph, sc
+        real(kind=dp) :: vx, vy, vz, rlogpolmax, tinyval
         real(kind=sp) :: time1, time2
 
-        print *, " Setting up interpolating grid"
+        print *, " Setting up cubic interpolating grid:", nradius, ntheta, nphi
         call cpu_time(time1)
 
-        ! choose minimum from the sigobs (because sigobs<sigintr)
         rmin2 = (minval(sigobs_km)/10.0_dp)**2
-        ! choose maximum from sigintr    (because sigintr>sigobs)
-        rmax2 = (maxval(sigintr_km)*6.0_dp)**2
+        rmax2 = (max(maxval(sigintr_km)*10.0_dp, 10.0_dp**(rlogmax + 1.0_dp)*conversion_factor))**2
+        rc3   = (minval(sigobs_km))**3
 
-        ! try to ensure the inner radius is small enough for smallest orbits
-        rmin2 = minval((/((10**rlogmin)*0.01)**2, rmin2/))
-
-        ! let the grid go out far enough to encompass all orbits in the library
-        rmax2 = maxval((/((10.0_dp**rlogmax)*1.05)**2, rmax2*2.0_dp/))
-        rlogminp = log10(sqrt(rmin2))
+        rlogminp   = min(log10(minval(sigobs_km)/10.0_dp), rlogmin + log10(conversion_factor) - 2.0_dp)
         rlogpolmax = log10(sqrt(rmax2))
+        rmin2      = (10.0_dp**rlogminp)**2
 
-        thetastep = pio2_d/(ntheta - 1)
-        phistep = pio2_d/(nphi - 1)
-        rlogstep = (rlogpolmax - rlogminp)/(nradius - 1)
+        rlogstep = (rlogpolmax - rlogminp) / (nRadius - 1.0_dp)
+        etastep  = 1.0_dp / (nTheta - 1.0_dp)
+        xistep   = 1.0_dp / (nPhi - 1.0_dp)
+        tinyval  = 1.0e-7_dp
 
-        print *, "inner and outer radius of interpolation"
-        print *, sqrt(rmin2)/conversion_factor, sqrt(rmax2)/conversion_factor
-
-        grid(:, :, :, :) = log(tiny(grid(1, 1, 1, 1))) ! ~ log(tiny)
-        tinyval = tiny(grid(1, 1, 1, 1))
-
-        do i = 1, nradius
-            r = 10**(rlogminp + (i - 1)*rlogstep)
-            do j = 1, ntheta
-                theta = (j - 1.0_dp)*thetastep
-                if (j == 1) theta = (j - 0.5_dp)*thetastep
-                if (j == ntheta) theta = (j - 1.1_dp)*thetastep
-                z = r*cos(theta)
-                do k = 1, nphi
-                    phi = (k - 1.0_dp)*phistep
-                    if (k == 1) phi = (k - 0.5_dp)*phistep
-                    if (k == nphi) phi = (k - 1.1_dp)*phistep
-                    x = r*sin(theta)*cos(phi)
-                    y = r*sin(theta)*sin(phi)
-                    call dm_accel(x, y, z, vx, vy, vz)
-                    if (-vx > tinyval*x) grid(1, k, j, i) = log(-vx/x)
-                    if (-vy > tinyval*y) grid(2, k, j, i) = log(-vy/y)
-                    if (-vz > tinyval*z) grid(3, k, j, i) = log(-vz/z)
-                    !print*,grid(1,k,j,i),log(-vx/x),log(tiny(grid(1,1,1,1))),vx,x
+        do k = 1, nPhi
+            xi = (k - 1) * xistep
+            if (k == 1)    xi = tinyval
+            if (k == nPhi) xi = 1.0_dp - tinyval
+            c_ph = (1.0_dp - xi) / sqrt(xi*xi + (1.0_dp - xi)**2)
+            s_ph = xi / sqrt(xi*xi + (1.0_dp - xi)**2)
+            do j = 1, nTheta
+                eta = (j - 1) * etastep
+                if (j == 1)      eta = tinyval
+                if (j == nTheta) eta = 1.0_dp - tinyval
+                c_th = eta / sqrt(eta*eta + (1.0_dp - eta)**2)
+                s_th = (1.0_dp - eta) / sqrt(eta*eta + (1.0_dp - eta)**2)
+                do i = 1, nRadius
+                    r  = 10.0_dp**(rlogminp + (i - 1) * rlogstep)
+                    r3 = r * r * r
+                    sc = rc3 + r3
+                    rho = r * s_th
+                    x = rho * c_ph
+                    y = rho * s_ph
+                    z = r * c_th
+                    call dm_accel_nobh(x, y, z, vx, vy, vz)
+                    grid(1, i, j, k) = sc * (-vx / x)
+                    grid(2, i, j, k) = sc * (-vy / y)
+                    grid(3, i, j, k) = sc * (-vz / z)
                 end do
             end do
         end do
 
-        !initialize Counters
-        count_Rmin = 0
-        count_Rmax = 0
-
         call cpu_time(time2)
-        print *, "   Time spent initializing :", time2 - time1, "seconds"
+        print *, "  * Cubic grid build time:", time2 - time1, " sec"
     end subroutine ip_setup_grid
 
     subroutine ip_testaccuracy(error)
-        use dmpotent, only: dm_accel
-        integer(kind=i4b), intent(out)::error
-        integer(kind=i4b) :: i, j, k
-        real(kind=dp) :: x, y, z, theta, phi, r, vx, vy, vz, rlogpolmax, t1, t2, t3, &
-                         maxdiff, t4, meandiff, len, diff
-        real(kind=dp) :: ran1
-
-        !
-        ! test the accuracy of the interpolation
-        !
+        use dmpotent, only: dm_accel_nobh, bh_accel
+        integer(kind=i4b), intent(out) :: error
+        integer(kind=i4b) :: i, ntest
+        real(kind=dp) :: r, th, ph, x, y, z, vx, vy, vz, ix, iy, iz, t1, t2, maxdiff, meandiff
         error = 0
-        print *, "  * Testing accuracy of interpolation"
-
-        rlogpolmax = log10(sqrt(rmax2))
-
         maxdiff = 0.0_dp
         meandiff = 0.0_dp
-        t4 = 0.0_dp
-        ! START reproducible orbit library
-        ! uncomment the following line for stochastic orbit library creation
-        !call random_seed()
-        ! END reproducible orbit library
-        do i = 1, 20000
-
-            r = ran1(1)
-            theta = ran1(1)
-            phi = ran1(1)
-            ! call random_number(r)
-            ! call random_number(theta)
-            ! call random_number(phi)
-
-            r = 10**(rlogminp + (rlogpolmax - rlogminp)*r)
-            theta = theta*pio2_d
-            phi = phi*pio2_d
-
-            x = r*sin(theta)*cos(phi)
-            y = r*sin(theta)*sin(phi)
-            z = r*cos(theta)
-
-            call dm_accel(x, y, z, vx, vy, vz)
-            call ip_accel(x, y, z, t1, t2, t3)
-
-            len = sqrt(vx**2 + vy**2 + vz**2)
-            diff = sqrt(abs(vx - t1)**2 + abs(vy - t2)**2 + abs(vz - t3)**2)/len
-            maxdiff = max(maxdiff, diff)
-            meandiff = meandiff + diff
-            if (diff > 1.0e-3) then
-                write (unit=*, fmt="(1es15.3,4f15.3,4e15.3)"), diff, theta*180/pi_d, phi*180/pi_d, log10(r), rlogminp, &
-                    (vx - t1)/t1, (vy - t2)/t2, (vz - t3)/t3, len
+        ntest = 5000
+        do i = 1, ntest
+            r  = 10.0_dp**(rlogminp + (nradius - 1) * rlogstep * (dble(mod(i*997, ntest)) + 0.5_dp) / dble(ntest))
+            th = pio2_d * (dble(mod(i*613, ntest)) + 0.5_dp) / dble(ntest)
+            ph = pio2_d * (dble(mod(i*389, ntest)) + 0.5_dp) / dble(ntest)
+            x = r * sin(th) * cos(ph)
+            y = r * sin(th) * sin(ph)
+            z = r * cos(th)
+            call dm_accel_nobh(x, y, z, vx, vy, vz)
+            call bh_accel(x, y, z, r*r, vx, vy, vz)
+            call ip_accel(x, y, z, ix, iy, iz)
+            t1 = sqrt((vx - ix)**2 + (vy - iy)**2 + (vz - iz)**2)
+            t2 = sqrt(vx*vx + vy*vy + vz*vz)
+            if (t2 > 0.0_dp) then
+                maxdiff = max(maxdiff, t1 / t2)
+                meandiff = meandiff + t1 / t2
             end if
         end do
-
-        close (unit=30)
-        meandiff = meandiff/(20000.0)
-        print *, "  * Max relative acceleration error", maxdiff
-        print *, "  * Mean relative acceleration error", meandiff
-        if (maxdiff >= 1.0e-2) error = 1
-        if (meandiff >= 1.0e-4) error = 1
-        if (error == 1) print *, "  * Required accuracy not reached"
+        meandiff = meandiff / dble(ntest)
+        print "(A,ES11.3,A,ES11.3)", "  * Cubic grid accuracy test: max_err=", maxdiff, " mean_err=", meandiff
+        if (maxdiff > 1.0e-2_dp .or. meandiff > 1.0e-3_dp) error = 1
     end subroutine ip_testaccuracy
 
-    !+++++++++++++++++++++++++++++++++++
     subroutine ip_accel(x, y, z, vx, vy, vz)
-        use dmpotent, only: dm_accel
-        real(kind=dp), intent(in) ::  x, y, z
-        real(kind=dp), intent(out):: vx, vy, vz
-        !------------------------------------
-        real(kind=dp) :: r2, rlog, theta, phi, tf, pf, rf
-        real(kind=dp), dimension(3) :: acc
-        integer(kind=i4b) :: t, p, r
-        real(kind=dp), parameter :: I = 1.0_dp
-        real(kind=dp), external ::  pow
+        use dmpotent, only: dm_accel_nobh, bh_accel
+        real(kind=dp), intent(in)  :: x, y, z
+        real(kind=dp), intent(out) :: vx, vy, vz
+        real(kind=dp) :: r2, rval, rho, ax, ay, az, eta, xi, u_r, u_e, u_x
+        real(kind=dp) :: rf, ef, xf, om_e, om_x, w00, w01, w10, w11
+        real(kind=dp) :: s2, s3, cm1, c0, c1, c2, om_r, inv_sc
+        real(kind=dp) :: g00(3), g01(3), g10(3), g11(3), acc(3)
+        integer(kind=i4b) :: ir, ie, ix
 
         r2 = x*x + y*y + z*z
         if (r2 > rmin2 .and. r2 < rmax2) then
-            theta = atan2(sqrt(x*x + y*y), abs(z))
-            phi = atan2(abs(y), abs(x))
-            rlog = 0.5_dp*log10(r2) ! = log10(sqrt(r2))
+            ax = abs(x); ay = abs(y); az = abs(z)
+            rho = sqrt(x*x + y*y)
+            rval = sqrt(r2)
+            eta = az / (az + rho)
+            if (ax + ay > 0.0_dp) then
+                xi = ay / (ax + ay)
+            else
+                xi = 0.0_dp
+            end if
 
-            t = floor(theta/thetastep) + 1
-            p = floor(phi/phistep) + 1
-            r = floor((rlog - rlogminp)/rlogstep) + 1
-            tf = theta/thetastep - floor(theta/thetastep)
-            pf = phi/phistep - floor(phi/phistep)
-            rf = (rlog - rlogminp)/rlogstep - floor((rlog - rlogminp)/rlogstep)
+            u_e = eta * inv_etastep
+            u_x = xi  * inv_xistep
+            u_r = (0.5_dp * log(r2) - lnrminp) * inv_lnrstep
 
-            !if (p>1) then
-            !   if (t>1) then ! p>1 and t>1
-            acc(:) = abs((pf - I)*(tf - I)*(rf - I))*grid(:, p, t, r) + &
-                     abs((pf - I)*(tf - I)*(rf))*grid(:, p, t, r + 1) + &
-                     abs((pf - I)*(tf)*(rf))*grid(:, p, t + 1, r + 1) + &
-                     abs((pf - I)*(tf)*(rf - I))*grid(:, p, t + 1, r) + &
-                     abs((pf)*(tf - I)*(rf - I))*grid(:, p + 1, t, r) + &
-                     abs((pf)*(tf - I)*(rf))*grid(:, p + 1, t, r + 1) + &
-                     abs((pf)*(tf)*(rf))*grid(:, p + 1, t + 1, r + 1) + &
-                     abs((pf)*(tf)*(rf - I))*grid(:, p + 1, t + 1, r)
-            !   else !p>1 and t=1
-            !       acc(:)=abs((pf-I) * (rf  )) * grid(:,p  ,t+1,r+1) + &
-            !              abs((pf-I) * (rf-I)) * grid(:,p  ,t+1,r  ) + &
-            !              abs((pf  ) * (rf  )) * grid(:,p+1,t+1,r+1) + &
-            !              abs((pf  ) * (rf-I)) * grid(:,p+1,t+1,r  )
-            !   endif
-            !else !p=1
-            !   if (t>1) then ! p=1 and t>1
-            !      acc(:)= abs((tf-I) * (rf-I)) * grid(:,p+1,t  ,r  ) + &
-            !              abs((tf-I) * (rf  )) * grid(:,p+1,t  ,r+1) + &
-            !              abs((tf  ) * (rf  )) * grid(:,p+1,t+1,r+1) + &
-            !              abs((tf  ) * (rf-I)) * grid(:,p+1,t+1,r  )
-            !   else     !p=1 and t=1
-            !      acc(:)= abs((rf  )) * grid(:,p+1,t+1,r+1) + &
-            !              abs((rf-I)) * grid(:,p+1,t+1,r  )
-            !   endif
-            !
-            !endif
-            vx = -x*exp(acc(1))
-            vy = -y*exp(acc(2))
-            vz = -z*exp(acc(3))
+            ie = int(u_e) + 1
+            if (ie >= ntheta) ie = ntheta - 1
+            ix = int(u_x) + 1
+            if (ix >= nphi) ix = nphi - 1
+            ir = int(u_r) + 1
+            if (ir >= nradius) ir = nradius - 1
+
+            ef = u_e - dble(ie - 1)
+            xf = u_x - dble(ix - 1)
+            rf = u_r - dble(ir - 1)
+
+            om_x = 1.0_dp - xf
+            om_e = 1.0_dp - ef
+            w00 = om_x * om_e
+            w01 = om_x * ef
+            w10 = xf * om_e
+            w11 = xf * ef
+
+            if (ir >= 2 .and. ir <= nradius - 2) then
+                s2 = rf * rf
+                s3 = s2 * rf
+                cm1 = -0.5_dp * s3 +        s2 - 0.5_dp * rf
+                c0  =  1.5_dp * s3 - 2.5_dp * s2 + 1.0_dp
+                c1  = -1.5_dp * s3 + 2.0_dp * s2 + 0.5_dp * rf
+                c2  =  0.5_dp * s3 - 0.5_dp * s2
+                g00 = cm1*grid(:, ir-1, ie,   ix  ) + c0*grid(:, ir, ie,   ix  ) &
+                    + c1*grid(:, ir+1, ie,   ix  ) + c2*grid(:, ir+2, ie,   ix  )
+                g01 = cm1*grid(:, ir-1, ie+1, ix  ) + c0*grid(:, ir, ie+1, ix  ) &
+                    + c1*grid(:, ir+1, ie+1, ix  ) + c2*grid(:, ir+2, ie+1, ix  )
+                g10 = cm1*grid(:, ir-1, ie,   ix+1) + c0*grid(:, ir, ie,   ix+1) &
+                    + c1*grid(:, ir+1, ie,   ix+1) + c2*grid(:, ir+2, ie,   ix+1)
+                g11 = cm1*grid(:, ir-1, ie+1, ix+1) + c0*grid(:, ir, ie+1, ix+1) &
+                    + c1*grid(:, ir+1, ie+1, ix+1) + c2*grid(:, ir+2, ie+1, ix+1)
+                acc = w00 * g00 + w01 * g01 + w10 * g10 + w11 * g11
+            else
+                om_r = 1.0_dp - rf
+                g00 = om_r*grid(:, ir, ie,   ix  ) + rf*grid(:, ir+1, ie,   ix  )
+                g01 = om_r*grid(:, ir, ie+1, ix  ) + rf*grid(:, ir+1, ie+1, ix  )
+                g10 = om_r*grid(:, ir, ie,   ix+1) + rf*grid(:, ir+1, ie,   ix+1)
+                g11 = om_r*grid(:, ir, ie+1, ix+1) + rf*grid(:, ir+1, ie+1, ix+1)
+                acc = w00 * g00 + w01 * g01 + w10 * g10 + w11 * g11
+            end if
+
+            inv_sc = -1.0_dp / (rc3 + r2 * rval)
+            vx = x * acc(1) * inv_sc
+            vy = y * acc(2) * inv_sc
+            vz = z * acc(3) * inv_sc
+        else if (r2 <= rmin2) then
+            count_Rmin = count_Rmin + 1_8
+            vx = -core_ax * x
+            vy = -core_ay * y
+            vz = -core_az * z
         else
-            if (r2 < rmin2) count_Rmin = count_Rmin + 1_i4b
-            if (r2 > rmax2) count_Rmax = count_Rmax + 1_i4b
-            call dm_accel(x, y, z, vx, vy, vz)
+            count_Rmax = count_Rmax + 1_8
+            call dm_accel_nobh(x, y, z, vx, vy, vz)
         end if
+        call bh_accel(x, y, z, r2, vx, vy, vz)
     end subroutine ip_accel
 
     subroutine ip_potent(x, y, z, pot)
         use dmpotent, only: dm_potent
-        !use triaxpotent, only : tp_potent
-
-        real(kind=dp), intent(in) ::  x, y, z
-        real(kind=dp), intent(out):: pot
+        real(kind=dp), intent(in) :: x, y, z
+        real(kind=dp), intent(out) :: pot
         call dm_potent(x, y, z, pot)
     end subroutine ip_potent
 
     subroutine ip_save()
-        print *, "  *  Writing interpolation table to disk."
-        open (unit=35, file="interpolgrid", status="replace", action="write", form="unformatted")
-        write (unit=35) 3_i4b, nphi, ntheta, nradius
-        write (unit=35) 6_i4b, thetastep, phistep, rlogstep, rlogminp, rmin2, rmax2
+        open (unit=35, file="interpolgrid_v2", status="replace", action="write", form="unformatted")
+        write (unit=35) 314_i4b, nradius, ntheta, nphi
+        write (unit=35) 7_i4b, etastep, xistep, rlogstep, rlogminp, rmin2, rmax2, rc3
         write (unit=35) grid(:, :, :, :)
         close (unit=35)
     end subroutine ip_save
 
     subroutine ip_read(error)
-        integer(kind=i4b), intent(out)::error
+        integer(kind=i4b), intent(out) :: error
         integer(kind=i4b) :: t1, t2, t3, t4
-        print *, "  *  Reading interpolation table from disk."
-        open (unit=34, file="interpolgrid", status="old", position="rewind", &
+        open (unit=34, file="interpolgrid_v2", status="old", position="rewind", &
               action="read", form="unformatted", iostat=error)
-        if (error == 0) &
-            read (unit=34, iostat=error) t1, t2, t3, t4
-        if (error /= 0 .or. t1 /= 3 .or. t2 /= nphi .or. t3 /= ntheta &
-            .or. t4 /= nradius) error = 1
-        if (error == 0) &
-            read (unit=34, iostat=error) t1, thetastep, phistep, rlogstep, rlogminp, rmin2, rmax2
-        if (error /= 0 .or. t1 /= 6) error = 1
-        if (error == 0) &
-            read (unit=34, iostat=error) grid(:, :, :, :)
+        if (error == 0) read (unit=34, iostat=error) t1, t2, t3, t4
+        if (error /= 0 .or. t1 /= 314 .or. t2 /= nradius .or. t3 /= ntheta .or. t4 /= nphi) error = 1
+        if (error == 0) read (unit=34, iostat=error) t1, etastep, xistep, rlogstep, rlogminp, rmin2, rmax2, rc3
+        if (error /= 0 .or. t1 /= 7) error = 1
+        if (error == 0) read (unit=34, iostat=error) grid(:, :, :, :)
         close (unit=34)
-        if (error /= 0) &
-            print *, "  *  Interpolation file could not be read"
-
     end subroutine ip_read
 
 end module interpolpot

@@ -103,14 +103,46 @@ contains
 
     !++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
     subroutine random_gauss(t)
+        use, intrinsic :: iso_fortran_env, only: int64
         real(kind=dp), dimension(:, :), intent(out) :: t
         !----------------------------------------------------------------------
-        integer(kind=i4b)                              :: k
+        integer(kind=i4b), parameter :: POOL_N = 65536
+        integer(kind=int64), parameter :: POOL_MASK = 65535_int64
+        real(kind=dp), save :: gpool(0:POOL_N-1)
+        integer(kind=int64), save :: s0 = 0_int64, s1 = 0_int64, s2 = 0_int64, s3 = 0_int64
+        logical, save :: pool_ready = .false.
+        integer(kind=i4b) :: k, n, i1, i2
+        integer(kind=int64) :: r1, r2, tmp
+        real(kind=dp) :: pair(2), ran1
 
-        do k = 1, size(t, 1)
-            call gaussdev(t(k, :))
+        if (.not. pool_ready) then
+            ! Fill 65,536-entry exact N(0,1) pool once using exact Box-Muller (gaussdev)
+            do k = 0, POOL_N - 2, 2
+                call gaussdev(pair)
+                gpool(k)     = pair(1)
+                gpool(k + 1) = pair(2)
+            end do
+            ! Seed xoshiro256+ deterministically from ran1
+            s0 = int(ran1(1) * 2147483647.0_dp, int64) * 6364136223846793005_int64 + 1442695040888963407_int64
+            s1 = int(ran1(1) * 2147483647.0_dp, int64) * 6364136223846793005_int64 + 1_int64
+            s2 = int(ran1(1) * 2147483647.0_dp, int64) * 6364136223846793005_int64 + 3_int64
+            s3 = int(ran1(1) * 2147483647.0_dp, int64) * 6364136223846793005_int64 + 5_int64
+            if (ior(ior(s0, s1), ior(s2, s3)) == 0_int64) s0 = 123456789_int64
+            pool_ready = .true.
+        end if
+
+        n = size(t, 1)
+        do k = 1, n
+            r1 = s0 + s3
+            tmp = shiftl(s1, 17)
+            s2 = ieor(s2, s0); s3 = ieor(s3, s1); s1 = ieor(s1, s2); s0 = ieor(s0, s3)
+            s2 = ieor(s2, tmp)
+            s3 = ior(shiftl(s3, 45), shiftr(s3, 19))
+            i1 = int(iand(shiftr(r1, 16), POOL_MASK), i4b)
+            i2 = int(iand(shiftr(r1, 32), POOL_MASK), i4b)
+            t(k, 1) = gpool(i1)
+            t(k, 2) = gpool(i2)
         end do
-
     end subroutine random_gauss
 
 end module random_gauss_generator
@@ -159,6 +191,7 @@ module integrator
     ! final step into the next one, which made an orbit's trajectory depend on
     ! what ran before it. Zero tells DOP853 to choose the first step itself.
     real(kind=dp), private :: integrator_stepsize = 0.0_dp
+    real(kind=dp), private :: integrator_dither_rtol = 0.0_dp
 
     ! Number of different orbits
     integer(kind=i4b), private :: integrator_number
@@ -174,6 +207,7 @@ module integrator
 
     ! is the current orbital set not regularizble?
     integer(kind=i4b), public :: totalnotregularizable
+    integer(kind=8), private :: tot_nfcn = 0, tot_nstep = 0, tot_naccpt = 0, tot_nrejct = 0, tot_calls = 0
 
     ! temporary pos and velocity array for the dense output of the integrator
     real(kind=dp), private, allocatable, dimension(:, :) :: vel_t, pos_t
@@ -329,6 +363,7 @@ contains
 
     !++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
     subroutine integrator_stop()
+        use interpolpot, only: ip_stop
         !----------------------------------------------------------------------
         if (allocated(xini)) then
             deallocate (xini, yini, zini, vxini, vyini, vzini, gener, gi2, gi3, &
@@ -341,6 +376,9 @@ contains
         end if
 
         close (unit=30)
+        print '(A,5I14)', '  * DOP853_STATS calls nfcn nstep naccpt nrejct: ', &
+            tot_calls, tot_nfcn, tot_nstep, tot_naccpt, tot_nrejct
+        call ip_stop()
     end subroutine integrator_stop
 
     !++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
@@ -386,6 +424,7 @@ contains
             ! previous orbit's, which would carry state across orbits
             ! start each orbit from a fresh, deterministic step guess
             integrator_stepsize = 0.0_dp
+            integrator_dither_rtol = integrator_accuracy
             print *, "  * Starting integrating :", integrator_current
         end if
         dith = dith + 1
@@ -538,8 +577,9 @@ contains
         ! The integrator keeps the local error on Y(I)
         ! below RTOL(I)*ABS(Y(I)) + ATOL(I).
         ITOL = 0 ! Tolerances are scalars
-        RTOL = integrator_accuracy
-        ATOL = integrator_accuracy!/10000.0_dp
+        if (integrator_dither_rtol <= 0.0_dp) integrator_dither_rtol = integrator_accuracy
+        RTOL = integrator_dither_rtol
+        ATOL = integrator_dither_rtol
         ! The Absolutie Tolerance used to be set-up as a vector
         ! ATOL= 1e-6* (/ rcirc(orbit), rcirc(orbit), rcirc(orbit), &
         !                   vcirc(orbit), vcirc(orbit), vcirc(orbit) /)
@@ -609,6 +649,11 @@ contains
 !   print*,"  * Integrator output"
 !   print*,iwork(17:20)
 
+            tot_nfcn = tot_nfcn + int(IWORK(17), 8)
+            tot_nstep = tot_nstep + int(IWORK(18), 8)
+            tot_naccpt = tot_naccpt + int(IWORK(19), 8)
+            tot_nrejct = tot_nrejct + int(IWORK(20), 8)
+            tot_calls = tot_calls + 1_8
             ! compute final energy
             call computer_energy(Y, Eend)
 
@@ -634,6 +679,7 @@ contains
                     vel(:, :) = vel_t(:, :)
                     stored_orbit = 1
                     integrator_stepsize = work(7)  ! reused by later dithers of this orbit
+                    integrator_dither_rtol = min(integrator_dither_rtol, RTOL)
                     EXIT  ! integration was succesfull
                 end if
                 print *, "Energy conserved to ", (Ebeg - Eend)/Ebeg*100.0_dp, ", Increasing integrator accuracy"
@@ -804,12 +850,16 @@ contains
                 IF (X < XOUT .or. count >= integrator_points) exit
                 count = count + 1
                 IPAR(1) = count
-                pos_t(count, 1) = CONTD8(1, XOUT, CON, ICOMP, ND)
-                pos_t(count, 2) = CONTD8(2, XOUT, CON, ICOMP, ND)
-                pos_t(count, 3) = CONTD8(3, XOUT, CON, ICOMP, ND)
-                vel_t(count, 1) = CONTD8(4, XOUT, CON, ICOMP, ND)
-                vel_t(count, 2) = CONTD8(5, XOUT, CON, ICOMP, ND)
-                vel_t(count, 3) = CONTD8(6, XOUT, CON, ICOMP, ND)
+                block
+                    real(kind=dp) :: y6(6)
+                    call CONTD8_ALL6(XOUT, CON, y6)
+                    pos_t(count, 1) = y6(1)
+                    pos_t(count, 2) = y6(2)
+                    pos_t(count, 3) = y6(3)
+                    vel_t(count, 1) = y6(4)
+                    vel_t(count, 2) = y6(5)
+                    vel_t(count, 3) = y6(6)
+                end block
                 XOUT = XOUT + step
             end do
         END IF
@@ -1080,42 +1130,42 @@ contains
         ! Use sign matrix for the symmetries.
         ! Using the inverse (transpose) of the projection (eq. 4) of Thesis Ellen.
 
-        ! x'
-        t1 = -sin(phi)*psgn(1, n)
-        t2 = cos(phi)*psgn(2, n)
-        proj(:, 1) = t1*pos(:, 1) + t2*pos(:, 2)
+        block
+            integer(kind=i4b) :: k, npts
+            real(kind=dp) :: sp, cp, st, ct, spsi, cpsi
+            real(kind=dp) :: px1, px2, py1, py2, py3
+            real(kind=dp) :: vl1, vl2, vl3, vx1, vx2, vy1, vy2, vy3
+            real(kind=dp) :: r11, r12, r13, r21, r22, r23
+            real(kind=dp) :: p1, p2, p3, v1, v2, v3
+            sp = sin(phi); cp = cos(phi)
+            st = sin(theta); ct = cos(theta)
+            spsi = sin(psi_proj); cpsi = cos(psi_proj)
 
-        ! y'
-        t1 = -cos(theta)*cos(phi)*psgn(1, n)
-        t2 = -cos(theta)*sin(phi)*psgn(2, n)
-        t3 = sin(theta)*psgn(3, n)
-        proj(:, 2) = t1*pos(:, 1) + t2*pos(:, 2) + t3*pos(:, 3)
+            px1 = -sp * psgn(1, n); px2 = cp * psgn(2, n)
+            py1 = -ct * cp * psgn(1, n); py2 = -ct * sp * psgn(2, n); py3 = st * psgn(3, n)
 
-        ! v_LOS
-        t1 = sin(theta)*cos(phi)*vsgn(1, n, type)
-        t2 = sin(theta)*sin(phi)*vsgn(2, n, type)
-        t3 = cos(theta)*vsgn(3, n, type)
-        losvel(:) = t1*vel(:, 1) + t2*vel(:, 2) + t3*vel(:, 3)
+            vl1 = st * cp * vsgn(1, n, type); vl2 = st * sp * vsgn(2, n, type); vl3 = ct * vsgn(3, n, type)
+            vx1 = -sp * vsgn(1, n, type); vx2 = cp * vsgn(2, n, type)
+            vy1 = -ct * cp * vsgn(1, n, type); vy2 = -ct * sp * vsgn(2, n, type); vy3 = st * vsgn(3, n, type)
 
-        ! pm_x
-        t1 = -sin(phi)*vsgn(1, n, type)
-        t2 = cos(phi)*vsgn(2, n, type)
-        vel2d(:, 1) = t1*vel(:, 1) + t2*vel(:, 2)
+            r11 = spsi * vx1 - cpsi * vy1
+            r12 = spsi * vx2 - cpsi * vy2
+            r13 = -cpsi * vy3
+            r21 = cpsi * vx1 + spsi * vy1
+            r22 = cpsi * vx2 + spsi * vy2
+            r23 = spsi * vy3
 
-        ! pm_y
-        t1 = -cos(theta)*cos(phi)*vsgn(1, n, type)
-        t2 = -cos(theta)*sin(phi)*vsgn(2, n, type)
-        t3 = sin(theta)*vsgn(3, n, type)
-        vel2d(:, 2) = t1*vel(:, 1) + t2*vel(:, 2) + t3*vel(:, 3)
-
-        ! Rotate the PMs by pi/2 - psi_proj, the same sky-plane rotation the
-        ! positions get in aperture_boxed_find (minus the aperture's own
-        ! ap_box_rot, which the data prep applies to the observed PMs).
-        ! Without this, model PMs are misrotated by psi-90 w.r.t. positions.
-        pmx = vel2d(:, 1)
-        pmy = vel2d(:, 2)
-        vel2d(:, 1) = sin(psi_proj)*pmx - cos(psi_proj)*pmy
-        vel2d(:, 2) = cos(psi_proj)*pmx + sin(psi_proj)*pmy
+            npts = size(pos, 1)
+            do k = 1, npts
+                p1 = pos(k, 1); p2 = pos(k, 2); p3 = pos(k, 3)
+                v1 = vel(k, 1); v2 = vel(k, 2); v3 = vel(k, 3)
+                proj(k, 1) = px1 * p1 + px2 * p2
+                proj(k, 2) = py1 * p1 + py2 * p2 + py3 * p3
+                losvel(k)  = vl1 * v1 + vl2 * v2 + vl3 * v3
+                vel2d(k, 1) = r11 * v1 + r12 * v2 + r13 * v3
+                vel2d(k, 2) = r21 * v1 + r22 * v2 + r23 * v3
+            end do
+        end block
 
         ! ! v_radial and v_tangential START
         ! ! r'
@@ -1216,7 +1266,7 @@ module psf
     ! setupup of psf variables
     public :: psf_setup
     ! generate gaussian psf points of input array.
-    public :: psf_gaussian
+    public :: psf_gaussian, psf_needs_conv, psf_max_pad
 
     public :: psf_stop
 
@@ -1319,6 +1369,28 @@ contains
         end if
 
     end subroutine psf_gaussian
+
+    logical function psf_needs_conv(pf)
+        integer(kind=i4b), intent(in) :: pf
+        if (psf_kind(pf) == 1) then
+            psf_needs_conv = (psf_sigma(1, pf) > 1.0_dp)
+        else
+            psf_needs_conv = .true.
+        end if
+    end function psf_needs_conv
+
+    real(kind=dp) function psf_max_pad(pf)
+        integer(kind=i4b), intent(in) :: pf
+        if (psf_kind(pf) == 1) then
+            if (psf_sigma(1, pf) > 1.0_dp) then
+                psf_max_pad = 7.0_dp * psf_sigma(1, pf)
+            else
+                psf_max_pad = 0.0_dp
+            end if
+        else
+            psf_max_pad = 7.0_dp * maxval(psf_sigma(1:psf_kind(pf), pf))
+        end if
+    end function psf_max_pad
 
     !++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
     subroutine psf_sigma_map()
@@ -1444,7 +1516,7 @@ module aperture_boxed
     public :: aperture_boxed_readfile
 
     !figure out in which aperture the points fit.
-    public :: aperture_boxed_find
+    public :: aperture_boxed_find, aperture_boxed_params, aperture_boxed_overlaps
 
     public :: aper_boxed_stop
 
@@ -1594,6 +1666,47 @@ contains
         end do
 
     end subroutine aperture_boxed_find
+
+    subroutine aperture_boxed_params(ap, r1, r2, sx, sy, b1, b2, idx, idy, bx)
+        use aperture, only: aperture_start
+        use projection, only: psi_proj
+        integer(kind=i4b), intent(in)  :: ap
+        real(kind=dp), intent(out)     :: r1, r2, sx, sy, b1, b2, idx, idy
+        integer(kind=i4b), intent(out) :: bx
+        integer(kind=i4b) :: n
+        n = aperture_start(ap)
+        r1 = cos(-ap_box_rot(n) + pio2_d - psi_proj)
+        r2 = sin(-ap_box_rot(n) + pio2_d - psi_proj)
+        b1 = ap_box_size(n, 1)
+        b2 = ap_box_size(n, 2)
+        idx = ap_box_idx(n)
+        idy = ap_box_idy(n)
+        bx = ap_box_bx(n)
+        sx = ap_box_begin(n, 1)
+        sy = ap_box_begin(n, 2)
+    end subroutine aperture_boxed_params
+
+    logical function aperture_boxed_overlaps(ap, p_xmin, p_xmax, p_ymin, p_ymax, pad)
+        integer(kind=i4b), intent(in) :: ap
+        real(kind=dp), intent(in) :: p_xmin, p_xmax, p_ymin, p_ymax, pad
+        real(kind=dp) :: r1, r2, sx, sy, b1, b2, idx, idy
+        real(kind=dp) :: c1, c2, c3, c4, rx_min, rx_max, ry_min, ry_max
+        integer(kind=i4b) :: bx
+        call aperture_boxed_params(ap, r1, r2, sx, sy, b1, b2, idx, idy, bx)
+        c1 = p_xmin * r1 - p_ymin * r2; c2 = p_xmin * r1 - p_ymax * r2
+        c3 = p_xmax * r1 - p_ymin * r2; c4 = p_xmax * r1 - p_ymax * r2
+        rx_min = min(min(c1, c2), min(c3, c4)) - sx
+        rx_max = max(max(c1, c2), max(c3, c4)) - sx
+        if (rx_max <= -pad .or. rx_min >= b1 + pad) then
+            aperture_boxed_overlaps = .false.
+            return
+        end if
+        c1 = p_xmin * r2 + p_ymin * r1; c2 = p_xmin * r2 + p_ymax * r1
+        c3 = p_xmax * r2 + p_ymin * r1; c4 = p_xmax * r2 + p_ymax * r1
+        ry_min = min(min(c1, c2), min(c3, c4)) - sy
+        ry_max = max(max(c1, c2), max(c3, c4)) - sy
+        aperture_boxed_overlaps = .not. (ry_max <= -pad .or. ry_min >= b2 + pad)
+    end function aperture_boxed_overlaps
 
     !++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
     subroutine aperture_boxed_field(ap, x, y)
@@ -1781,10 +1894,10 @@ module binning
     private :: binning_add_it_up_h2d
 
     ! Type of binning. (0=no binning) (1=simple binning)
-    integer(kind=i4b), private, allocatable, dimension(:)   ::  bin_type
+    integer(kind=i4b), public, allocatable, dimension(:)   ::  bin_type
 
     ! The way the boxes should be binned (order,ap)
-    integer(kind=i4b), private, allocatable, dimension(:, :) ::  bin_order
+    integer(kind=i4b), public, allocatable, dimension(:, :) ::  bin_order
 
     ! The total amount of boxes in the binned boxes
     ! ( actually maxval(binning_order(ap)) )
@@ -1991,7 +2104,7 @@ module histograms
     public :: histogram_write_compat_sparse, histogram_setup_write_mass
 
     ! Store velocities in the histogram(n).
-    public :: histogram_store
+    public :: histogram_store, histogram_boxed_store_fused, histogram_add_n_stored
 
     ! Calculate the velocity bin from the velocity distribution
     public :: histogram_velbin
@@ -2038,11 +2151,9 @@ contains
     !++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
     subroutine histogram_write(handle, handle_pops, handle_pm)
         use aperture, only: ap_hist_dim
-        use binning, only: binning_bin, binning_bin_h2d
         integer(kind=i4b), intent(in) :: handle, handle_pops, handle_pm
         !----------------------------------------------------------------------
-        integer(kind=i4b)            :: i, bg, ed
-        print *, "  * Normalising and Writing histogram data."
+        integer(kind=i4b) :: i, bg, ed
 
         where (h_n_stored(:) > 0.0_dp)
             h_n_stored(:) = 1.0_dp/h_n_stored(:)
@@ -2054,25 +2165,17 @@ contains
             bg = h_start(i)
             ed = h_blocks(i) + h_start(i) - 1
             if (ap_hist_dim(i) < 2) then  ! 0d or 1d histograms
-                call binning_bin(i, histogram(bg:ed, 1:h_bin(i, 1)), ed)
-                ed = h_start(i) - 1 + ed
-                !conversion normalizing
-                histogram(bg:ed, 1:h_bin(i, 1)) = &
-                    &h_n_stored(i)*histogram(bg:ed, 1:h_bin(i, 1))
+                histogram(1:h_bin(i, 1), bg:ed) = h_n_stored(i) * histogram(1:h_bin(i, 1), bg:ed)
                 if (ap_hist_dim(i) == 0) then
                     if (h_bin(i, 1) /= 1) stop " 0d histogram must have 1 bin only."
-                    write (unit=handle_pops) histogram(bg:ed, 1:h_bin(i, 1))
-                else  ! 1d histograms
-                    call histogram_write_compat_sparse(handle, i, histogram(bg:ed, 1:h_bin(i, 1)))
+                    write (unit=handle_pops) histogram(1, bg:ed)
+                else
+                    call histogram_write_compat_sparse(handle, i, histogram(1:h_bin(i, 1), bg:ed))
                 end if
             else  ! 2d histograms
-                call binning_bin_h2d(i, histogram2d(bg:ed, 1:h_bin(i, 1), 1:h_bin(i, 2)), ed)
-                ed = h_start(i) - 1 + ed
-                !conversion normalizing
-                histogram2d(bg:ed, 1:h_bin(i, 1), 1:h_bin(i, 2)) = &
-                    &h_n_stored(i)*histogram2d(bg:ed, 1:h_bin(i, 1), 1:h_bin(i, 2))
-                call histogram2d_write_compat_sparse(handle_pm, i, &
-                    &histogram2d(bg:ed, 1:h_bin(i, 1), 1:h_bin(i, 2)))
+                histogram2d(1:h_bin(i, 1), 1:h_bin(i, 2), bg:ed) = &
+                    h_n_stored(i) * histogram2d(1:h_bin(i, 1), 1:h_bin(i, 2), bg:ed)
+                call histogram2d_write_compat_sparse(handle_pm, i, histogram2d(1:h_bin(i, 1), 1:h_bin(i, 2), bg:ed))
             end if
         end do
     end subroutine histogram_write
@@ -2080,58 +2183,64 @@ contains
     !++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
     subroutine histogram_write_compat_sparse(handle, i_hist, t)
         integer(kind=i4b), intent(in) :: handle, i_hist
-        real(kind=dp), dimension(:, :), intent(in) :: t
+        real(kind=dp), dimension(:, :), intent(in) :: t  ! (nvel, nap)
         !----------------------------------------------------------------------
-        integer(kind=i4b) :: ap, b, e, i, k, bout, eout
-        do ap = 1, size(t, 1)
+        integer(kind=i4b) :: ap, b, e, i, k, bout, eout, nv, na
+        nv = size(t, 1)
+        na = size(t, 2)
+        k = hist_basic(i_hist, 3, 1)/2.0_sp + 1.0_sp
+        do ap = 1, na
             b = 2*hist_basic(i_hist, 3, 1)
             e = -2*hist_basic(i_hist, 3, 1)
-            do i = 1, size(t, 2)
-                if (t(ap, i) > 0.0_dp) then
-                    b = min(b, i)
-                    e = max(e, i)
+            do i = 1, nv
+                if (t(i, ap) > 0.0_dp) then
+                    if (i < b) b = i
+                    e = i
                 end if
             end do
-
-            ! write the relevant information for all velocity histograms to file
-            k = hist_basic(i_hist, 3, 1)/2.0_sp + 1.0_sp
             bout = b - k
             eout = e - k
             write (unit=handle) bout, eout
-            if (b <= e) write (unit=handle) t(ap, b:e)
+            if (b <= e) write (unit=handle) t(b:e, ap)
         end do
-
     end subroutine histogram_write_compat_sparse
 
     !++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
     subroutine histogram2d_write_compat_sparse(handle, aperture, t)
         integer(kind=i4b), intent(in) :: handle, aperture
-        real(kind=dp), dimension(:, :, :), intent(in) :: t
+        real(kind=dp), dimension(:, :, :), intent(in) :: t  ! (nv1, nv2, nap)
         !----------------------------------------------------------------------
-        integer(kind=i4b) :: ap, i, k
-        integer(kind=i4b), dimension(2) :: min_idx, max_idx, center_bin
-        integer(kind=i4b), dimension(2) :: begin_out, end_out
-        do ap = 1, size(t, 1)
-            min_idx = h_bin(aperture, :) + 1
-            max_idx = -1
-            do i = 1, size(t, 2)
-                do k = 1, size(t, 3)
-                    if (t(ap, i, k) > 0.0_dp) then
-                        min_idx = min(min_idx, [i, k])
-                        max_idx = max(max_idx, [i, k])
+        integer(kind=i4b) :: ap, i, k, nv1, nv2, na
+        integer(kind=i4b) :: mn1, mn2, mx1, mx2
+        integer(kind=i4b), dimension(2) :: center_bin, begin_out, end_out
+        nv1 = size(t, 1)
+        nv2 = size(t, 2)
+        na  = size(t, 3)
+        center_bin = h_bin(aperture, :) / 2 + 1
+        do ap = 1, na
+            mn1 = h_bin(aperture, 1) + 1
+            mn2 = h_bin(aperture, 2) + 1
+            mx1 = -1
+            mx2 = -1
+            do k = 1, nv2
+                do i = 1, nv1
+                    if (t(i, k, ap) > 0.0_dp) then
+                        if (i < mn1) mn1 = i
+                        if (i > mx1) mx1 = i
+                        if (k < mn2) mn2 = k
+                        if (k > mx2) mx2 = k
                     end if
                 end do
             end do
-            ! write the relevant information for all velocity histograms to file
-            center_bin = h_bin(aperture, :) / 2 + 1
-            begin_out = min_idx - center_bin
-            end_out = max_idx - center_bin
+            begin_out(1) = mn1 - center_bin(1)
+            begin_out(2) = mn2 - center_bin(2)
+            end_out(1)   = mx1 - center_bin(1)
+            end_out(2)   = mx2 - center_bin(2)
             write (unit=handle) begin_out, end_out
-            if (all(min_idx <= max_idx)) then
-                write (unit=handle) t(ap, min_idx(1):max_idx(1), min_idx(2):max_idx(2))
+            if (mn1 <= mx1 .and. mn2 <= mx2) then
+                write (unit=handle) t(mn1:mx1, mn2:mx2, ap)
             end if
         end do
-
     end subroutine histogram2d_write_compat_sparse
 
     !++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
@@ -2240,6 +2349,101 @@ contains
     end subroutine histogram_store
 
     !++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+    subroutine histogram_boxed_store_fused(ap, vec, vel1d, vel2d)
+        use aperture, only: ap_hist_dim
+        use aperture_boxed, only: aperture_boxed_params
+        use binning, only: bin_type, bin_order
+        integer(kind=i4b), intent(in) :: ap
+        real(kind=dp), dimension(:, :), intent(in) :: vec
+        real(kind=dp), dimension(:), intent(in) :: vel1d
+        real(kind=dp), dimension(:, :), intent(in) :: vel2d
+        !----------------------------------------------------------------------
+        integer(kind=i4b) :: j, npts, bx, k, h_off, v1, v2, bins1, bins2
+        logical :: do_bin
+        real(kind=dp) :: r1, r2, sx, sy, b1, b2, idx, idy, t, q, x, y
+        real(kind=dp) :: beg1, hend1, w1, beg2, hend2, w2, vv1, vv2
+
+        npts = size(vec, 1)
+        h_n_stored(ap) = h_n_stored(ap) + npts
+        call aperture_boxed_params(ap, r1, r2, sx, sy, b1, b2, idx, idy, bx)
+        do_bin = (bin_type(ap) == 1)
+        h_off = h_start(ap) - 1
+
+        if (ap_hist_dim(ap) < 2) then
+            beg1 = h_beg(ap, 1)
+            hend1 = h_end(ap, 1)
+            w1 = 1.0_dp / h_width(ap, 1)
+            bins1 = h_bin(ap, 1)
+            do j = 1, npts
+                t = vec(j, 1)
+                q = vec(j, 2)
+                x = t * r1 - q * r2 - sx
+                if (x <= 0.0_dp .or. x >= b1) cycle
+                y = t * r2 + q * r1 - sy
+                if (y <= 0.0_dp .or. y >= b2) cycle
+                k = int(x * idx) + int(y * idy) * bx + 1
+                if (do_bin) then
+                    k = bin_order(k, ap)
+                    if (k == 0) cycle
+                end if
+                vv1 = vel1d(j)
+                if (vv1 > beg1) then
+                    if (vv1 < hend1) then
+                        v1 = int((vv1 - beg1) * w1) + 1
+                    else
+                        v1 = bins1
+                    end if
+                else
+                    v1 = 1
+                end if
+                histogram(v1, h_off + k) = histogram(v1, h_off + k) + 1.0_dp
+            end do
+        else
+            beg1 = h_beg(ap, 1); hend1 = h_end(ap, 1); w1 = 1.0_dp / h_width(ap, 1); bins1 = h_bin(ap, 1)
+            beg2 = h_beg(ap, 2); hend2 = h_end(ap, 2); w2 = 1.0_dp / h_width(ap, 2); bins2 = h_bin(ap, 2)
+            do j = 1, npts
+                t = vec(j, 1)
+                q = vec(j, 2)
+                x = t * r1 - q * r2 - sx
+                if (x <= 0.0_dp .or. x >= b1) cycle
+                y = t * r2 + q * r1 - sy
+                if (y <= 0.0_dp .or. y >= b2) cycle
+                k = int(x * idx) + int(y * idy) * bx + 1
+                if (do_bin) then
+                    k = bin_order(k, ap)
+                    if (k == 0) cycle
+                end if
+                vv1 = vel2d(j, 1)
+                if (vv1 > beg1) then
+                    if (vv1 < hend1) then
+                        v1 = int((vv1 - beg1) * w1) + 1
+                    else
+                        v1 = bins1
+                    end if
+                else
+                    v1 = 1
+                end if
+                vv2 = vel2d(j, 2)
+                if (vv2 > beg2) then
+                    if (vv2 < hend2) then
+                        v2 = int((vv2 - beg2) * w2) + 1
+                    else
+                        v2 = bins2
+                    end if
+                else
+                    v2 = 1
+                end if
+                histogram2d(v1, v2, h_off + k) = histogram2d(v1, v2, h_off + k) + 1.0_dp
+            end do
+        end if
+    end subroutine histogram_boxed_store_fused
+
+    subroutine histogram_add_n_stored(ap, tot)
+        integer(kind=i4b), intent(in) :: ap, tot
+        h_n_stored(ap) = h_n_stored(ap) + tot
+    end subroutine histogram_add_n_stored
+
+    !++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
     subroutine histogram_stop()
         use binning, only: binning_stop
         !----------------------------------------------------------------------
@@ -2257,7 +2461,7 @@ contains
     subroutine histogram_setup()
         use aperture, only: aperture_n, aperture_size, aperture_psf, ap_hist_dim, &
                             ap_hist2d_n
-        use binning, only: binning_setup, bin_max
+        use binning, only: binning_setup, bin_max, bin_type
         use psf, only: psf_n, psf_hist_dim
         !----------------------------------------------------------------------
         integer(kind=i4b)  :: i, j, ap, h_bin_max, ap_size
@@ -2313,50 +2517,43 @@ contains
         h_bin(:, :) = hist_basic(:, 3, :)
         h_width(:, :) = hist_basic(:, 1, :)/hist_basic(:, 3, :)
 
-        ! allocate memory for 0d and 1d histograms
+        call binning_setup()
+        do ap = 1, h_n
+            if (bin_type(ap) == 1) then
+                h_blocks(ap) = bin_max(ap)
+            else
+                h_blocks(ap) = aperture_size(ap)
+            end if
+        end do
+
+        ! allocate memory for 0d and 1d histograms (velocity-contiguous, direct-to-bin!)
         if (aperture_n - ap_hist2d_n > 0) then
             h_bin_max = 0
             ap_size = 0
             do ap = 1, h_n
                 if (ap_hist_dim(ap) < 2) then
                     h_bin_max = max(h_bin_max, h_bin(ap, 1))
-                    ap_size = ap_size + aperture_size(ap)
+                    ap_size = ap_size + h_blocks(ap)
                 end if
             end do
-            ! FIXME: sum(aperture_size(:)) is too large
-            ! allocate (histogram(sum(aperture_size(:)), h_bin_max))
-            allocate (histogram(ap_size, h_bin_max))
-            print *, "  * Histogram size : ", size(histogram), "=", size(histogram, 1), "*",&
-                & size(histogram, 2)
+            allocate (histogram(h_bin_max, ap_size))
+            print *, "  * Direct-binned Histogram size : ", size(histogram), "=", size(histogram, 1), "*", size(histogram, 2)
         end if
-        ! allocate memory for 2d histograms
+        ! allocate memory for 2d histograms (velocity-contiguous, direct-to-bin!)
         if (ap_hist2d_n > 0) then
             h_bin_max2d = 0
             ap_size = 0
             do ap = 1, h_n
                 if (ap_hist_dim(ap) == 2) then
                     h_bin_max2d(:) = max(h_bin_max2d(:), h_bin(ap, :))
-                    ap_size = ap_size + aperture_size(ap)
+                    ap_size = ap_size + h_blocks(ap)
                 end if
             end do
-            ! FIXME: sum(aperture_size(:)) is too large
-            ! allocate (histogram2d(sum(aperture_size(:)), h_bin_max2d(1), h_bin_max2d(2)))
-            allocate (histogram2d(ap_size, h_bin_max2d(1), h_bin_max2d(2)))
-            print *, "  * 2d Histogram size : ", size(histogram2d), "=", size(histogram2d, 1), "*",&
-                & size(histogram2d, 2), "*", size(histogram2d, 3)
+            allocate (histogram2d(h_bin_max2d(1), h_bin_max2d(2), ap_size))
+            print *, "  * Direct-binned 2d Histogram size : ", size(histogram2d), "=", size(histogram2d, 1), "*", &
+                size(histogram2d, 2), "*", size(histogram2d, 3)
         end if
 
-        h_blocks(:) = aperture_size(:)
-        ! i = 1
-        ! do ap = 1, h_n
-        !     h_start(ap) = i
-        !     i = i + h_blocks(ap)
-        ! end do
-        ! IMPORTANT
-        !   0d and 1d histograms:
-        !     h_start(ap) points into histogram(individual_aperture, velbin)
-        !   2d histograms:
-        !     h_start(ap) points into histogram2d(individual_aperture, velbin1, velbin2)
         i = 1  ! 1d histogram counter
         j = 1  ! 2d histogram counter
         do ap = 1, h_n
@@ -2370,7 +2567,6 @@ contains
         end do
 
         call histogram_reset()
-        call binning_setup()
 
         ! Figure out how many histograms there are.
         ! adapted to DYNAMITE: only 1d histograms are counted
@@ -2604,44 +2800,86 @@ contains
             store_type = 2
         end select
 
-        do i = 1, size(proj, 1) ! loop over photons
-
-            do j = 1, 8            ! loop over projections symmetries
-                ! Find the one projection that is in the positive octant.
-                ! FIXME: Doing this with a loop is stupid.
-
-                x = proj(i, 1)*psgn(1, j)
-                y = proj(i, 2)*psgn(2, j)
-                z = proj(i, 3)*psgn(3, j)
-
-                ! only store when the photon is in the positive octant
-                ! x==0 and z==0 will throw a divide by zero error.
-                if (x > 0.0_dp .and. y >= 0.0_dp .and. z > 0.0_dp) then
-                    ! this if is only passed once for every photon.
-
-                    vx = vel(i, 1)*vsgn(1, j, type)
-                    vy = vel(i, 2)*vsgn(2, j, type)
-                    vz = vel(i, 3)*vsgn(3, j, type)
-
-                    r2 = (x*x + y*y + z*z)
-                    theta = (x*x + y*y)/(z*z) ! sqrt atan
-                    phi = y/x               ! atan
-
+        if (Omega == 0.0_dp) then
+            block
+                integer(kind=i4b) :: jlut(0:1, 0:1, 0:1), ix, iy, iz, npts
+                real(kind=dp) :: px, py, pz
+                ! index 0 = negative, 1 = positive -> j in psgn1
+                jlut(1, 1, 1) = 1; jlut(0, 1, 1) = 2; jlut(0, 0, 1) = 3; jlut(1, 0, 1) = 4
+                jlut(1, 1, 0) = 5; jlut(0, 1, 0) = 6; jlut(0, 0, 0) = 7; jlut(1, 0, 0) = 8
+                npts = size(proj, 1)
+                do i = 1, npts
+                    px = proj(i, 1); py = proj(i, 2); pz = proj(i, 3)
+                    if (px == 0.0_dp .or. pz == 0.0_dp) cycle
+                    x = abs(px); y = abs(py); z = abs(pz)
+                    ix = merge(1, 0, px > 0.0_dp)
+                    iz = merge(1, 0, pz > 0.0_dp)
+                    r2 = x*x + y*y + z*z
+                    theta = (x*x + y*y) / (z*z)
+                    phi = y / x
                     call hunt(quad_lr2(2:n1), n1 - 1, r2, ir)
                     call hunt(quad_ltan2th(2:n2), n2 - 1, theta, ith)
                     call hunt(quad_ltanph(2:n3), n3 - 1, phi, iph)
-
-                    ! store properties of the photon in the grid
-                    quadrant_light(1:13, iph + 1, ith + 1, ir + 1) = &
-                        quadrant_light(1:13, iph + 1, ith + 1, ir + 1) + &
-                        (/1.0_dp, x, y, z, vx, vy, vz, vx*vx, vy*vy, vz*vz, vx*vy, vy*vz, vz*vx/)
-
-                    ! store orbit type
-                    quadrant_light(14 + store_type, iph + 1, ith + 1, ir + 1) = &
-                        quadrant_light(14 + store_type, iph + 1, ith + 1, ir + 1) + 1
-                end if
+                    if (py /= 0.0_dp) then
+                        iy = merge(1, 0, py > 0.0_dp)
+                        j = jlut(ix, iy, iz)
+                        vx = vel(i, 1)*vsgn(1, j, type)
+                        vy = vel(i, 2)*vsgn(2, j, type)
+                        vz = vel(i, 3)*vsgn(3, j, type)
+                        quadrant_light(1,  iph+1, ith+1, ir+1) = quadrant_light(1,  iph+1, ith+1, ir+1) + 1.0_dp
+                        quadrant_light(2,  iph+1, ith+1, ir+1) = quadrant_light(2,  iph+1, ith+1, ir+1) + x
+                        quadrant_light(3,  iph+1, ith+1, ir+1) = quadrant_light(3,  iph+1, ith+1, ir+1) + y
+                        quadrant_light(4,  iph+1, ith+1, ir+1) = quadrant_light(4,  iph+1, ith+1, ir+1) + z
+                        quadrant_light(5,  iph+1, ith+1, ir+1) = quadrant_light(5,  iph+1, ith+1, ir+1) + vx
+                        quadrant_light(6,  iph+1, ith+1, ir+1) = quadrant_light(6,  iph+1, ith+1, ir+1) + vy
+                        quadrant_light(7,  iph+1, ith+1, ir+1) = quadrant_light(7,  iph+1, ith+1, ir+1) + vz
+                        quadrant_light(8,  iph+1, ith+1, ir+1) = quadrant_light(8,  iph+1, ith+1, ir+1) + vx*vx
+                        quadrant_light(9,  iph+1, ith+1, ir+1) = quadrant_light(9,  iph+1, ith+1, ir+1) + vy*vy
+                        quadrant_light(10, iph+1, ith+1, ir+1) = quadrant_light(10, iph+1, ith+1, ir+1) + vz*vz
+                        quadrant_light(11, iph+1, ith+1, ir+1) = quadrant_light(11, iph+1, ith+1, ir+1) + vx*vy
+                        quadrant_light(12, iph+1, ith+1, ir+1) = quadrant_light(12, iph+1, ith+1, ir+1) + vy*vz
+                        quadrant_light(13, iph+1, ith+1, ir+1) = quadrant_light(13, iph+1, ith+1, ir+1) + vz*vx
+                        quadrant_light(14 + store_type, iph+1, ith+1, ir+1) = &
+                            quadrant_light(14 + store_type, iph+1, ith+1, ir+1) + 1.0_dp
+                    else
+                        do iy = 0, 1
+                            j = jlut(ix, iy, iz)
+                            vx = vel(i, 1)*vsgn(1, j, type)
+                            vy = vel(i, 2)*vsgn(2, j, type)
+                            vz = vel(i, 3)*vsgn(3, j, type)
+                            quadrant_light(1:13, iph+1, ith+1, ir+1) = quadrant_light(1:13, iph+1, ith+1, ir+1) + &
+                                (/1.0_dp, x, y, z, vx, vy, vz, vx*vx, vy*vy, vz*vz, vx*vy, vy*vz, vz*vx/)
+                            quadrant_light(14 + store_type, iph+1, ith+1, ir+1) = &
+                                quadrant_light(14 + store_type, iph+1, ith+1, ir+1) + 1.0_dp
+                        end do
+                    end if
+                end do
+            end block
+        else
+            do i = 1, size(proj, 1)
+                do j = 1, 8
+                    x = proj(i, 1)*psgn(1, j)
+                    y = proj(i, 2)*psgn(2, j)
+                    z = proj(i, 3)*psgn(3, j)
+                    if (x > 0.0_dp .and. y >= 0.0_dp .and. z > 0.0_dp) then
+                        vx = vel(i, 1)*vsgn(1, j, type)
+                        vy = vel(i, 2)*vsgn(2, j, type)
+                        vz = vel(i, 3)*vsgn(3, j, type)
+                        r2 = (x*x + y*y + z*z)
+                        theta = (x*x + y*y)/(z*z)
+                        phi = y/x
+                        call hunt(quad_lr2(2:n1), n1 - 1, r2, ir)
+                        call hunt(quad_ltan2th(2:n2), n2 - 1, theta, ith)
+                        call hunt(quad_ltanph(2:n3), n3 - 1, phi, iph)
+                        quadrant_light(1:13, iph + 1, ith + 1, ir + 1) = &
+                            quadrant_light(1:13, iph + 1, ith + 1, ir + 1) + &
+                            (/1.0_dp, x, y, z, vx, vy, vz, vx*vx, vy*vy, vz*vz, vx*vy, vy*vz, vz*vx/)
+                        quadrant_light(14 + store_type, iph + 1, ith + 1, ir + 1) = &
+                            quadrant_light(14 + store_type, iph + 1, ith + 1, ir + 1) + 1
+                    end if
+                end do
             end do
-        end do
+        end if
 
     end subroutine qgrid_store
 
@@ -2718,6 +2956,9 @@ module output
     private
 
     integer(kind=i4b), private :: out_handle = 0_i4b
+    integer(kind=i4b), private :: uh_qgrid = 50, uh_pops = 60, uh_losvd = 61, uh_pm = 62
+    logical, private :: files_open = .false.
+    integer(kind=i4b), private :: out_write_count = 0
     character(len=80), public  :: out_file_qgrid, out_file_pm, out_file_pops &
                                   , out_file_losvd, out_file_orbclass
     character(len=84), private :: out_tmp_file
@@ -2857,6 +3098,13 @@ contains
         !----------------------------------------------------------------------
         integer :: error
         print *, "  * Closing files and stopping output module"
+        if (files_open) then
+            close (unit=uh_qgrid, iostat=error)
+            if (ap_hist0d_n > 0) close (unit=uh_pops, iostat=error)
+            if (aperture_n - ap_hist0d_n - ap_hist2d_n > 0) close (unit=uh_losvd, iostat=error)
+            if (ap_hist2d_n > 0) close (unit=uh_pm, iostat=error)
+            files_open = .false.
+        end if
         if (out_handle /= 0) then
             open (unit=out_handle, iostat=error, file=out_file_qgrid, action="write", &
                  & status="old", position="append", form="unformatted")
@@ -2918,80 +3166,51 @@ contains
         use quadrantgrid, only: qgrid_write
         use integrator, only: integrator_write, integrator_current
         !----------------------------------------------------------------------
-        integer :: error, out_handle_pops, out_handle_pm
-        ! Update the temp file to writing status
-        open (unit=out_handle + 1, iostat=error, file=out_tmp_file, action="write", &
-             & status="old", position="rewind")
-        if (error /= 0) stop "  Error opening status file."
-        write (unit=out_handle + 1, fmt=*, iostat=error) - 1_i4b, "Writing orbit: ", &
-             & integrator_current - 1
-        if (error /= 0) stop "  Error writing to status file."
-        close (unit=out_handle + 1, iostat=error)
-        if (error /= 0) stop "  Error closing status file."
+        integer :: error, h_pops, h_losvd, h_pm
 
-        ! Write the orbit to the *binary* output files
-        ! (typically orblib_qgrid.dat, orblib_pops.dat, orblib_losvd_hist.dat,
-        ! orblib_pm.dat).
-
-        ! open and write to the qgrid file
-        open (unit=out_handle, iostat=error, file=out_file_qgrid, action="write", &
-             & status="old", position="append", form="unformatted")
-        if (error /= 0) stop "  Error opening qgrid file."
-        call integrator_write(out_handle)
-        call qgrid_write(out_handle)
-        close (unit=out_handle, iostat=error)
-        if (error /= 0) stop "  Error closing qgrid file."
-
-        ! open the pops file if 0d histograms exist
-        if (ap_hist0d_n > 0) then
-            out_handle_pops = out_handle + 10
-            open (unit=out_handle_pops, iostat=error, file=out_file_pops, action="write", &
-                & status="old", position="append", form="unformatted")
-            if (error /= 0) stop "  Error opening pops file."
-        else
-            out_handle_pops = 0
-        end if
-        ! open the losvd file if 1d histograms exist
-        if (aperture_n - ap_hist0d_n - ap_hist2d_n > 0) then
-            open (unit=out_handle, iostat=error, file=out_file_losvd, action="write", &
-                & status="old", position="append", form="unformatted")
-            if (error /= 0) stop "  Error opening losvd file."
-        end if
-        ! open the proper motions file if 2d histograms exist
-        if (ap_hist2d_n > 0) then
-            out_handle_pm = out_handle + 20
-            open (unit=out_handle_pm, iostat=error, file=out_file_pm, action="write", &
-                & status="old", position="append", form="unformatted")
-            if (error /= 0) stop "  Error opening proper motions file."
-        else
-            out_handle_pm = 0
-        end if
-        ! write 0d, 1d, and 2d (if existing) histograms
-        call histogram_write(out_handle, out_handle_pops, out_handle_pm)
-        ! close the pops file if 0d histograms exist
-        if (ap_hist0d_n > 0) then
-            close (unit=out_handle_pops, iostat=error)
-            if (error /= 0) stop "  Error closing pops file."
-        end if
-        ! close the losvd file if 1d histograms exist
-        if (aperture_n - ap_hist0d_n - ap_hist2d_n > 0) then
-            close (unit=out_handle, iostat=error)
-            if (error /= 0) stop "  Error closing losvd file."
-        end if
-        ! close the proper motions file if 2d histograms exist
-        if (ap_hist2d_n > 0) then
-            close (unit=out_handle_pm, iostat=error)
-            if (error /= 0) stop "  Error closing proper motions file."
+        if (.not. files_open) then
+            open (unit=uh_qgrid, iostat=error, file=out_file_qgrid, action="write", &
+                  status="old", position="append", form="unformatted")
+            if (error /= 0) stop "  Error opening qgrid file."
+            if (ap_hist0d_n > 0) then
+                open (unit=uh_pops, iostat=error, file=out_file_pops, action="write", &
+                      status="old", position="append", form="unformatted")
+                if (error /= 0) stop "  Error opening pops file."
+            end if
+            if (aperture_n - ap_hist0d_n - ap_hist2d_n > 0) then
+                open (unit=uh_losvd, iostat=error, file=out_file_losvd, action="write", &
+                      status="old", position="append", form="unformatted")
+                if (error /= 0) stop "  Error opening losvd file."
+            end if
+            if (ap_hist2d_n > 0) then
+                open (unit=uh_pm, iostat=error, file=out_file_pm, action="write", &
+                      status="old", position="append", form="unformatted")
+                if (error /= 0) stop "  Error opening proper motions file."
+            end if
+            files_open = .true.
         end if
 
-        ! Update the temp file to intermediate status
-        open (unit=out_handle + 1, iostat=error, file=out_tmp_file, action="write", &
-             & status="old", position="rewind")
-        if (error /= 0) stop "  Error opening status file."
-        write (unit=out_handle + 1, fmt=*, iostat=error) integrator_current
-        if (error /= 0) stop "  Error writing to status file."
-        close (unit=out_handle + 1, iostat=error)
-        if (error /= 0) stop "  Error closing status file."
+        call integrator_write(uh_qgrid)
+        call qgrid_write(uh_qgrid)
+
+        h_pops  = merge(uh_pops,  0, ap_hist0d_n > 0)
+        h_losvd = merge(uh_losvd, 0, aperture_n - ap_hist0d_n - ap_hist2d_n > 0)
+        h_pm    = merge(uh_pm,    0, ap_hist2d_n > 0)
+        call histogram_write(h_losvd, h_pops, h_pm)
+
+        out_write_count = out_write_count + 1
+        if (mod(out_write_count, 100) == 0) then
+            flush(uh_qgrid)
+            if (h_pops /= 0)  flush(uh_pops)
+            if (h_losvd /= 0) flush(uh_losvd)
+            if (h_pm /= 0)    flush(uh_pm)
+            open (unit=out_handle + 1, iostat=error, file=out_tmp_file, action="write", &
+                  status="old", position="rewind")
+            if (error == 0) then
+                write (unit=out_handle + 1, fmt=*, iostat=error) integrator_current
+                close (unit=out_handle + 1, iostat=error)
+            end if
+        end if
 
     end subroutine output_write
 
@@ -3064,14 +3283,15 @@ contains
     subroutine run()
       use initial_parameters, only: Omega
         use histograms, only: histogram_reset, hist_thesame, &
-                              histogram_velbin, histogram_store, h_maxdim
+                              histogram_velbin, histogram_store, histogram_boxed_store_fused, &
+                              histogram_add_n_stored, h_maxdim
         use projection, only: project, projection_symmetry
         use integrator, only: integrator_integrate, integrator_points
         use output, only: output_write
         use quadrantgrid, only: qgrid_reset, qgrid_store
-        use psf, only: psf_n, psf_gaussian
+        use psf, only: psf_n, psf_gaussian, psf_needs_conv, psf_max_pad
         use aperture, only: aperture_n, aperture_psf
-        use aperture_boxed, only: aperture_boxed_find
+        use aperture_boxed, only: aperture_boxed_find, aperture_boxed_overlaps
 
         !----------------------------------------------------------------------
         logical :: done, first, alldone
@@ -3108,21 +3328,50 @@ contains
                     if (done) exit
                     first = .false.
 
-                    if (hist_thesame .and. h_maxdim <= 1) then
-                        call histogram_velbin(1, losvel, vel2d, velb, velb2d)
-                    end if
-                    do i = 1, psf_n
-                        if (.not. hist_thesame .or. h_maxdim >= 2) then
-                            call histogram_velbin(i, losvel, vel2d, velb, velb2d)
-                        end if
-                        call psf_gaussian(i, proj, vec_gauss)
-                        do ap = 1, aperture_n
-                            if (i == aperture_psf(ap)) then
-                                call aperture_boxed_find(ap, vec_gauss, poly)
-                                call histogram_store(ap, poly, velb, velb2d, size(proj, 1))
+                    block
+                        real(kind=dp) :: p_xmin, p_xmax, p_ymin, p_ymax, pad
+                        logical :: any_hit, ap_hit(aperture_n)
+                        p_xmin = minval(proj(:, 1)); p_xmax = maxval(proj(:, 1))
+                        p_ymin = minval(proj(:, 2)); p_ymax = maxval(proj(:, 2))
+                        do i = 1, psf_n
+                            pad = psf_max_pad(i)
+                            any_hit = .false.
+                            do ap = 1, aperture_n
+                                if (i == aperture_psf(ap)) then
+                                    ap_hit(ap) = aperture_boxed_overlaps(ap, p_xmin, p_xmax, p_ymin, p_ymax, pad)
+                                    if (ap_hit(ap)) any_hit = .true.
+                                end if
+                            end do
+                            if (.not. any_hit) then
+                                do ap = 1, aperture_n
+                                    if (i == aperture_psf(ap)) call histogram_add_n_stored(ap, size(proj, 1))
+                                end do
+                                cycle
+                            end if
+                            if (psf_needs_conv(i)) then
+                                call psf_gaussian(i, proj, vec_gauss)
+                                do ap = 1, aperture_n
+                                    if (i == aperture_psf(ap)) then
+                                        if (ap_hit(ap)) then
+                                            call histogram_boxed_store_fused(ap, vec_gauss, losvel, vel2d)
+                                        else
+                                            call histogram_add_n_stored(ap, size(proj, 1))
+                                        end if
+                                    end if
+                                end do
+                            else
+                                do ap = 1, aperture_n
+                                    if (i == aperture_psf(ap)) then
+                                        if (ap_hit(ap)) then
+                                            call histogram_boxed_store_fused(ap, proj, losvel, vel2d)
+                                        else
+                                            call histogram_add_n_stored(ap, size(proj, 1))
+                                        end if
+                                    end if
+                                end do
                             end if
                         end do
-                    end do
+                    end block
                 end do
             end do
             if (alldone) exit

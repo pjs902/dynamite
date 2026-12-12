@@ -15,7 +15,7 @@ module dmpotent
     public:: dm_potent
 
     ! calculate accel ax,ay,ax at (x,y,z)
-    public:: dm_accel
+    public:: dm_accel, dm_accel_nobh, bh_accel
 
     ! setup the constants for the potential
     public:: dm_setup
@@ -690,4 +690,110 @@ contains
         end if
 
     end subroutine dm_accel
+
+    subroutine dm_accel_nobh(x, y, z, vx, vy, vz)
+        use triaxpotent, only: tp_accel
+        use initial_parameters
+        real(kind=dp), intent(in) ::  x, y, z
+        real(kind=dp), intent(out):: vx, vy, vz
+        !------------------------------------
+        real(kind=dp) :: t, t1, t2, t3, t4, d2, acceleration_r
+        real(kind=dp) :: d, ibeta_v1, ibeta_v2, ibeta_v3, xi, dnorm, zh_betai, zh_beta
+        !  integer(kind=i4b) :: p,r
+
+        call tp_accel(x, y, z, vx, vy, vz)
+
+        d2 = x*x + y*y + z*z
+        ! Plummer BH added analytically in ip_accel
+
+        select case (dm_profile_type)
+        case (0)
+            !blank
+        case (1)   ! Add NFW dark matter halo
+            t1 = -4.0_dp*pi_d*grav_const_km*rhoc*rc**3/d2
+            ! indentity log (1+x) = 2* atanh(x/(2+x)) , required when 0<x<<1
+            if (sqrt(d2)/rc .ge. 1.0) then
+                t2 = log(1.0_dp + sqrt(d2)/rc)
+            else
+                t2 = 2*atanh((sqrt(d2)/rc)/(2 + sqrt(d2)/rc))
+            end if
+            t3 = (sqrt(d2)/rc)/(1.0_dp + sqrt(d2)/rc)
+            vx = vx + x/sqrt(d2)*t1*(t2 - t3)
+            vy = vy + y/sqrt(d2)*t1*(t2 - t3)
+            vz = vz + z/sqrt(d2)*t1*(t2 - t3)
+            if (x/sqrt(d2)*t1*(t2 - t3) .gt. 0 .and. x .gt. 0) then
+                print *, vx, x/sqrt(d2)*t1*(t2 - t3), d2
+                print *, t1, t2, t3
+                print *, sqrt(d2)/rc, d2, rc
+                stop 'NFW accelations flipped sign'
+            end if
+        case (2)     !Hernquist
+            acceleration_r = -2.0_dp*pi_d*grav_const_km*rhoc*rc/(1 + sqrt(d2)/rc)**2
+            vx = vx + x/sqrt(d2)*acceleration_r
+            vy = vy + y/sqrt(d2)*acceleration_r
+            vz = vz + z/sqrt(d2)*acceleration_r
+        case (3) ! cored logarihtmic
+            ! phi=1/2*vc^2*log(rc^2+x^2+y^2/p^2+z^2/q^2)
+            ! vx= diff(phi,x)
+            vx = vx - dmparam(1)*x/(dmparam(2) + x*x + y*y/dmparam(3) + z*z/dmparam(4))
+            vy = vy - dmparam(1)*(y/dmparam(3))/(dmparam(2) + x*x + y*y/dmparam(3) + z*z/dmparam(4))
+            vz = vz - dmparam(1)*(z/dmparam(4))/(dmparam(2) + x*x + y*y/dmparam(3) + z*z/dmparam(4))
+
+            !case (4)     !Vogelsberger
+            !            d = sqrt(d2)
+            !                ! see Vogelsberger+ 2008
+            !                r = d
+            !                ra = dm_profile_parameter
+            !                re = sqrt(x**2/dm_profile_a**2 + y**2/dm_profile_b**2 + z**2/dm_profile_c**2)
+            !                rtilde = (ra+r)*re / (ra+re)
+            !
+            !                t1 = -4.0_dp*pi_d*grav_const_km*dm_profile_rhoc*dm_profile_parameter**3/rtilde**2
+            !                t2 = log(1.0_dp + rtilde/dm_profile_parameter)
+            !                t3 = (rtilde/dm_profile_parameter)/(1.0_dp+rtilde/dm_profile_parameter)
+            !
+            !                acceleration_rtilde = t1*(t2 - t3)
+            !
+            !                drtildedx = 1 / (ra+re)**2 * (1/re * x / dm_profile_a**2 * (ra+r) * ra + 1/r * x * (ra+re)*re)
+            !                drtildedy = 1 / (ra+re)**2 * (1/re * y / dm_profile_b**2 * (ra+r) * ra + 1/r * y * (ra+re)*re)
+            !                drtildedz = 1 / (ra+re)**2 * (1/re * z / dm_profile_c**2 * (ra+r) * ra + 1/r * z * (ra+re)*re)
+            !                vx = vx + acceleration_rtilde * drtildedx
+            !                vy = vy + acceleration_rtilde * drtildedy
+            !                vz = vz + acceleration_rtilde * drtildedz
+        case (5) ! gNFW
+            !Derived by JJA, starting with the results of Zhao'06 Eq 6-7.
+            dnorm = sqrt(d2)/rc
+            xi = dnorm/(1.0_dp + dnorm)
+            ibeta_v2 = zh_betai(3.0_dp - gamma_var, 0.0_dp, xi)
+            acceleration_r = 4.0_dp*pi_d*grav_const_km*rhoc*rc/dnorm
+            t1 = xi**(2.0_dp - gamma_var)/(1.0_dp - xi)/rc/dnorm/(1.0_dp + dnorm)**2
+            t2 = xi**(1.0_dp - gamma_var)/rc/(1.0_dp + dnorm)**2
+            t3 = ibeta_v2*rc/d2
+            t4 = acceleration_r*(t1 - t2 - t3)
+            vx = vx + x*t4
+            vy = vy + y*t4
+            vz = vz + z*t4
+        end select
+
+        if (sbh_present) then
+            d = sqrt(d2)
+            ! exact for all gamma < 3
+            acceleration_r = -grav_const_km*sbh_menc(d)/d2
+            vx = vx + x/d*acceleration_r
+            vy = vy + y/d*acceleration_r
+            vz = vz + z/d*acceleration_r
+        end if
+
+    end subroutine dm_accel_nobh
+
+    subroutine bh_accel(x, y, z, r2, vx, vy, vz)
+        real(kind=dp), intent(in) :: x, y, z, r2
+        real(kind=dp), intent(inout) :: vx, vy, vz
+        real(kind=dp) :: d, t
+        d = r2 + softl_km*softl_km
+        t = -grav_const_km*xmbh/(d*sqrt(d))
+        vx = vx + x*t
+        vy = vy + y*t
+        vz = vz + z*t
+    end subroutine bh_accel
+
 end module dmpotent

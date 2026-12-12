@@ -20,7 +20,9 @@ import sparse
 
 from dynamite import physical_system as physys
 from dynamite import kinematics as dyn_kin
+from concurrent.futures import ThreadPoolExecutor
 from dynamite import orblib_chunks
+from dynamite import _fast_orblib
 from dynamite import start_grid
 from dynamite.constants import PARSEC_KM
 
@@ -172,6 +174,7 @@ class LegacyOrbitLibrary(OrbitLibrary):
         self._decompressed = []
         # {(src .bz2, decompressed file): decompressed file} kept for reuse inside hold_decompressed
         self._held = None
+        self._held_walks = None
         self.stars = self.system.get_unique_triaxial_visible_component()
         self.n_hist1d = len(
             [
@@ -325,6 +328,49 @@ class LegacyOrbitLibrary(OrbitLibrary):
                 # instead of being stuck waiting for a done-file that will
                 # never appear
                 self.release_orblib_build_claim()
+
+    def compress_deferred_files(self):
+        """Compress any uncompressed merged ``datfil/{fileroot}_{kind}.dat``
+        archives into ``.dat.bz2`` and remove the plain ``.dat`` files.
+
+        Intended to run asynchronously after NNLS finishes when
+        ``defer_orblib_compress`` is enabled.
+        """
+        datfil = os.path.join(self.mod_dir, "datfil")
+        kinds = self.chunk_kinds()
+        to_compress = []
+        for fileroot in ("orblib", "orblibbox"):
+            for kind in kinds:
+                plain = os.path.join(datfil, f"{fileroot}_{kind}.dat")
+                bz2 = plain + ".bz2"
+                if os.path.isfile(plain):
+                    if os.path.isfile(bz2):
+                        try:
+                            os.remove(plain)
+                        except FileNotFoundError:
+                            pass
+                    else:
+                        to_compress.append((plain, bz2))
+        if not to_compress:
+            return
+        pid = os.getpid()
+        for plain, bz2 in to_compress:
+            tmp = f"{bz2}.tmp{pid}"
+            cmd = (
+                f"{_bzip2_cmd()} {shlex.quote(plain)} > {shlex.quote(tmp)} && "
+                f"mv -f {shlex.quote(tmp)} {shlex.quote(bz2)} && "
+                f"rm -f {shlex.quote(plain)}"
+            )
+            p = subprocess.run(cmd, shell=True, stderr=subprocess.PIPE)
+            if p.returncode != 0:
+                self.logger.warning(
+                    f"{self.mod_dir}: deferred compression of {plain} failed "
+                    f"(exit {p.returncode}): {p.stderr.decode('utf-8', 'replace').strip()}"
+                )
+                try:
+                    os.remove(tmp)
+                except FileNotFoundError:
+                    pass
 
     def _orblib_parset_hash(self):
         """md5 over the orbit-library-relevant parameters of this model.
@@ -1224,22 +1270,45 @@ class LegacyOrbitLibrary(OrbitLibrary):
                             with open(ch_log, "rb") as in_f:
                                 shutil.copyfileobj(in_f, out_f)
                             os.remove(ch_log)
-            compressions = []
-            for fileroot in ("orblib", "orblibbox"):
+            mp_set = self.config.settings.multiprocessing_settings
+            defer_compress = bool(
+                mp_set.get("defer_orblib_compress", False)
+                or self.settings.get("defer_orblib_compress", False)
+            )
+            out_tag = f".p{os.getpid()}"
+
+            def _merge_family(fileroot):
                 tags = [tag for _, _, tag in family_bounds[fileroot]]
-                done = [
-                    os.path.join(datfil, f"{fileroot}_{kind}.dat.bz2")
+                done_ready = all(
+                    os.path.isfile(os.path.join(datfil, f"{fileroot}_{kind}.dat.bz2"))
+                    or os.path.isfile(os.path.join(datfil, f"{fileroot}_{kind}.dat"))
                     for kind in kinds
-                ]
-                if all(os.path.isfile(f) for f in done):
+                )
+                if done_ready:
                     orblib_chunks.remove_chunks(datfil, fileroot, tags, kinds)
-                    continue
-                out_tag = f".p{os.getpid()}"
-                merged = orblib_chunks.merge_chunks(
+                    return []
+                merged_files = orblib_chunks.merge_chunks(
                     datfil, fileroot, tags, n_orbits, kinds=kinds,
                     out_tag=out_tag, dithering=self.settings["dithering"],
                 )
-                for f_name in merged:
+                self.logger.debug(
+                    f"{self.mod_dir}: merged {len(tags)} {fileroot} chunks."
+                )
+                return merged_files
+
+            with ThreadPoolExecutor(max_workers=2) as fam_ex:
+                fam_results = list(fam_ex.map(_merge_family, ("orblib", "orblibbox")))
+            all_merged = [f for sub in fam_results for f in sub]
+
+            if defer_compress:
+                # Install uncompressed .dat atomically; NNLS symlinks straight to it
+                # (zero lbzip2 compress->decompress roundtrip on the critical path).
+                for f_name in all_merged:
+                    plain = f_name[: -len(out_tag)]
+                    os.replace(f_name, plain)
+            else:
+                compressions = []
+                for f_name in all_merged:
                     final = f_name[: -len(out_tag)] + ".bz2"
                     compressions.append((
                         f_name,
@@ -1251,17 +1320,14 @@ class LegacyOrbitLibrary(OrbitLibrary):
                             shell=True,
                         ),
                     ))
-                self.logger.debug(
-                    f"{self.mod_dir}: merged {len(tags)} {fileroot} chunks."
-                )
-            for f_name, proc in compressions:
-                if proc.wait() != 0:
-                    text = (
-                        f"{self.mod_dir}: compressing {f_name} failed "
-                        f"with exit code {proc.returncode}."
-                    )
-                    self.logger.error(text)
-                    raise RuntimeError(text)
+                for f_name, proc in compressions:
+                    if proc.wait() != 0:
+                        text = (
+                            f"{self.mod_dir}: compressing {f_name} failed "
+                            f"with exit code {proc.returncode}."
+                        )
+                        self.logger.error(text)
+                        raise RuntimeError(text)
             pathlib.Path(os.path.join(datfil, "tube_done")).touch()
             pathlib.Path(os.path.join(datfil, "box_done")).touch()
             if not self.LegacyWeightSolver:
@@ -1826,7 +1892,17 @@ class LegacyOrbitLibrary(OrbitLibrary):
         """
         # absolute, so the cleanup does not depend on the working directory
         # still being the model directory when it runs
-        self._decompressed.append(os.path.abspath(dest))
+        abs_dest = os.path.abspath(dest)
+        self._decompressed.append(abs_dest)
+        if src.endswith(".bz2"):
+            plain = src[:-4]
+            if os.path.isfile(plain):
+                try:
+                    os.remove(abs_dest)
+                except FileNotFoundError:
+                    pass
+                os.symlink(os.path.abspath(plain), abs_dest)
+                return
         p = subprocess.run(
             f"{_bzip2_cmd(decompress=True)} {src} > {dest}", shell=True, stderr=subprocess.PIPE
         )
@@ -1874,10 +1950,12 @@ class LegacyOrbitLibrary(OrbitLibrary):
             yield
             return
         self._held = {}
+        self._held_walks = {}
         try:
             yield
         finally:
             held, self._held = self._held, None
+            self._held_walks = None
             for f_name in held.values():
                 try:
                     os.remove(f_name)
@@ -1909,13 +1987,17 @@ class LegacyOrbitLibrary(OrbitLibrary):
             nv : number of float64 values; ``0`` marks an empty pair
                  (ivmin > ivmax), which has no payload record at all
         """
+        hdr_bytes = orblib_chunks.header_length(buf, orblib_chunks.HEADER_RECORDS["losvd_hist"])
+        fast = _fast_orblib.walk_losvd_records(buf, hdr_bytes, n_pairs)
+        if fast is not None:
+            return fast
         n32 = buf.nbytes // 4
         # a memoryview of python ints is ~2x faster to index than a numpy
         # array, and this loop runs once per (orbit, aperture) pair
         mv = memoryview(buf.data)[: n32 * 4].cast("i")
         # skip the header record - record count from orblib_chunks, which
         # merges these same files and must agree with this walk
-        p = orblib_chunks.header_length(buf, orblib_chunks.HEADER_RECORDS["losvd_hist"]) // 4
+        p = hdr_bytes // 4
         start = [0] * n_pairs
         ivmin = [0] * n_pairs
         nv = [0] * n_pairs
@@ -2142,6 +2224,9 @@ class LegacyOrbitLibrary(OrbitLibrary):
             n0 : length of the payload's first (fastest) axis
             nv : total number of float64 values; ``0`` marks an empty pair
         """
+        fast = _fast_orblib.walk_pm_records(buf, n_pairs)
+        if fast is not None:
+            return fast
         n32 = buf.nbytes // 4
         mv = memoryview(buf.data)[: n32 * 4].cast("i")
         # NB no header record here: read_orbit_base consumes one from the losvd
@@ -2230,7 +2315,14 @@ class LegacyOrbitLibrary(OrbitLibrary):
         # against the file; a changed/truncated file recomputes the walk (and
         # re-arms the truncation error below). Cache is an optimization only:
         # a read-only datfil just recomputes each time.
-        walk = self._pm_walk_load(fname, norb, n_ap_file)
+        walk_key = (os.path.abspath(fname), norb, n_ap_file)
+        walk = (
+            getattr(self, "_held_walks", None).get(walk_key)
+            if getattr(self, "_held_walks", None) is not None
+            else None
+        )
+        if walk is None:
+            walk = self._pm_walk_load(fname, norb, n_ap_file)
         if walk is None:
             try:
                 start, ivmin0, ivmin1, n0, nv = self._walk_pm_records(
@@ -2245,10 +2337,16 @@ class LegacyOrbitLibrary(OrbitLibrary):
                 )
                 self.logger.error(err_msg)
                 raise ValueError(err_msg) from None
-            self._pm_walk_save(fname, norb, n_ap_file, start, ivmin0, ivmin1,
-                               n0, nv)
+            # With fast C walk (~0.08s), saving 1.8 GB .npz to GPFS is slower than
+            # walking in memory; cache in RAM for hold_decompressed and only persist
+            # to disk when the C accelerator is unavailable.
+            if not _fast_orblib.available():
+                self._pm_walk_save(fname, norb, n_ap_file, start, ivmin0, ivmin1,
+                                   n0, nv)
         else:
             start, ivmin0, ivmin1, n0, nv = walk
+        if getattr(self, "_held_walks", None) is not None:
+            self._held_walks[walk_key] = (start, ivmin0, ivmin1, n0, nv)
         # centre offsets per kinematic set; 1d sets are absent from this file
         centre0 = np.array(
             [
@@ -2262,13 +2360,25 @@ class LegacyOrbitLibrary(OrbitLibrary):
                 for b in hist_bins
             ]
         )
-        edges = self._value_batches(nv, chunk)
-        for lo, hi in zip(edges[:-1], edges[1:]):
-            k = np.arange(lo, hi)[nv[lo:hi] > 0]
-            if keep is not None:
-                # same file-layout rule as the 1d parser: pair k belongs to
-                # file-aperture slot k % n_ap_file
-                k = k[keep[k % n_ap_file]]
+        if keep is not None:
+            kept_aps = np.flatnonzero(keep)
+            if kept_aps.size == 0:
+                return
+            nv_2d = nv.reshape(norb, n_ap_file)[:, kept_aps]
+            oi, aj = np.nonzero(nv_2d)
+            if oi.size == 0:
+                return
+            k_all = oi.astype(np.int64) * n_ap_file + kept_aps[aj]
+            nv_sub = nv[k_all]
+            sub_edges = self._value_batches(nv_sub, chunk)
+            k_batches = (k_all[lo:hi] for lo, hi in zip(sub_edges[:-1], sub_edges[1:]))
+        else:
+            edges = self._value_batches(nv, chunk)
+            k_batches = (
+                np.arange(lo, hi)[nv[lo:hi] > 0]
+                for lo, hi in zip(edges[:-1], edges[1:])
+            )
+        for k in k_batches:
             if k.size == 0:
                 continue
             nvs = nv[k]
@@ -2454,7 +2564,10 @@ class LegacyOrbitLibrary(OrbitLibrary):
         ml = self.parset["ml"]
         cur_dir = os.getcwd()
         os.chdir(self.mod_dir)
-        check = os.path.isfile(f"datfil/{fileroot}_qgrid.dat.bz2")
+        check = (
+            os.path.isfile(f"datfil/{fileroot}_qgrid.dat.bz2")
+            or os.path.isfile(f"datfil/{fileroot}_qgrid.dat")
+        )
         os.chdir(cur_dir)
         legacy_file = False if check else True
         if pops and legacy_file:
@@ -2532,15 +2645,29 @@ class LegacyOrbitLibrary(OrbitLibrary):
                                 orblib_in, quad_light_grid_sizes
                             )
                     else:
-                        for j in range(norb):
-                            orbtypes[j, :], density_3D[j], _ = self._read_individual_orbit(
-                                orblib_in, quad_light_grid_sizes
-                            )
+                        hdr_pos = orblib_in._fp.tell()
+                        orblib_in.close()
+                        fast_qg = _fast_orblib.read_qgrid_density(
+                            tmpfname, hdr_pos, norb, ndith**3,
+                            (size_qlr, size_qth, size_qph), size_ql,
+                        )
+                        if fast_qg is not None:
+                            orbtypes, density_3D = fast_qg
+                        else:
+                            orblib_in = FortranFile(tmpfname, "r")
+                            orblib_in._fp.seek(hdr_pos)
+                            for j in range(norb):
+                                orbtypes[j, :], density_3D[j], _ = self._read_individual_orbit(
+                                    orblib_in, quad_light_grid_sizes
+                                )
+                            orblib_in.close()
                     # done with orblib_qgrid.dat.bz2
-                    orblib_in.close()
+                    if return_intrinsic_moments:
+                        orblib_in.close()
                     # remove temporary file
                     os.remove(tmpfname)
-                    if not return_intrinsic_moments:
+                    plain_exists = orblib_file.endswith(".bz2") and os.path.isfile(orblib_file[:-4])
+                    if not return_intrinsic_moments and not (plain_exists and _fast_orblib.available()):
                         self._qgrid_cache_save(orblib_file, norb, orbtypes,
                                                density_3D)
                     os.chdir(cur_dir)

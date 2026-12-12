@@ -19,7 +19,11 @@ import os
 import shutil
 import struct
 
+from concurrent.futures import ThreadPoolExecutor
+
 import numpy as np
+
+from dynamite import _fast_orblib
 
 # number of Fortran records making up each file's header.
 #
@@ -98,6 +102,9 @@ def count_records(buf, start, end):
         either of which means the region is not a whole number of records.
 
     """
+    fast = _fast_orblib.count_records(buf, start, end)
+    if fast is not None:
+        return fast
     pos, n_records = start, 0
     while pos < end:
         n = int(np.frombuffer(buf[pos:pos + 4], dtype=np.int32)[0])
@@ -378,20 +385,32 @@ def merge_chunks(datfil, fileroot, chunk_tags, n_orbits,
         if any chunk file is missing, naming the first one.
 
     """
-    merged = []
+    kind_parts = []
     for kind in kinds:
         parts = [os.path.join(datfil, f'{fileroot}{tag}_{kind}.dat')
                  for tag in chunk_tags]
         for p in parts:
             if not os.path.isfile(p):
                 raise FileNotFoundError(f'missing orbit library chunk: {p}')
-        merged.append(merge_files(
-            parts, os.path.join(datfil, f'{fileroot}_{kind}.dat{out_tag}'),
-            kind, n_orbits))
-    # not returned with the others: this one is text, is not compressed, and is
-    # already at its final name, so the caller must not post-process it
-    merge_orbclass(datfil, fileroot, chunk_tags,
-                   n_orbits=n_orbits, dithering=dithering)
+        kind_parts.append((kind, parts))
+    # Merge all binary streams and orbclass concurrently across threads
+    # (file I/O + C record walk release the GIL).
+    max_w = min(len(kind_parts) + 1, 6)
+    with ThreadPoolExecutor(max_workers=max_w) as ex:
+        futs = [
+            ex.submit(
+                merge_files, parts,
+                os.path.join(datfil, f'{fileroot}_{kind}.dat{out_tag}'),
+                kind, n_orbits,
+            )
+            for kind, parts in kind_parts
+        ]
+        orb_fut = ex.submit(
+            merge_orbclass, datfil, fileroot, chunk_tags,
+            n_orbits=n_orbits, dithering=dithering,
+        )
+        merged = [f.result() for f in futs]
+        orb_fut.result()
     remove_chunks(datfil, fileroot, chunk_tags, kinds)
     return merged
 
@@ -410,6 +429,14 @@ BOX_ENERGY_GRADED_PROFILE = (
     (0.54, 4.5),
     (0.67, 2.0),
     (1.00, 1.0),
+)
+
+# Empirical per-shell CPU profile for the C1 cubic / analytic-BH integrator
+# with dither-inherited RTOL: nearly flat across all energy shells.
+BOX_MILD_GRADED_PROFILE = (
+    (0.35, 1.45),
+    (0.65, 1.35),
+    (1.00, 1.00),
 )
 
 
@@ -441,22 +468,26 @@ def _resolve_orbit_weights(n_orbits, weights, nE=None):
 
     if isinstance(weights, str):
         key = weights.strip().lower()
-        if key not in ('energy_graded', 'imbh_box'):
+        if key in ('energy_graded', 'imbh_box'):
+            profile = BOX_ENERGY_GRADED_PROFILE
+        elif key in ('mild_graded', 'cubic_box'):
+            profile = BOX_MILD_GRADED_PROFILE
+        else:
             raise ValueError(
                 f"Unknown chunk weight profile {weights!r}; expected "
-                "'energy_graded', 'imbh_box', or a sequence of positive floats."
+                "'energy_graded', 'imbh_box', 'mild_graded', or a sequence of positive floats."
             )
         # assign each energy shell (or orbit when nE is unknown) its weight
         n_bins = int(nE) if (nE and n_orbits % int(nE) == 0) else n_orbits
         shell_w = np.empty(n_bins, dtype=np.float64)
         for s in range(n_bins):
             u = (s + 0.5) / n_bins
-            for u_hi, val in BOX_ENERGY_GRADED_PROFILE:
+            for u_hi, val in profile:
                 if u <= u_hi:
                     shell_w[s] = val
                     break
             else:
-                shell_w[s] = BOX_ENERGY_GRADED_PROFILE[-1][1]
+                shell_w[s] = profile[-1][1]
         if n_bins == n_orbits:
             return shell_w
         return np.repeat(shell_w, n_orbits // n_bins)
@@ -550,32 +581,20 @@ def chunk_costs(bounds, n_orbits, weights=None, nE=None):
     return costs
 
 
-def interpolgrid_ready(mod_dir):
-    """Return True iff ``<mod_dir>/interpolgrid`` is complete on disk.
-
-    Checks the unformatted Fortran layout written by ``interpolpotent.f90:ip_save``:
-      - record 1 (16 B payload): ``3, nphi, ntheta, nradius`` (four int32)
-      - record 2 (52 B payload): ``6`` (int32) + 6 float64 grid params
-      - record 3 (``3 * nphi * ntheta * nradius * 8`` B payload): force table
-
-    Checking both exact byte size and the trailing 4-byte record marker
-    guarantees ``ip_save()`` finished writing before other chunk processes
-    attempt ``ip_read()``.
-    """
-    path = os.path.join(mod_dir, 'interpolgrid')
+def _check_interpolgrid_file(path, magic, rec2_total):
     try:
         sz = os.path.getsize(path)
-        if sz < 84:
+        if sz < 24 + rec2_total + 8:
             return False
         with open(path, 'rb') as f:
-            r1_len, three, nphi, ntheta, nrad, r1_end = struct.unpack(
+            r1_len, hdr_magic, d1, d2, d3, r1_end = struct.unpack(
                 '<iiiiii', f.read(24)
             )
-            if (r1_len != 16 or r1_end != 16 or three != 3
-                    or nphi <= 0 or ntheta <= 0 or nrad <= 0):
+            if (r1_len != 16 or r1_end != 16 or hdr_magic != magic
+                    or d1 <= 0 or d2 <= 0 or d3 <= 0):
                 return False
-            rec3_bytes = 3 * nphi * ntheta * nrad * 8
-            expected_sz = 24 + 60 + 8 + rec3_bytes
+            rec3_bytes = 3 * d1 * d2 * d3 * 8
+            expected_sz = 24 + rec2_total + 8 + rec3_bytes
             if sz != expected_sz:
                 return False
             f.seek(-4, os.SEEK_END)
@@ -583,3 +602,19 @@ def interpolgrid_ready(mod_dir):
             return trail == rec3_bytes
     except (OSError, struct.error):
         return False
+
+
+def interpolgrid_ready(mod_dir):
+    """Return True iff ``<mod_dir>/interpolgrid_v2`` or ``<mod_dir>/interpolgrid``
+    is complete on disk.
+
+    Checks exact byte size and trailing Fortran record marker for both:
+      - v2 cubic format (``interpolgrid_v2``): magic 314, rec2 = 68 B (4+7*8+8),
+        rec3 = ``3 * nrad * ntheta * nphi * 8`` B
+      - legacy format (``interpolgrid``): magic 3, rec2 = 60 B (4+6*8+8),
+        rec3 = ``3 * nphi * ntheta * nrad * 8`` B
+    """
+    return (
+        _check_interpolgrid_file(os.path.join(mod_dir, 'interpolgrid_v2'), 314, 68)
+        or _check_interpolgrid_file(os.path.join(mod_dir, 'interpolgrid'), 3, 60)
+    )

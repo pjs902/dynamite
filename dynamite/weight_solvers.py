@@ -25,7 +25,8 @@ except ModuleNotFoundError:
 # nnls_solver='admm' die with NameError on a machine without cvxopt -
 # swallowed by solve()'s except Exception into silent nan weights.
 from scipy.linalg.lapack import dpotrf, dpotrs, spotrf, spotrs
-from scipy.linalg.blas import dsyrk, dtrmv
+from scipy.linalg.blas import dsyrk, ssyrk, dtrmv
+from dynamite import _fast_orblib
 
 try:
     # adelie's rayon thread pool mis-detects core count on high-core-count
@@ -358,7 +359,8 @@ class NormalEquationAccumulator:
     _MIRROR_BLOCK = 4096
 
     def __init__(self, n_orbs, dtype=np.float64, profiler=None,
-                 rhs_only=False, chi2_w=None, cols=None):
+                 rhs_only=False, chi2_w=None, cols=None,
+                 active_cols=True, syrk_dtype=np.float64):
         self.n_orbs = n_orbs
         self.dtype = dtype
         # set by construct_gram_and_rhs_blockwise so the dsyrk and the
@@ -378,6 +380,8 @@ class NormalEquationAccumulator:
         # to G, v or |b|^2 but dense dsyrk still pays for them; drop them first.
         # rows_used counts the rows that reached the update (profiling).
         self.drop_zero_rows = False
+        self.active_cols = bool(active_cols)
+        self.syrk_dtype = np.float32 if syrk_dtype in (np.float32, "float32") else np.float64
         self.rows_used = 0
         # diag_carry: per-orbit Gram diagonal of rows deliberately left out
         # (row-space Laplace rows); added to diag(G) for the column scaling only.
@@ -432,16 +436,61 @@ class NormalEquationAccumulator:
             self.b_sq_sum += float(np.dot(b_block, b_block))
             self.b_max = max(self.b_max, float(np.abs(b_block).max(initial=0.0)))
             return
-        # dsyrk does the rank-k update in place: no (n_orbs, n_orbs) temporary
+        # Hybrid sparse/dense rank-k update: mathematically identical to full
+        # dsyrk (exact float64 by default), with zero temporary G_sub buffer:
+        #   - zero rows (nnz == 0): skipped
+        #   - sparse rows (0 < nnz <= thresh): L2-resident Gustavson C kernel
+        #   - dense rows (nnz > thresh): BLAS dsyrk/ssyrk (active-col if sparse)
         if not self.rhs_only and n_used:  # BLAS rejects k = 0
             if self.cols is not None:
                 self.diag_full += np.einsum("ij,ij->j", A_block, A_block)
             A_g = _select_rows_cols(A_block, rows, self.cols)
             with _maybe_phase(prof, f"{self.tag}dsyrk"):
-                self.G = dsyrk(
-                    1.0, A_g, beta=1.0, c=self.G, trans=1, lower=0,
-                    overwrite_c=1
+                n_g = self.G.shape[0]
+                use_hybrid = (
+                    self.active_cols
+                    and _fast_orblib.available()
+                    and self.G.dtype == np.float64
+                    and self.G.flags["F_CONTIGUOUS"]
+                    and n_g >= 512
                 )
+                rnnz = _fast_orblib.count_row_nnz(A_g) if use_hybrid else None
+                if rnnz is not None:
+                    sp_thresh = min(8000, max(256, n_g // 5))
+                    sp_rows = np.flatnonzero((rnnz > 0) & (rnnz <= sp_thresh))
+                    dn_rows = np.flatnonzero(rnnz > sp_thresh)
+                    if sp_rows.size > 0:
+                        _fast_orblib.sparse_ata_upper_f64(A_g[sp_rows, :], self.G)
+                    if dn_rows.size > 0:
+                        A_dn = A_g[dn_rows, :]
+                        if self.syrk_dtype == np.float32:
+                            nz_c = np.flatnonzero(A_dn.any(axis=0))
+                            if nz_c.size > 0:
+                                A_sub = np.asfortranarray(A_dn[:, nz_c], dtype=np.float32)
+                                G_sub = ssyrk(1.0, A_sub, trans=1, lower=0)
+                                _fast_orblib.scatter_add_upper(self.G, G_sub, nz_c)
+                                del A_sub, G_sub
+                        else:
+                            nz_c = np.flatnonzero(A_dn.any(axis=0))
+                            if nz_c.size > 0 and nz_c.size < int(0.75 * n_g):
+                                A_sub = np.asfortranarray(A_dn[:, nz_c], dtype=np.float64)
+                                G_sub = dsyrk(1.0, A_sub, trans=1, lower=0)
+                                _fast_orblib.scatter_add_upper(self.G, G_sub, nz_c)
+                                del A_sub, G_sub
+                            elif nz_c.size > 0:
+                                A_dn_f = np.asfortranarray(A_dn, dtype=np.float64)
+                                self.G = dsyrk(
+                                    1.0, A_dn_f, beta=1.0, c=self.G, trans=1, lower=0,
+                                    overwrite_c=1
+                                )
+                                del A_dn_f
+                else:
+                    if not A_g.flags["F_CONTIGUOUS"]:
+                        A_g = np.asfortranarray(A_g, dtype=self.G.dtype)
+                    self.G = dsyrk(
+                        1.0, A_g, beta=1.0, c=self.G, trans=1, lower=0,
+                        overwrite_c=1
+                    )
         b_block = np.asarray(b_block, dtype=np.float64)
         with _maybe_phase(prof, f"{self.tag}cross_matvec"):
             self.v += A_block.T @ b_block
@@ -1691,6 +1740,13 @@ class NNLS(WeightSolver):
         # test_gram_aperture_groups.
         self.gram_aperture_group = int(
             self.settings.get("gram_aperture_group", 0))
+        self.gram_active_cols = bool(
+            self.settings.get("gram_active_cols", True))
+        self.gram_syrk_dtype = str(
+            self.settings.get("gram_syrk_dtype", "float64"))
+        assert self.gram_syrk_dtype in ("float32", "float64"), (
+            "gram_syrk_dtype must be float32 or float64"
+        )
         self.get_observed_mass_constraints()
 
     def get_observed_mass_constraints(self):
@@ -2156,7 +2212,9 @@ class NNLS(WeightSolver):
 
         acc = NormalEquationAccumulator(
             n_orbs, dtype=np.float64, profiler=prof, rhs_only=rhs_only, chi2_w=chi2_w,
-            cols=None if rhs_only else getattr(self, "_gram_cols", None))
+            cols=None if rhs_only else getattr(self, "_gram_cols", None),
+            active_cols=getattr(self, "gram_active_cols", True),
+            syrk_dtype=getattr(self, "gram_syrk_dtype", "float64"))
         acc.skip_zero_blocks = getattr(self, "_pm_moments_only", False)
         acc.grad_w = getattr(self, "_vp_grad_w", None)
         acc.line = getattr(self, "_vp_line", None)

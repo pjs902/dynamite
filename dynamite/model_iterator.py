@@ -1050,6 +1050,18 @@ class PooledModelIterator(ModelInnerIterator):
         return (orb_done, wts_done, mod.chi2, mod.kinchi2, mod.kinmapchi2,
                 all_done, now)
 
+    def _prepare_ics_only(self, args):
+        mod_dir, parset = args
+        orblib = dyn_orblib.LegacyOrbitLibrary(
+            config=self.config, mod_dir=mod_dir, parset=parset
+        )
+        from dynamite import start_grid
+        if start_grid.enabled(orblib.settings):
+            orblib.get_orbit_ics_start_grid()
+        else:
+            orblib.get_orbit_ics()
+        return mod_dir
+
     def _spawn_chunk(self, state, chunk):
         """Start one Fortran integration chunk as a non-blocking subprocess."""
         fileroot, tag, _cost = chunk
@@ -1156,7 +1168,53 @@ class PooledModelIterator(ModelInnerIterator):
         solve_queue = []         # rows ready for NNLS immediately
         claimed_orblibs = []     # states holding build claims for cleanup on abort
 
-        # Phase 1 (single-threaded): prepare directories, ICs, and chunk .in files
+        defer_compress = bool(
+            mp_set.get('defer_orblib_compress', False)
+            or self.config.settings.orblib_settings.get('defer_orblib_compress', False)
+        )
+        keep_uncompressed = bool(
+            mp_set.get('keep_uncompressed_orblib', False)
+            or self.config.settings.orblib_settings.get('keep_uncompressed_orblib', False)
+        )
+        if keep_uncompressed:
+            defer_compress = True
+
+        # Phase 1a: setup directories and compute start_grid ICs in parallel across
+        # models (fork-safe: runs before any ThreadPoolExecutor is created).
+        ics_jobs = []
+        seen_dirs = set()
+        for row in rows_to_do_orblib:
+            mod = self.all_models.get_model_from_row(row)
+            mod.setup_directories()
+            mod_dir = mod.directory_noml
+            if mod_dir in seen_dirs:
+                continue
+            seen_dirs.add(mod_dir)
+            if os.path.isfile(os.path.join(mod_dir, 'datfil/tube_box_done')):
+                continue
+            b1 = os.path.join(mod_dir, 'datfil/begin.dat')
+            b2 = os.path.join(mod_dir, 'datfil/beginbox.dat')
+            if not (os.path.isfile(b1) and os.path.isfile(b2)):
+                ics_jobs.append((mod_dir, mod.parset))
+        if len(ics_jobs) > 1 and mp_set.get('parallel_start_grid', True):
+            n_ic_workers = min(len(ics_jobs), max(1, total_cores // 4), 8)
+            ic_threads = max(1, min(8, total_cores // n_ic_workers))
+            self.logger.info(
+                f'PooledModelIterator: computing ICs for {len(ics_jobs)} model(s) '
+                f'across {n_ic_workers} worker(s) ({ic_threads} OMP threads each).'
+            )
+            old_omp = os.environ.get('OMP_NUM_THREADS')
+            os.environ['OMP_NUM_THREADS'] = str(ic_threads)
+            try:
+                with Pool(n_ic_workers) as ic_pool:
+                    ic_pool.map(self._prepare_ics_only, ics_jobs)
+            finally:
+                if old_omp is None:
+                    os.environ.pop('OMP_NUM_THREADS', None)
+                else:
+                    os.environ['OMP_NUM_THREADS'] = old_omp
+
+        # Phase 1b (single-threaded): claim locks and write chunk .in files (fast!)
         tag_prefix = f'_p{os.getpid()}'
         for row in rows_to_do_orblib:
             mod = self.all_models.get_model_from_row(row)
@@ -1245,11 +1303,23 @@ class PooledModelIterator(ModelInnerIterator):
         active_solves = {}    # AsyncResult -> row
         poll_dt = 0.5
 
+        row_to_state = {}
+        for state in model_states:
+            state['remaining_rows'] = set(state['rows'])
+            for r in state['rows']:
+                row_to_state[r] = state
+
         weight_pool = Pool(
             self.ncpus_weights,
             maxtasksperchild=self.ncpus_weights_maxtasksperchild,
         )
         finalize_exec = ThreadPoolExecutor(max_workers=2)
+        compress_exec = (
+            ThreadPoolExecutor(max_workers=2)
+            if (defer_compress and not keep_uncompressed)
+            else None
+        )
+        active_compress = []
         try:
             while (
                 any(
@@ -1275,6 +1345,18 @@ class PooledModelIterator(ModelInnerIterator):
                             out = self._make_failed_output(orb_done=True)
                         self.write_output_to_all_models_table([row], [out])
                         self.all_models.save()
+                        st = row_to_state.get(row)
+                        if st is not None:
+                            st['remaining_rows'].discard(row)
+                            if (
+                                not st['remaining_rows']
+                                and compress_exec is not None
+                            ):
+                                active_compress.append(
+                                    compress_exec.submit(
+                                        st['orblib'].compress_deferred_files
+                                    )
+                                )
 
                 # 2. Harvest finished finalize tasks (merge + compress + MGE)
                 for fut in list(active_finalizes):
@@ -1389,7 +1471,8 @@ class PooledModelIterator(ModelInnerIterator):
 
                 # 6. Launch integration chunks within core budget (model-grouped LPT)
                 used_solves = len(active_solves) * mkl_threads
-                used_fin = len(active_finalizes) * min(bzip2_threads, total_cores)
+                fin_cores = 2 if defer_compress else min(bzip2_threads, total_cores)
+                used_fin = len(active_finalizes) * fin_cores
                 avail_slots = min(
                     orblib_workers,
                     max(0, total_cores - used_solves - used_fin),
@@ -1442,6 +1525,13 @@ class PooledModelIterator(ModelInnerIterator):
             finalize_exec.shutdown(wait=True)
             weight_pool.close()
             weight_pool.join()
+            if compress_exec is not None:
+                for fut in active_compress:
+                    try:
+                        fut.result()
+                    except Exception as exc:
+                        self.logger.warning(f'Deferred compression error: {exc}')
+                compress_exec.shutdown(wait=True)
 
         # Phase 3: optional external chi2
         if self.has_chi2_ext:

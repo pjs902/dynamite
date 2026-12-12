@@ -57,7 +57,7 @@ endif
 ifeq ($(compiler),gfortran)
   ifdef FAST
    flags =    -ffast-math -O3 -march=native -fomit-frame-pointer -m64
-   flags +=    -funroll-loops -ftree-loop-linear
+   flags +=    -funroll-loops -flto 
 #   flags += -fno-protect-parens
 #   flags +=  -fwhole-file #-fwhole-program # -flto
    flags += -std=legacy
