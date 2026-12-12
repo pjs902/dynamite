@@ -1080,6 +1080,10 @@ class PooledModelIterator(ModelInnerIterator):
         oc = os.path.join(datfil, f'{fileroot}{tag}.dat_orbclass.out')
         if os.path.isfile(oc):
             os.remove(oc)
+        env = None
+        if self.config.settings.multiprocessing_settings.get('qgrid_light_only', False):
+            env = os.environ.copy()
+            env['DYNAMITE_QGRID_LIGHT_ONLY'] = '1'
         with open(in_file, 'rb') as fin, open(log_file, 'wb') as fout:
             proc = subprocess.Popen(
                 [state['exe']],
@@ -1087,6 +1091,7 @@ class PooledModelIterator(ModelInnerIterator):
                 stdout=fout,
                 stderr=subprocess.STDOUT,
                 cwd=mod_dir,
+                env=env,
             )
         return proc, log_file
 
@@ -1314,7 +1319,7 @@ class PooledModelIterator(ModelInnerIterator):
             self.ncpus_weights,
             maxtasksperchild=self.ncpus_weights_maxtasksperchild,
         )
-        finalize_exec = ThreadPoolExecutor(max_workers=2)
+        finalize_exec = ThreadPoolExecutor(max_workers=1)
         compress_exec = (
             ThreadPoolExecutor(max_workers=2)
             if (defer_compress and not keep_uncompressed)

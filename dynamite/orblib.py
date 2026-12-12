@@ -2655,6 +2655,11 @@ class LegacyOrbitLibrary(OrbitLibrary):
                 quad_lth = orblib_in.read_reals(float)
                 quad_lph = orblib_in.read_reals(float)
                 if return_intrinsic_moments:
+                    if size_ql < 16:
+                        raise ValueError(
+                            f"Orbit library {orblib_file} has size_ql={size_ql} (qgrid_light_only); "
+                            "re-integrate with qgrid_light_only=False for 3D intrinsic velocity moments."
+                        )
                     intrinsic_moms = np.zeros((norb, size_qlr, size_qth, size_qph, 16))
                     intrinsic_grid = [quad_lr, quad_lth, quad_lph]
                 orbtypes = np.zeros((norb, ndith**3), dtype=int)

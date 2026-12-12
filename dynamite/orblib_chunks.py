@@ -214,13 +214,27 @@ def merge_files(chunk_files, out_file, kind, n_orbits=None):
                 f'{out_file}: the chunks hold '
                 f'{found / QGRID_RECORDS_PER_ORBIT:g} orbits but {n_orbits} '
                 'were expected - the chunk ranges do not cover the library')
-    with open(out_file, 'wb') as f:
-        f.write(header)
-        # memoryview, not tobytes(): tobytes() is a second full-size copy
-        for buf in bufs:
-            f.write(memoryview(buf[header_length(buf, HEADER_RECORDS[kind]):
-                                   footer_offset(buf)]))
-        f.write(memoryview(bufs[-1][footer_offset(bufs[-1]):]))
+    ranges = [(header_length(b, HEADER_RECORDS[kind]), footer_offset(b)) for b in bufs]
+    footer = bytes(bufs[-1][ranges[-1][1]:])
+    for b in bufs:
+        b._mmap.close()
+    del bufs
+    buf_bytes = 8 * 1024 * 1024
+    with open(out_file, 'wb', buffering=buf_bytes) as dst:
+        dst.write(header)
+        for path, (lo, hi) in zip(chunk_files, ranges):
+            rem = hi - lo
+            if rem <= 0:
+                continue
+            with open(path, 'rb', buffering=buf_bytes) as src:
+                src.seek(lo)
+                while rem > 0:
+                    chunk = src.read(min(buf_bytes, rem))
+                    if not chunk:
+                        break
+                    dst.write(chunk)
+                    rem -= len(chunk)
+        dst.write(footer)
     return out_file
 
 
@@ -395,7 +409,7 @@ def merge_chunks(datfil, fileroot, chunk_tags, n_orbits,
         kind_parts.append((kind, parts))
     # Merge all binary streams and orbclass concurrently across threads
     # (file I/O + C record walk release the GIL).
-    max_w = min(len(kind_parts) + 1, 6)
+    max_w = min(len(kind_parts) + 1, 2)
     with ThreadPoolExecutor(max_workers=max_w) as ex:
         futs = [
             ex.submit(

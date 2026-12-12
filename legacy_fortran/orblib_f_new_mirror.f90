@@ -2633,6 +2633,8 @@ module quadrantgrid
     real(kind=dp), private, allocatable, dimension(:) :: quad_lth, quad_ltan2th
     real(kind=dp), private, allocatable, dimension(:) :: quad_lph, quad_ltanph
 
+    logical, private :: qgrid_light_only = .false.
+
     public  :: qgrid_stop
     public  :: qgrid_write
     public  :: qgrid_setup_write
@@ -2664,13 +2666,26 @@ contains
         use initial_parameters, only: rLogMin, rLogMax, sigobs_km &
                                       , quad_nr, quad_nth, quad_nph
         !----------------------------------------------------------------------
-        integer(kind=i4b) :: i
+        integer(kind=i4b) :: i, env_st, n_ql
+        character(len=16) :: env_val
         print *, "  ** Octant grid module setup"
 
         print *, "  ** Grid dimension:"
         print *, quad_nr, quad_nth, quad_nph
 
-        allocate (quadrant_light(16, quad_nph, quad_nth, quad_nr))
+        qgrid_light_only = .false.
+        env_val = ""
+        call get_environment_variable("DYNAMITE_QGRID_LIGHT_ONLY", env_val, status=env_st)
+        if (env_st == 0) then
+            select case (trim(adjustl(env_val)))
+            case ("1", "true", "TRUE", "yes", "YES")
+                qgrid_light_only = .true.
+            end select
+        end if
+        n_ql = merge(1_i4b, 16_i4b, qgrid_light_only)
+        if (qgrid_light_only) print *, "  ** Octant grid mode: light-only (size_ql=1)"
+
+        allocate (quadrant_light(n_ql, quad_nph, quad_nth, quad_nr))
         allocate (quad_lr(quad_nr + 1), quad_lr2(quad_nr + 1))
         allocate (quad_lth(quad_nth + 1), quad_ltan2th(quad_nth + 1))
         allocate (quad_lph(quad_nph + 1), quad_ltanph(quad_nph + 1))
@@ -2820,7 +2835,13 @@ contains
                     call hunt(quad_lr2(2:n1), n1 - 1, r2, ir)
                     call hunt(quad_ltan2th(2:n2), n2 - 1, theta, ith)
                     call hunt(quad_ltanph(2:n3), n3 - 1, phi, iph)
-                    if (py /= 0.0_dp) then
+                    if (qgrid_light_only) then
+                        if (py /= 0.0_dp) then
+                            quadrant_light(1, iph+1, ith+1, ir+1) = quadrant_light(1, iph+1, ith+1, ir+1) + 1.0_dp
+                        else
+                            quadrant_light(1, iph+1, ith+1, ir+1) = quadrant_light(1, iph+1, ith+1, ir+1) + 2.0_dp
+                        end if
+                    else if (py /= 0.0_dp) then
                         iy = merge(1, 0, py > 0.0_dp)
                         j = jlut(ix, iy, iz)
                         vx = vel(i, 1)*vsgn(1, j, type)
@@ -2871,11 +2892,16 @@ contains
                         call hunt(quad_lr2(2:n1), n1 - 1, r2, ir)
                         call hunt(quad_ltan2th(2:n2), n2 - 1, theta, ith)
                         call hunt(quad_ltanph(2:n3), n3 - 1, phi, iph)
-                        quadrant_light(1:13, iph + 1, ith + 1, ir + 1) = &
-                            quadrant_light(1:13, iph + 1, ith + 1, ir + 1) + &
-                            (/1.0_dp, x, y, z, vx, vy, vz, vx*vx, vy*vy, vz*vz, vx*vy, vy*vz, vz*vx/)
-                        quadrant_light(14 + store_type, iph + 1, ith + 1, ir + 1) = &
-                            quadrant_light(14 + store_type, iph + 1, ith + 1, ir + 1) + 1
+                        if (qgrid_light_only) then
+                            quadrant_light(1, iph + 1, ith + 1, ir + 1) = &
+                                quadrant_light(1, iph + 1, ith + 1, ir + 1) + 1.0_dp
+                        else
+                            quadrant_light(1:13, iph + 1, ith + 1, ir + 1) = &
+                                quadrant_light(1:13, iph + 1, ith + 1, ir + 1) + &
+                                (/1.0_dp, x, y, z, vx, vy, vz, vx*vx, vy*vy, vz*vz, vx*vy, vy*vz, vz*vx/)
+                            quadrant_light(14 + store_type, iph + 1, ith + 1, ir + 1) = &
+                                quadrant_light(14 + store_type, iph + 1, ith + 1, ir + 1) + 1
+                        end if
                     end if
                 end do
             end do
@@ -2905,20 +2931,22 @@ contains
 
         print *, "  * Writing intrisic moment octant"
 
-        where (quadrant_light(1, :, :, :) /= 0.0_dp)
-            quadrant_light(2, :, :, :) = quadrant_light(2, :, :, :)/quadrant_light(1, :, :, :)
-            quadrant_light(3, :, :, :) = quadrant_light(3, :, :, :)/quadrant_light(1, :, :, :)
-            quadrant_light(4, :, :, :) = quadrant_light(4, :, :, :)/quadrant_light(1, :, :, :)
-            quadrant_light(5, :, :, :) = quadrant_light(5, :, :, :)/quadrant_light(1, :, :, :)
-            quadrant_light(6, :, :, :) = quadrant_light(6, :, :, :)/quadrant_light(1, :, :, :)
-            quadrant_light(7, :, :, :) = quadrant_light(7, :, :, :)/quadrant_light(1, :, :, :)
-            quadrant_light(8, :, :, :) = quadrant_light(8, :, :, :)/quadrant_light(1, :, :, :)
-            quadrant_light(9, :, :, :) = quadrant_light(9, :, :, :)/quadrant_light(1, :, :, :)
-            quadrant_light(10, :, :, :) = quadrant_light(10, :, :, :)/quadrant_light(1, :, :, :)
-            quadrant_light(11, :, :, :) = quadrant_light(11, :, :, :)/quadrant_light(1, :, :, :)
-            quadrant_light(12, :, :, :) = quadrant_light(12, :, :, :)/quadrant_light(1, :, :, :)
-            quadrant_light(13, :, :, :) = quadrant_light(13, :, :, :)/quadrant_light(1, :, :, :)
-        end where
+        if (.not. qgrid_light_only) then
+            where (quadrant_light(1, :, :, :) /= 0.0_dp)
+                quadrant_light(2, :, :, :) = quadrant_light(2, :, :, :)/quadrant_light(1, :, :, :)
+                quadrant_light(3, :, :, :) = quadrant_light(3, :, :, :)/quadrant_light(1, :, :, :)
+                quadrant_light(4, :, :, :) = quadrant_light(4, :, :, :)/quadrant_light(1, :, :, :)
+                quadrant_light(5, :, :, :) = quadrant_light(5, :, :, :)/quadrant_light(1, :, :, :)
+                quadrant_light(6, :, :, :) = quadrant_light(6, :, :, :)/quadrant_light(1, :, :, :)
+                quadrant_light(7, :, :, :) = quadrant_light(7, :, :, :)/quadrant_light(1, :, :, :)
+                quadrant_light(8, :, :, :) = quadrant_light(8, :, :, :)/quadrant_light(1, :, :, :)
+                quadrant_light(9, :, :, :) = quadrant_light(9, :, :, :)/quadrant_light(1, :, :, :)
+                quadrant_light(10, :, :, :) = quadrant_light(10, :, :, :)/quadrant_light(1, :, :, :)
+                quadrant_light(11, :, :, :) = quadrant_light(11, :, :, :)/quadrant_light(1, :, :, :)
+                quadrant_light(12, :, :, :) = quadrant_light(12, :, :, :)/quadrant_light(1, :, :, :)
+                quadrant_light(13, :, :, :) = quadrant_light(13, :, :, :)/quadrant_light(1, :, :, :)
+            end where
+        end if
 
         ! Properly normalize the light
         ! by dividing by the total number of photons
@@ -2926,12 +2954,18 @@ contains
 
         norm = sum(quadrant_light(1, :, :, :))
 
-        where (quadrant_light(1, :, :, :) /= 0.0_dp)
-            quadrant_light(1, :, :, :) = quadrant_light(1, :, :, :)/norm
-            quadrant_light(14, :, :, :) = quadrant_light(14, :, :, :)/norm ! orbtype
-            quadrant_light(15, :, :, :) = quadrant_light(15, :, :, :)/norm ! orbtype
-            quadrant_light(16, :, :, :) = quadrant_light(16, :, :, :)/norm ! orbtype
-        end where
+        if (qgrid_light_only) then
+            where (quadrant_light(1, :, :, :) /= 0.0_dp)
+                quadrant_light(1, :, :, :) = quadrant_light(1, :, :, :)/norm
+            end where
+        else
+            where (quadrant_light(1, :, :, :) /= 0.0_dp)
+                quadrant_light(1, :, :, :) = quadrant_light(1, :, :, :)/norm
+                quadrant_light(14, :, :, :) = quadrant_light(14, :, :, :)/norm ! orbtype
+                quadrant_light(15, :, :, :) = quadrant_light(15, :, :, :)/norm ! orbtype
+                quadrant_light(16, :, :, :) = quadrant_light(16, :, :, :)/norm ! orbtype
+            end where
+        end if
 
         ! write the light quadrant information
         write (unit=hdl) quadrant_light(:, :, :, :)
