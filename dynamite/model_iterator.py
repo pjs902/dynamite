@@ -986,6 +986,24 @@ class SplitModelIterator(ModelInnerIterator):
         return super().run_iteration(split_orblib_weights=True)
 
 
+def _init_weight_worker(n_threads):
+    """Configure MKL + OpenMP thread counts inside a forked NNLS worker."""
+    n = max(1, int(n_threads))
+    os.environ["MKL_NUM_THREADS"] = str(n)
+    os.environ["OMP_NUM_THREADS"] = str(n)
+    try:
+        from threadpoolctl import threadpool_limits
+        threadpool_limits(limits=n, user_api="blas")
+        threadpool_limits(limits=n, user_api="openmp")
+    except Exception:
+        pass
+    try:
+        from dynamite import _fast_orblib
+        _fast_orblib.set_omp_threads(n)
+    except Exception:
+        pass
+
+
 class PooledModelIterator(ModelInnerIterator):
     """Shared chunk worker pool with pipelined, capped weight solving.
 
@@ -1317,6 +1335,8 @@ class PooledModelIterator(ModelInnerIterator):
 
         weight_pool = Pool(
             self.ncpus_weights,
+            initializer=_init_weight_worker,
+            initargs=(mkl_threads,),
             maxtasksperchild=self.ncpus_weights_maxtasksperchild,
         )
         finalize_exec = ThreadPoolExecutor(max_workers=1)

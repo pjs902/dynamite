@@ -1,3 +1,4 @@
+#include <omp.h>
 #include <stdlib.h>
 #include <stdint.h>
 #include <stddef.h>
@@ -370,4 +371,8 @@ void scatter_pm_hist_f32_c(
             }
         }
     }
+}
+
+void set_omp_threads_c(int n) {
+    if (n > 0) omp_set_num_threads(n);
 }

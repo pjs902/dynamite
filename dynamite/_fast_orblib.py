@@ -75,6 +75,9 @@ if os.path.isfile(_SO_PATH):
         ]
         _lib.scatter_pm_hist_f32_c.restype = None
 
+        _lib.set_omp_threads_c.argtypes = [ctypes.c_int]
+        _lib.set_omp_threads_c.restype = None
+
         _LIB = _lib
     except OSError:
         _LIB = None
@@ -264,3 +267,8 @@ def scatter_pm_hist(buf, norb, n_ap_file, kept_slots, kept_local_ap,
         int(nv0), int(nv1), int(na),
     )
     return True
+
+
+def set_omp_threads(n):
+    if _LIB is not None and int(n) > 0:
+        _LIB.set_omp_threads_c(int(n))
