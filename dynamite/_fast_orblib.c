@@ -1,3 +1,4 @@
+#include <string.h>
 #include <omp.h>
 #include <stdlib.h>
 #include <stdint.h>
@@ -375,4 +376,309 @@ void scatter_pm_hist_f32_c(
 
 void set_omp_threads_c(int n) {
     if (n > 0) omp_set_num_threads(n);
+}
+
+/* OpenMP parallel blocked Cholesky triangular solve: L y = b, L^T x = y
+ * L is column-major (Fortran order) lower-triangular (n x n) float64. */
+void potrs_lower_f64_omp(const double *L, int64_t n, double *x) {
+    const int64_t NB = 256;
+    for (int64_t j0 = 0; j0 < n; j0 += NB) {
+        int64_t jb = (j0 + NB < n) ? NB : (n - j0);
+        for (int64_t j = j0; j < j0 + jb; j++) {
+            const double *Lj = L + j * n;
+            double xj = x[j] / Lj[j];
+            x[j] = xj;
+            for (int64_t i = j + 1; i < j0 + jb; i++) {
+                x[i] -= Lj[i] * xj;
+            }
+        }
+        int64_t i_start = j0 + jb;
+        if (i_start < n) {
+            #pragma omp parallel for schedule(static)
+            for (int64_t i0 = i_start; i0 < n; i0 += 1024) {
+                int64_t i1 = (i0 + 1024 < n) ? (i0 + 1024) : n;
+                for (int64_t j = j0; j < j0 + jb; j++) {
+                    double xj = x[j];
+                    const double *Lj = L + j * n;
+                    #pragma omp simd
+                    for (int64_t i = i0; i < i1; i++) {
+                        x[i] -= Lj[i] * xj;
+                    }
+                }
+            }
+        }
+    }
+    for (int64_t j1 = n; j1 > 0; j1 -= NB) {
+        int64_t j0 = (j1 > NB) ? (j1 - NB) : 0;
+        if (j1 < n) {
+            #pragma omp parallel for schedule(static)
+            for (int64_t j = j0; j < j1; j++) {
+                const double *Lj = L + j * n;
+                double s = 0.0;
+                #pragma omp simd reduction(+:s)
+                for (int64_t i = j1; i < n; i++) {
+                    s += Lj[i] * x[i];
+                }
+                x[j] -= s;
+            }
+        }
+        for (int64_t j = j1 - 1; j >= j0; j--) {
+            const double *Lj = L + j * n;
+            double s = 0.0;
+            for (int64_t i = j + 1; i < j1; i++) {
+                s += Lj[i] * x[i];
+            }
+            x[j] = (x[j] - s) / Lj[j];
+        }
+    }
+}
+
+/* OpenMP tiled transpose + float32->float64 + econ-divide + row-nnz count */
+void pack_kin_block_and_nnz_f32_c(
+    const float *src, int64_t n_orbs, int64_t src_stride,
+    int64_t r0, int64_t m, const double *econ,
+    double *out_C, int32_t *row_nnz)
+{
+    double *inv_e = (double *)malloc((size_t)m * sizeof(double));
+    for (int64_t i = 0; i < m; i++) {
+        inv_e[i] = (econ[i] != 0.0) ? (1.0 / econ[i]) : 0.0;
+        row_nnz[i] = 0;
+    }
+    #pragma omp parallel
+    {
+        int32_t *loc = (int32_t *)calloc((size_t)m, sizeof(int32_t));
+        const int64_t OB = 64, IB = 64;
+        #pragma omp for schedule(static)
+        for (int64_t o0 = 0; o0 < n_orbs; o0 += OB) {
+            int64_t o1 = (o0 + OB < n_orbs) ? (o0 + OB) : n_orbs;
+            for (int64_t i0 = 0; i0 < m; i0 += IB) {
+                int64_t i1 = (i0 + IB < m) ? (i0 + IB) : m;
+                for (int64_t o = o0; o < o1; o++) {
+                    const float *srow = src + o * src_stride + r0;
+                    for (int64_t i = i0; i < i1; i++) {
+                        double v = (double)srow[i] * inv_e[i];
+                        out_C[i * n_orbs + o] = v;
+                        if (v != 0.0) loc[i]++;
+                    }
+                }
+            }
+        }
+        #pragma omp critical
+        {
+            for (int64_t i = 0; i < m; i++) row_nnz[i] += loc[i];
+        }
+        free(loc);
+    }
+    free(inv_e);
+}
+
+/* Zero-copy Gustavson CSR/CSC sparse upper-tri Gram directly on selected rows of C-order A */
+void sparse_ata_upper_rows_f64_c(
+    const double *A, int64_t n,
+    const int64_t *rows, int64_t m_sel,
+    double *G)
+{
+    if (m_sel <= 0 || n <= 0) return;
+    int64_t *r_cnt = (int64_t *)calloc((size_t)(m_sel + 1), sizeof(int64_t));
+    #pragma omp parallel for schedule(static)
+    for (int64_t r = 0; r < m_sel; r++) {
+        const double *row = A + rows[r] * n;
+        int64_t c = 0;
+        for (int64_t j = 0; j < n; j++) if (row[j] != 0.0) c++;
+        r_cnt[r + 1] = c;
+    }
+    for (int64_t r = 0; r < m_sel; r++) r_cnt[r + 1] += r_cnt[r];
+    int64_t nnz = r_cnt[m_sel];
+    if (nnz == 0) { free(r_cnt); return; }
+
+    int32_t *csr_idx = (int32_t *)malloc((size_t)nnz * sizeof(int32_t));
+    double  *csr_val = (double  *)malloc((size_t)nnz * sizeof(double));
+    int64_t *c_cnt   = (int64_t *)calloc((size_t)(n + 1), sizeof(int64_t));
+
+    #pragma omp parallel for schedule(static)
+    for (int64_t r = 0; r < m_sel; r++) {
+        const double *row = A + rows[r] * n;
+        int64_t p = r_cnt[r];
+        for (int64_t j = 0; j < n; j++) {
+            double v = row[j];
+            if (v != 0.0) { csr_idx[p] = (int32_t)j; csr_val[p] = v; p++; }
+        }
+    }
+    for (int64_t p = 0; p < nnz; p++) c_cnt[csr_idx[p] + 1]++;
+    for (int64_t j = 0; j < n; j++) c_cnt[j + 1] += c_cnt[j];
+
+    int32_t *csc_row = (int32_t *)malloc((size_t)nnz * sizeof(int32_t));
+    double  *csc_val = (double  *)malloc((size_t)nnz * sizeof(double));
+    int64_t *c_pos   = (int64_t *)malloc((size_t)n * sizeof(int64_t));
+    memcpy(c_pos, c_cnt, (size_t)n * sizeof(int64_t));
+    for (int64_t r = 0; r < m_sel; r++) {
+        for (int64_t p = r_cnt[r]; p < r_cnt[r + 1]; p++) {
+            int32_t j = csr_idx[p];
+            int64_t dst = c_pos[j]++;
+            csc_row[dst] = (int32_t)r;
+            csc_val[dst] = csr_val[p];
+        }
+    }
+    free(c_pos);
+
+    #pragma omp parallel for schedule(dynamic, 32)
+    for (int64_t j = 0; j < n; j++) {
+        int64_t c0 = c_cnt[j], c1 = c_cnt[j + 1];
+        if (c0 == c1) continue;
+        double *G_col = G + j * n;
+        for (int64_t p = c0; p < c1; p++) {
+            int32_t r = csc_row[p];
+            double vrj = csc_val[p];
+            int64_t r0 = r_cnt[r], r1 = r_cnt[r + 1];
+            for (int64_t q = r0; q < r1; q++) {
+                int32_t i = csr_idx[q];
+                if (i > j) break;
+                G_col[i] += vrj * csr_val[q];
+            }
+        }
+    }
+    free(r_cnt); free(csr_idx); free(csr_val);
+    free(c_cnt); free(csc_row); free(csc_val);
+}
+
+void pack_kin_block_and_nnz_f64_c(
+    const double *src, int64_t n_orbs, int64_t src_stride,
+    int64_t r0, int64_t m, const double *econ,
+    double *out_C, int32_t *row_nnz)
+{
+    double *inv_e = (double *)malloc((size_t)m * sizeof(double));
+    for (int64_t i = 0; i < m; i++) {
+        inv_e[i] = (econ[i] != 0.0) ? (1.0 / econ[i]) : 0.0;
+        row_nnz[i] = 0;
+    }
+    #pragma omp parallel
+    {
+        int32_t *loc = (int32_t *)calloc((size_t)m, sizeof(int32_t));
+        const int64_t OB = 64, IB = 64;
+        #pragma omp for schedule(static)
+        for (int64_t o0 = 0; o0 < n_orbs; o0 += OB) {
+            int64_t o1 = (o0 + OB < n_orbs) ? (o0 + OB) : n_orbs;
+            for (int64_t i0 = 0; i0 < m; i0 += IB) {
+                int64_t i1 = (i0 + IB < m) ? (i0 + IB) : m;
+                for (int64_t o = o0; o < o1; o++) {
+                    const double *srow = src + o * src_stride + r0;
+                    for (int64_t i = i0; i < i1; i++) {
+                        double v = srow[i] * inv_e[i];
+                        out_C[i * n_orbs + o] = v;
+                        if (v != 0.0) loc[i]++;
+                    }
+                }
+            }
+        }
+        #pragma omp critical
+        {
+            for (int64_t i = 0; i < m; i++) row_nnz[i] += loc[i];
+        }
+        free(loc);
+    }
+    free(inv_e);
+}
+
+int64_t active_cols_rows_f64_c(
+    const double *A, int64_t n,
+    const int64_t *rows, int64_t m_sel,
+    int64_t *nz_cols_out)
+{
+    uint8_t *active = (uint8_t *)calloc((size_t)n, 1);
+    #pragma omp parallel
+    {
+        uint8_t *loc = (uint8_t *)calloc((size_t)n, 1);
+        #pragma omp for schedule(static)
+        for (int64_t ir = 0; ir < m_sel; ir++) {
+            const double *row = A + rows[ir] * n;
+            for (int64_t j = 0; j < n; j++) {
+                if (row[j] != 0.0) loc[j] = 1;
+            }
+        }
+        #pragma omp critical
+        {
+            for (int64_t j = 0; j < n; j++) active[j] |= loc[j];
+        }
+        free(loc);
+    }
+    int64_t k = 0;
+    for (int64_t j = 0; j < n; j++) if (active[j]) nz_cols_out[k++] = j;
+    free(active);
+    return k;
+}
+
+void gather_rows_cols_c_to_c_f64_c(
+    const double *A, int64_t n,
+    const int64_t *rows, int64_t m_sel,
+    const int64_t *cols, int64_t n_c,
+    double *out_C)
+{
+    #pragma omp parallel for schedule(static)
+    for (int64_t ir = 0; ir < m_sel; ir++) {
+        const double *srow = A + rows[ir] * n;
+        double *drow = out_C + ir * n_c;
+        for (int64_t jc = 0; jc < n_c; jc++) {
+            drow[jc] = srow[cols[jc]];
+        }
+    }
+}
+
+void gather_rows_cols_c_to_c_f32_c(
+    const double *A, int64_t n,
+    const int64_t *rows, int64_t m_sel,
+    const int64_t *cols, int64_t n_c,
+    float *out_C)
+{
+    #pragma omp parallel for schedule(static)
+    for (int64_t ir = 0; ir < m_sel; ir++) {
+        const double *srow = A + rows[ir] * n;
+        float *drow = out_C + ir * n_c;
+        for (int64_t jc = 0; jc < n_c; jc++) {
+            drow[jc] = (float)srow[cols[jc]];
+        }
+    }
+}
+
+void gather_rows_c_f64_c(
+    const double *A, int64_t n,
+    const int64_t *rows, int64_t m_sel,
+    double *out_C)
+{
+    size_t row_bytes = (size_t)n * sizeof(double);
+    #pragma omp parallel for schedule(static)
+    for (int64_t ir = 0; ir < m_sel; ir++) {
+        memcpy(out_C + ir * n, A + rows[ir] * n, row_bytes);
+    }
+}
+
+void gather_rows_cols_c_to_f_f64_c(
+    const double *A, int64_t n,
+    const int64_t *rows, int64_t m_sel,
+    const int64_t *cols, int64_t n_c,
+    double *out_F)
+{
+    #pragma omp parallel for schedule(static)
+    for (int64_t jc = 0; jc < n_c; jc++) {
+        int64_t c = cols[jc];
+        double *dst = out_F + jc * m_sel;
+        for (int64_t ir = 0; ir < m_sel; ir++) {
+            dst[ir] = A[rows[ir] * n + c];
+        }
+    }
+}
+
+void gather_rows_cols_c_to_f_f32_c(
+    const double *A, int64_t n,
+    const int64_t *rows, int64_t m_sel,
+    const int64_t *cols, int64_t n_c,
+    float *out_F)
+{
+    #pragma omp parallel for schedule(static)
+    for (int64_t jc = 0; jc < n_c; jc++) {
+        int64_t c = cols[jc];
+        float *dst = out_F + jc * m_sel;
+        for (int64_t ir = 0; ir < m_sel; ir++) {
+            dst[ir] = (float)A[rows[ir] * n + c];
+        }
+    }
 }

@@ -309,6 +309,49 @@ class GramProfiler:
         return report
 
 
+
+def _feed_kin_chunks(ws, acc, src, econ_kin_i, b_kin_i, row_lo,
+                     prof=None, si=None):
+    """Feed one kinematic set (or aperture group) ``src`` of shape
+    ``(n_orbs, n_set_rows)`` to ``acc`` in ``gram_chunk_rows`` slices."""
+    n_orbs, n_set_rows = src.shape
+    step = ws.gram_chunk_rows or n_set_rows
+    use_c_pack = (
+        _fast_orblib.available()
+        and src.dtype in (np.float32, np.float64)
+        and src.flags["C_CONTIGUOUS"]
+        and getattr(ws, "gram_active_cols", True)
+        and not np.any(econ_kin_i == 0)
+    )
+    pack_fn = (
+        _fast_orblib.pack_kin_block_and_nnz_f32
+        if src.dtype == np.float32
+        else _fast_orblib.pack_kin_block_and_nnz_f64
+    )
+    block_bufs = {}
+    for r0 in range(0, n_set_rows, step):
+        r1 = min(r0 + step, n_set_rows)
+        m = r1 - r0
+        kin_block = block_bufs.get(m)
+        if kin_block is None:
+            kin_block = block_bufs[m] = np.empty(
+                (m, n_orbs), dtype=np.float64,
+                order="C" if use_c_pack else "F",
+            )
+        if use_c_pack:
+            with _maybe_phase(prof, f"set{si}/kin_pack" if si is not None else "kin_pack"):
+                rnnz_b = pack_fn(src, r0, m, econ_kin_i[r0:r1], kin_block)
+            acc.add(kin_block, b_kin_i[r0:r1], row_nnz=rnnz_b)
+        else:
+            with _maybe_phase(prof, f"set{si}/kin_block_astype" if si is not None else "kin_block_astype"):
+                np.copyto(kin_block, src[:, r0:r1].T)
+            with _maybe_phase(prof, f"set{si}/kin_econ_divide" if si is not None else "kin_econ_divide"):
+                ws._econ_divide_block(
+                    kin_block, econ_kin_i[r0:r1], row_offset=row_lo + r0
+                )
+            acc.add(kin_block, b_kin_i[r0:r1])
+    block_bufs.clear()
+
 def _make_gram_profiler():
     """Return a :class:`GramProfiler` if ``DYNAMITE_GRAM_PROFILE`` names an
     output path, else ``None``."""
@@ -403,8 +446,17 @@ class NormalEquationAccumulator:
         self.v = np.zeros(n_orbs, dtype=np.float64)
         self.b_sq_sum = 0.0
         self.b_max = 0.0
+        self._g_sub_buf = None
 
-    def add(self, A_block, b_block):
+    def _get_g_sub(self, k, dtype):
+        need = int(k) * int(k)
+        buf = self._g_sub_buf
+        if buf is None or buf.dtype != dtype or buf.size < need:
+            buf = np.empty(need, dtype=dtype)
+            self._g_sub_buf = buf
+        return buf[:need].reshape((k, k), order="F")
+
+    def add(self, A_block, b_block, row_nnz=None):
         """``A_block``: ``(rows, n_orbs)``, already divided by its own econ
         rows. ``b_block``: ``(rows,)``, likewise."""
         A_block = np.asarray(A_block, dtype=self.dtype)
@@ -454,35 +506,73 @@ class NormalEquationAccumulator:
                     and self.G.flags["F_CONTIGUOUS"]
                     and n_g >= 512
                 )
-                rnnz = _fast_orblib.count_row_nnz(A_g) if use_hybrid else None
+                if use_hybrid:
+                    rnnz = row_nnz if (row_nnz is not None and rows is None and self.cols is None) else _fast_orblib.count_row_nnz(A_g)
+                else:
+                    rnnz = None
                 if rnnz is not None:
                     sp_thresh = min(3500, max(256, n_g // 12)) if A_g.shape[0] >= 512 else 0
                     sp_rows = np.flatnonzero((rnnz > 0) & (rnnz <= sp_thresh)) if sp_thresh > 0 else np.empty(0, dtype=np.intp)
                     dn_rows = np.flatnonzero(rnnz > sp_thresh)
+                    c_fast = A_g.flags["C_CONTIGUOUS"]
                     if sp_rows.size > 0:
-                        _fast_orblib.sparse_ata_upper_f64(A_g[sp_rows, :], self.G)
-                    if dn_rows.size > 0:
-                        A_dn = A_g[dn_rows, :]
-                        nz_c = np.flatnonzero(A_dn.any(axis=0))
-                        if self.syrk_dtype == np.float32:
-                            if nz_c.size > 0:
-                                A_sub = np.asfortranarray(A_dn[:, nz_c], dtype=np.float32)
-                                G_sub = ssyrk(1.0, A_sub, trans=1, lower=0)
-                                _fast_orblib.scatter_add_upper(self.G, G_sub, nz_c)
-                                del A_sub, G_sub
+                        if c_fast:
+                            _fast_orblib.sparse_ata_upper_rows_f64(A_g, sp_rows, self.G)
                         else:
-                            if nz_c.size > 0 and nz_c.size < int(0.60 * n_g):
-                                A_sub = np.asfortranarray(A_dn[:, nz_c], dtype=np.float64)
-                                G_sub = dsyrk(1.0, A_sub, trans=1, lower=0)
-                                _fast_orblib.scatter_add_upper(self.G, G_sub, nz_c)
-                                del A_sub, G_sub
-                            elif nz_c.size > 0:
-                                A_dn_f = np.asfortranarray(A_dn, dtype=np.float64)
-                                self.G = dsyrk(
-                                    1.0, A_dn_f, beta=1.0, c=self.G, trans=1, lower=0,
-                                    overwrite_c=1
-                                )
-                                del A_dn_f
+                            _fast_orblib.sparse_ata_upper_f64(A_g[sp_rows, :], self.G)
+                    if dn_rows.size > 0:
+                        if c_fast:
+                            nz_c = _fast_orblib.active_cols_rows_f64(A_g, dn_rows)
+                            if self.syrk_dtype == np.float32:
+                                if nz_c.size > 0:
+                                    A_sub = _fast_orblib.gather_rows_cols_c_to_c(A_g, dn_rows, nz_c, dtype=np.float32)
+                                    G_sub = self._get_g_sub(nz_c.size, np.float32)
+                                    ssyrk(1.0, A_sub.T, beta=0.0, c=G_sub, trans=0, lower=0, overwrite_c=1)
+                                    _fast_orblib.scatter_add_upper(self.G, G_sub, nz_c)
+                                    del A_sub
+                            else:
+                                if nz_c.size > 0 and nz_c.size < int(0.60 * n_g):
+                                    A_sub = _fast_orblib.gather_rows_cols_c_to_c(A_g, dn_rows, nz_c, dtype=np.float64)
+                                    G_sub = self._get_g_sub(nz_c.size, np.float64)
+                                    dsyrk(1.0, A_sub.T, beta=0.0, c=G_sub, trans=0, lower=0, overwrite_c=1)
+                                    _fast_orblib.scatter_add_upper(self.G, G_sub, nz_c)
+                                    del A_sub
+                                elif nz_c.size > 0:
+                                    if dn_rows.size == A_g.shape[0]:
+                                        self.G = dsyrk(
+                                            1.0, A_g.T, beta=1.0, c=self.G, trans=0, lower=0,
+                                            overwrite_c=1
+                                        )
+                                    else:
+                                        A_dn_c = _fast_orblib.gather_rows_c_f64(A_g, dn_rows)
+                                        self.G = dsyrk(
+                                            1.0, A_dn_c.T, beta=1.0, c=self.G, trans=0, lower=0,
+                                            overwrite_c=1
+                                        )
+                                        del A_dn_c
+                        else:
+                            A_dn = A_g[dn_rows, :]
+                            nz_c = np.flatnonzero(A_dn.any(axis=0))
+                            if self.syrk_dtype == np.float32:
+                                if nz_c.size > 0:
+                                    A_sub = np.asfortranarray(A_dn[:, nz_c], dtype=np.float32)
+                                    G_sub = ssyrk(1.0, A_sub, trans=1, lower=0)
+                                    _fast_orblib.scatter_add_upper(self.G, G_sub, nz_c)
+                                    del A_sub, G_sub
+                            else:
+                                if nz_c.size > 0 and nz_c.size < int(0.60 * n_g):
+                                    A_sub = np.asfortranarray(A_dn[:, nz_c], dtype=np.float64)
+                                    G_sub = self._get_g_sub(nz_c.size, np.float64)
+                                    dsyrk(1.0, A_sub, beta=0.0, c=G_sub, trans=1, lower=0, overwrite_c=1)
+                                    _fast_orblib.scatter_add_upper(self.G, G_sub, nz_c)
+                                    del A_sub
+                                elif nz_c.size > 0:
+                                    A_dn_f = np.asfortranarray(A_dn, dtype=np.float64)
+                                    self.G = dsyrk(
+                                        1.0, A_dn_f, beta=1.0, c=self.G, trans=1, lower=0,
+                                        overwrite_c=1
+                                    )
+                                    del A_dn_f
                 else:
                     if not A_g.flags["F_CONTIGUOUS"]:
                         A_g = np.asfortranarray(A_g, dtype=self.G.dtype)
@@ -550,6 +640,7 @@ class NormalEquationAccumulator:
         # pairs (16 GB at n_orbs=45000, on top of the 16 GB G) just to name
         # the entries. The block transpose copies the same values with a
         # bounded temporary.
+        self._g_sub_buf = None
         n_g = self.G.shape[0]
         for i0 in range(0, n_g, self._MIRROR_BLOCK):
             i1 = min(i0 + self._MIRROR_BLOCK, n_g)
@@ -2333,27 +2424,15 @@ class NNLS(WeightSolver):
                         np.divide(con_kin_i, econ_kin_i, out=b_kin_i,
                                   where=econ_kin_i != 0)
                         src = orb_kins.reshape(n_orbs, -1)  # group-sized
-                        n_set_rows = src.shape[1]
-                        step = self.gram_chunk_rows or n_set_rows
-                        block_bufs = {}
-                        for r0 in range(0, n_set_rows, step):
-                            r1 = min(r0 + step, n_set_rows)
-                            m = r1 - r0
-                            kin_block = block_bufs.get(m)
-                            if kin_block is None:
-                                kin_block = block_bufs[m] = np.empty(
-                                    (m, n_orbs), dtype=np.float64, order="F")
-                            np.copyto(kin_block, src[:, r0:r1].T)
-                            self._econ_divide_block(
-                                kin_block, econ_kin_i[r0:r1],
-                                row_offset=row_lo + r0)
-                            acc.add(kin_block, b_kin_i[r0:r1])
-                        block_bufs.clear()
+                        _feed_kin_chunks(
+                            self, acc, src, econ_kin_i, b_kin_i, row_lo,
+                            prof=prof, si=si,
+                        )
                         # O6 lesson: drop EVERY reference before the next group
                         # read, else the buffer stays resident and the transient
                         # drifts back up.
                         orblib.vel_histograms[si] = None
-                        del orb_kins, src, ghist, prj_block, kin_block
+                        del orb_kins, src, ghist, prj_block
                 idx_row = idx_row + n_ap * n_cons_ap
                 idx_ap_start += n_ap
                 continue
@@ -2417,22 +2496,10 @@ class NNLS(WeightSolver):
                     np.divide(con_kin_i, econ_kin_i, out=b_kin_i,
                               where=econ_kin_i != 0)
                     src = orb_kins.reshape(n_orbs, -1)  # group-sized, small
-                    n_set_rows = src.shape[1]
-                    step = self.gram_chunk_rows or n_set_rows
-                    block_bufs = {}
-                    for r0 in range(0, n_set_rows, step):
-                        r1 = min(r0 + step, n_set_rows)
-                        m = r1 - r0
-                        kin_block = block_bufs.get(m)
-                        if kin_block is None:
-                            kin_block = block_bufs[m] = np.empty(
-                                (m, n_orbs), dtype=np.float64, order="F")
-                        np.copyto(kin_block, src[:, r0:r1].T)
-                        self._econ_divide_block(
-                            kin_block, econ_kin_i[r0:r1],
-                            row_offset=row_lo + r0)
-                        acc.add(kin_block, b_kin_i[r0:r1])
-                    block_bufs.clear()
+                    _feed_kin_chunks(
+                        self, acc, src, econ_kin_i, b_kin_i, row_lo,
+                        prof=prof, si=si,
+                    )
                     del orb_kins, src, ghist
                 idx_row = idx_row + n_ap * n_cons_ap
                 idx_ap_start += n_ap
@@ -2511,42 +2578,10 @@ class NNLS(WeightSolver):
                 orblib, si, orb_kins, self.stream_reads
             )
             src = orb_kins.reshape(n_orbs, -1)  # view: orb_kins is C-contiguous
-            n_set_rows = src.shape[1]
-            step = self.gram_chunk_rows or n_set_rows
-            # Reuse the block buffer instead of allocating one per chunk.
-            # A fresh np.array() per iteration is 2.95 GiB at omega Cen's
-            # hst_pm (8192 x 45000 float64) and the loop runs 91 times.
-            # (An earlier comment blamed this loop for a +127 GiB climb;
-            # profiling showed that jump lands before the first chunk -- it
-            # was the non-contiguous reshape copy, fixed by O6 above. The
-            # reuse stays: it removes 91 large transients for free.)
-            # acc.add only READS the block (dsyrk rank-k update and
-            # A_block.T @ b_block), so one buffer can serve every chunk.
-            #
-            # Keyed by chunk length, NOT one big buffer sliced per chunk: a
-            # row-slice of an F-ordered (step, n_orbs) array is not itself
-            # F-contiguous, and dsyrk(trans=1) would silently copy it back to
-            # column-major - reintroducing exactly the temporary being
-            # removed. Only two lengths ever occur (step, and the short final
-            # chunk), so the cache holds at most two buffers.
-            block_bufs = {}
-            for r0 in range(0, n_set_rows, step):
-                r1 = min(r0 + step, n_set_rows)
-                m = r1 - r0
-                with _maybe_phase(prof, f"set{si}/kin_block_astype"):
-                    kin_block = block_bufs.get(m)
-                    if kin_block is None:
-                        kin_block = block_bufs[m] = np.empty(
-                            (m, n_orbs), dtype=np.float64, order="F"
-                        )
-                    np.copyto(kin_block, src[:, r0:r1].T)
-                with _maybe_phase(prof, f"set{si}/kin_econ_divide"):
-                    self._econ_divide_block(
-                        kin_block, econ_kin_i[r0:r1], row_offset=idx_row + r0
-                    )
-                acc.add(kin_block, b_kin_i[r0:r1])
-            block_bufs.clear()  # not `del kin_block`: the loop may not have run
-            del block_bufs, src, orb_kins
+            _feed_kin_chunks(
+                self, acc, src, econ_kin_i, b_kin_i, idx_row, prof=prof, si=si
+            )
+            del src, orb_kins
 
             idx_row = idx_row_end
             idx_ap_start += n_ap
@@ -5386,6 +5421,9 @@ class AdmmNonNegSolver:
                 x, _ = spotrs(
                     _C, np.asarray(b, dtype=np.float32).reshape(p, 1), lower=1)
                 return np.asarray(x.ravel(), dtype=float)
+        elif _fast_orblib.available() and p >= 2048 and C.flags["F_CONTIGUOUS"]:
+            def _msolve(b, _C=C):
+                return _fast_orblib.potrs_lower_f64(_C, b)
         else:
             def _msolve(b, _C=C):
                 return dpotrs(

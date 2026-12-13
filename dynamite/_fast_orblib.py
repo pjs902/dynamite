@@ -78,6 +78,42 @@ if os.path.isfile(_SO_PATH):
         _lib.set_omp_threads_c.argtypes = [ctypes.c_int]
         _lib.set_omp_threads_c.restype = None
 
+        _lib.potrs_lower_f64_omp.argtypes = [_f64p, ctypes.c_int64, _f64p]
+        _lib.potrs_lower_f64_omp.restype = None
+
+        _lib.pack_kin_block_and_nnz_f32_c.argtypes = [
+            _f32p, ctypes.c_int64, ctypes.c_int64,
+            ctypes.c_int64, ctypes.c_int64, _f64p, _f64p, _i32p,
+        ]
+        _lib.pack_kin_block_and_nnz_f32_c.restype = None
+
+        _lib.pack_kin_block_and_nnz_f64_c.argtypes = [
+            _f64p, ctypes.c_int64, ctypes.c_int64,
+            ctypes.c_int64, ctypes.c_int64, _f64p, _f64p, _i32p,
+        ]
+        _lib.pack_kin_block_and_nnz_f64_c.restype = None
+
+        _lib.sparse_ata_upper_rows_f64_c.argtypes = [_f64p, ctypes.c_int64, _i64p, ctypes.c_int64, _f64p]
+        _lib.sparse_ata_upper_rows_f64_c.restype = None
+
+        _lib.active_cols_rows_f64_c.argtypes = [_f64p, ctypes.c_int64, _i64p, ctypes.c_int64, _i64p]
+        _lib.active_cols_rows_f64_c.restype = ctypes.c_int64
+
+        _lib.gather_rows_cols_c_to_f_f64_c.argtypes = [_f64p, ctypes.c_int64, _i64p, ctypes.c_int64, _i64p, ctypes.c_int64, _f64p]
+        _lib.gather_rows_cols_c_to_f_f64_c.restype = None
+
+        _lib.gather_rows_cols_c_to_f_f32_c.argtypes = [_f64p, ctypes.c_int64, _i64p, ctypes.c_int64, _i64p, ctypes.c_int64, _f32p]
+        _lib.gather_rows_cols_c_to_f_f32_c.restype = None
+
+        _lib.gather_rows_cols_c_to_c_f64_c.argtypes = [_f64p, ctypes.c_int64, _i64p, ctypes.c_int64, _i64p, ctypes.c_int64, _f64p]
+        _lib.gather_rows_cols_c_to_c_f64_c.restype = None
+
+        _lib.gather_rows_cols_c_to_c_f32_c.argtypes = [_f64p, ctypes.c_int64, _i64p, ctypes.c_int64, _i64p, ctypes.c_int64, _f32p]
+        _lib.gather_rows_cols_c_to_c_f32_c.restype = None
+
+        _lib.gather_rows_c_f64_c.argtypes = [_f64p, ctypes.c_int64, _i64p, ctypes.c_int64, _f64p]
+        _lib.gather_rows_c_f64_c.restype = None
+
         _LIB = _lib
     except OSError:
         _LIB = None
@@ -272,3 +308,125 @@ def scatter_pm_hist(buf, norb, n_ap_file, kept_slots, kept_local_ap,
 def set_omp_threads(n):
     if _LIB is not None and int(n) > 0:
         _LIB.set_omp_threads_c(int(n))
+
+
+def potrs_lower_f64(L, b):
+    x = np.array(b, dtype=np.float64, copy=True).ravel()
+    _LIB.potrs_lower_f64_omp(
+        L.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        int(L.shape[0]),
+        x.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+    )
+    return x
+
+
+def pack_kin_block_and_nnz_f32(src, r0, m, econ, out_C):
+    rnnz = np.empty(int(m), dtype=np.int32)
+    e = np.ascontiguousarray(econ, dtype=np.float64)
+    _LIB.pack_kin_block_and_nnz_f32_c(
+        src.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        int(src.shape[0]), int(src.shape[1]),
+        int(r0), int(m),
+        e.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        out_C.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        rnnz.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+    )
+    return rnnz
+
+
+def sparse_ata_upper_rows_f64(A_C, rows, G):
+    r64 = np.ascontiguousarray(rows, dtype=np.int64)
+    _LIB.sparse_ata_upper_rows_f64_c(
+        A_C.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        int(A_C.shape[1]),
+        r64.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+        int(r64.size),
+        G.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+    )
+
+
+def active_cols_rows_f64(A_C, rows):
+    r64 = np.ascontiguousarray(rows, dtype=np.int64)
+    out = np.empty(A_C.shape[1], dtype=np.int64)
+    k = int(_LIB.active_cols_rows_f64_c(
+        A_C.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        int(A_C.shape[1]),
+        r64.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+        int(r64.size),
+        out.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+    ))
+    return out[:k]
+
+
+def gather_rows_cols_c_to_f(A_C, rows, cols, dtype=np.float64):
+    r64 = np.ascontiguousarray(rows, dtype=np.int64)
+    c64 = np.ascontiguousarray(cols, dtype=np.int64)
+    if dtype == np.float32:
+        out = np.empty((r64.size, c64.size), dtype=np.float32, order="F")
+        _LIB.gather_rows_cols_c_to_f_f32_c(
+            A_C.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            int(A_C.shape[1]),
+            r64.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)), int(r64.size),
+            c64.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)), int(c64.size),
+            out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        )
+    else:
+        out = np.empty((r64.size, c64.size), dtype=np.float64, order="F")
+        _LIB.gather_rows_cols_c_to_f_f64_c(
+            A_C.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            int(A_C.shape[1]),
+            r64.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)), int(r64.size),
+            c64.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)), int(c64.size),
+            out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        )
+    return out
+
+
+def pack_kin_block_and_nnz_f64(src, r0, m, econ, out_C):
+    rnnz = np.empty(int(m), dtype=np.int32)
+    e = np.ascontiguousarray(econ, dtype=np.float64)
+    _LIB.pack_kin_block_and_nnz_f64_c(
+        src.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        int(src.shape[0]), int(src.shape[1]),
+        int(r0), int(m),
+        e.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        out_C.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        rnnz.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+    )
+    return rnnz
+
+
+def gather_rows_cols_c_to_c(A_C, rows, cols, dtype=np.float64):
+    r64 = np.ascontiguousarray(rows, dtype=np.int64)
+    c64 = np.ascontiguousarray(cols, dtype=np.int64)
+    if dtype == np.float32:
+        out = np.empty((r64.size, c64.size), dtype=np.float32, order="C")
+        _LIB.gather_rows_cols_c_to_c_f32_c(
+            A_C.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            int(A_C.shape[1]),
+            r64.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)), int(r64.size),
+            c64.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)), int(c64.size),
+            out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        )
+    else:
+        out = np.empty((r64.size, c64.size), dtype=np.float64, order="C")
+        _LIB.gather_rows_cols_c_to_c_f64_c(
+            A_C.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            int(A_C.shape[1]),
+            r64.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)), int(r64.size),
+            c64.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)), int(c64.size),
+            out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        )
+    return out
+
+
+def gather_rows_c_f64(A_C, rows):
+    r64 = np.ascontiguousarray(rows, dtype=np.int64)
+    out = np.empty((r64.size, A_C.shape[1]), dtype=np.float64, order="C")
+    _LIB.gather_rows_c_f64_c(
+        A_C.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        int(A_C.shape[1]),
+        r64.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)), int(r64.size),
+        out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+    )
+    return out

@@ -1,5 +1,6 @@
 import functools
 import hashlib
+import mmap
 import os
 import contextlib
 import pathlib
@@ -2139,6 +2140,10 @@ class LegacyOrbitLibrary(OrbitLibrary):
         # memory-map rather than read: the file is only touched once, and this
         # keeps a large library off the heap (and is marginally faster)
         buf = np.memmap(fname, dtype=np.uint8, mode="r")
+        try:
+            buf._mmap.madvise(mmap.MADV_SEQUENTIAL)
+        except (AttributeError, OSError):
+            pass
         ap_global = np.asarray(ap_global)
         n_ap_file = ap_global.size
         n_pairs = norb * n_ap_file
@@ -2304,6 +2309,10 @@ class LegacyOrbitLibrary(OrbitLibrary):
             pass a subset AS ap_global.
         """
         buf = np.memmap(fname, dtype=np.uint8, mode="r")
+        try:
+            buf._mmap.madvise(mmap.MADV_SEQUENTIAL)
+        except (AttributeError, OSError):
+            pass
         ap_global = np.asarray(ap_global)
         n_ap_file = ap_global.size
         n_pairs = norb * n_ap_file
