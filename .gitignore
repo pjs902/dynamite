@@ -62,3 +62,6 @@ docs/tutorial_notebooks/NGC4550_output/
 !docs/tutorial_notebooks/NGC4550_input/dynamite_input/mge.ecsv
 docs/tutorial_notebooks/NGC4550_input/dynamite_input/*
 docs/tutorial_notebooks/FCC167_output/
+
+# Compiled C acceleration library (rebuilt automatically or via make)
+dynamite/libfast_orblib.so
