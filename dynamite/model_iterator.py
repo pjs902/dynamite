@@ -1,3 +1,4 @@
+import json
 import os
 import time
 import logging
@@ -1187,6 +1188,8 @@ class PooledModelIterator(ModelInnerIterator):
         row_order = list(rows_to_do_orblib) + list(rows_to_do_ml)
         row_to_idx = {r: idx for idx, r in enumerate(row_order)}
 
+        t_iter0 = time.monotonic()
+        row_timings = {}
         model_states = []        # ordered list of dicts for models needing integration
         dir_to_state = {}
         solve_queue = []         # rows ready for NNLS immediately
@@ -1298,6 +1301,11 @@ class PooledModelIterator(ModelInnerIterator):
                 'ig_ready': orblib_chunks.interpolgrid_ready(mod_dir),
                 'failed': False,
                 'finalized': False,
+                'ic_end_s': time.monotonic() - t_iter0,
+                'int_start_s': None,
+                'int_end_s': None,
+                'merge_end_s': None,
+                'chunk_wall_sum_s': 0.0,
             }
             model_states.append(state)
             dir_to_state[mod_dir] = state
@@ -1361,6 +1369,7 @@ class PooledModelIterator(ModelInnerIterator):
                 for ares in list(active_solves):
                     if ares.ready():
                         row = active_solves.pop(ares)
+                        row_timings.setdefault(row, {})['nnls_end_s'] = time.monotonic() - t_iter0
                         try:
                             out = ares.get()
                         except Exception as exc:
@@ -1389,6 +1398,7 @@ class PooledModelIterator(ModelInnerIterator):
                     if fut.done():
                         state = active_finalizes.pop(fut)
                         state['finalized'] = True
+                        state['merge_end_s'] = time.monotonic() - t_iter0
                         try:
                             fut.result()
                             for row in state['rows']:
@@ -1439,6 +1449,7 @@ class PooledModelIterator(ModelInnerIterator):
                                         pass
                     else:
                         state['done_chunks'] += 1
+                        state['chunk_wall_sum_s'] += time.monotonic() - t0
                         # Once any chunk finishes cleanly, unlock remaining
                         # chunks even for potentials that do not write interpolgrid.
                         state['ig_ready'] = True
@@ -1465,6 +1476,7 @@ class PooledModelIterator(ModelInnerIterator):
                         and not state['finalized']
                         and state not in active_finalizes.values()
                     ):
+                        state['int_end_s'] = time.monotonic() - t_iter0
                         fut = finalize_exec.submit(
                             state['orblib'].finalize_chunked_build,
                             state['family_bounds'],
@@ -1494,6 +1506,7 @@ class PooledModelIterator(ModelInnerIterator):
                         self._solve_weights_only, ((idx, row),)
                     )
                     active_solves[ares] = row
+                    row_timings.setdefault(row, {})['nnls_start_s'] = time.monotonic() - t_iter0
 
                 # 6. Launch integration chunks within core budget (model-grouped LPT)
                 used_solves = len(active_solves) * mkl_threads
@@ -1518,6 +1531,8 @@ class PooledModelIterator(ModelInnerIterator):
                             continue
                         chunk = state['pending'].pop(0)
                         proc, log_file = self._spawn_chunk(state, chunk)
+                        if state['int_start_s'] is None:
+                            state['int_start_s'] = time.monotonic() - t_iter0
                         state['running_chunks'] += 1
                         active_chunks[proc] = (
                             state, chunk, log_file, time.monotonic()
@@ -1558,6 +1573,37 @@ class PooledModelIterator(ModelInnerIterator):
                     except Exception as exc:
                         self.logger.warning(f'Deferred compression error: {exc}')
                 compress_exec.shutdown(wait=True)
+
+        # Persist measured per-model timing telemetry for accurate diagnostics
+        try:
+            out_dir = self.config.settings.io_settings['output_directory']
+            it_id = int(self.all_models.table['which_iter'][rows_to_do[0]]) if len(rows_to_do) else 0
+            records = []
+            for row in rows_to_do:
+                st = row_to_state.get(row)
+                rt = row_timings.get(row, {})
+                records.append({
+                    'row': int(row),
+                    'mod_dir': st['mod_dir'] if st is not None else '',
+                    'ic_end_s': st['ic_end_s'] if st is not None else None,
+                    'int_start_s': st['int_start_s'] if st is not None else None,
+                    'int_end_s': st['int_end_s'] if st is not None else None,
+                    'merge_end_s': st['merge_end_s'] if st is not None else None,
+                    'nnls_start_s': rt.get('nnls_start_s'),
+                    'nnls_end_s': rt.get('nnls_end_s'),
+                    'chunk_wall_sum_s': st['chunk_wall_sum_s'] if st is not None else None,
+                    'n_chunks': st['total_chunks'] if st is not None else 0,
+                    'failed': bool(st['failed']) if st is not None else False,
+                })
+            tpath = os.path.join(out_dir, f'pool_timings_iter{it_id}.json')
+            with open(tpath, 'w') as tf:
+                json.dump({
+                    'iteration': it_id,
+                    'total_wall_s': time.monotonic() - t_iter0,
+                    'models': records,
+                }, tf, indent=2)
+        except Exception as exc:
+            self.logger.warning(f'Failed to write pool_timings json: {exc}')
 
         # Phase 3: optional external chi2
         if self.has_chi2_ext:

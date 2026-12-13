@@ -2148,7 +2148,15 @@ class LegacyOrbitLibrary(OrbitLibrary):
         n_ap_file = ap_global.size
         n_pairs = norb * n_ap_file
         try:
-            start, ivmin, nv = self._walk_losvd_records(buf, n_pairs)
+            if _fast_orblib.available() and isinstance(fname, (str, os.PathLike)):
+                hdr_bytes = orblib_chunks.header_length(
+                    buf, orblib_chunks.HEADER_RECORDS["losvd_hist"]
+                )
+                start, ivmin, nv = _fast_orblib.walk_losvd_records_file(
+                    fname, hdr_bytes, n_pairs
+                )
+            else:
+                start, ivmin, nv = self._walk_losvd_records(buf, n_pairs)
         except IndexError:
             # the walk ran off the end of the file. Checking the bound on every
             # one of the millions of pairs would cost more than it is worth, so
@@ -2334,8 +2342,14 @@ class LegacyOrbitLibrary(OrbitLibrary):
             walk = self._pm_walk_load(fname, norb, n_ap_file)
         if walk is None:
             try:
-                start, ivmin0, ivmin1, n0, nv = self._walk_pm_records(
-                    buf, n_pairs)
+                if _fast_orblib.available() and isinstance(fname, (str, os.PathLike)):
+                    start, ivmin0, ivmin1, n0, nv = _fast_orblib.walk_pm_records_file(
+                        fname, n_pairs
+                    )
+                else:
+                    start, ivmin0, ivmin1, n0, nv = self._walk_pm_records(
+                        buf, n_pairs
+                    )
             except IndexError:
                 err_msg = (
                     f"{fname} (model {self.mod_dir}) ended before the expected "

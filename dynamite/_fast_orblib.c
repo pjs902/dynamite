@@ -1,3 +1,7 @@
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/stat.h>
 #include <string.h>
 #include <omp.h>
 #include <stdlib.h>
@@ -681,4 +685,244 @@ void gather_rows_cols_c_to_f_f32_c(
             dst[ir] = (float)A[rows[ir] * n + c];
         }
     }
+}
+
+
+/* Stream-walk 2D proper-motion histogram records via sequential 16 MB read()
+ * syscalls (avoiding GPFS 4 KB mmap page-fault RPC storms while warming the
+ * OS page cache cleanly for subsequent scatter_pm_hist passes).
+ * Returns 0 on success, -1 on I/O or truncation error.
+ */
+int walk_pm_records_fd_c(
+    const char *path, int64_t n_pairs,
+    int64_t *start, int64_t *ivmin0, int64_t *ivmin1,
+    int64_t *n0, int64_t *nv)
+{
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0) { close(fd); return -1; }
+    int64_t nbytes = (int64_t)st.st_size;
+#ifdef POSIX_FADV_SEQUENTIAL
+    posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+#endif
+    const size_t chunk_sz = 16u * 1024u * 1024u;
+    uint8_t *buf = (uint8_t *)malloc(chunk_sz);
+    if (!buf) { close(fd); return -1; }
+
+    int64_t file_pos = 0;
+    size_t  buf_len  = 0;
+    int64_t p_bytes  = 0;
+
+    for (int64_t k = 0; k < n_pairs; k++) {
+        if (p_bytes + 24 > nbytes) { free(buf); close(fd); return -1; }
+        int64_t need = (p_bytes + 28 <= nbytes) ? 28 : 24;
+        if (p_bytes + need > file_pos + (int64_t)buf_len) {
+            if (p_bytes >= file_pos + (int64_t)buf_len) {
+                while (p_bytes >= file_pos + (int64_t)buf_len) {
+                    file_pos += (int64_t)buf_len;
+                    ssize_t r = read(fd, buf, chunk_sz);
+                    if (r <= 0) { free(buf); close(fd); return -1; }
+                    buf_len = (size_t)r;
+                }
+            }
+            if (p_bytes + need > file_pos + (int64_t)buf_len) {
+                size_t keep = (size_t)(file_pos + (int64_t)buf_len - p_bytes);
+                memmove(buf, buf + (p_bytes - file_pos), keep);
+                file_pos = p_bytes;
+                buf_len = keep;
+                while (buf_len < (size_t)need) {
+                    ssize_t r = read(fd, buf + buf_len, chunk_sz - buf_len);
+                    if (r <= 0) { free(buf); close(fd); return -1; }
+                    buf_len += (size_t)r;
+                }
+            }
+        }
+        const int32_t *hdr = (const int32_t *)(buf + (p_bytes - file_pos));
+        int32_t i_min0 = hdr[1];
+        int32_t i_min1 = hdr[2];
+        int32_t i_max0 = hdr[3];
+        int32_t i_max1 = hdr[4];
+        p_bytes += 24;
+        if (i_min0 <= i_max0 && i_min1 <= i_max1) {
+            if (p_bytes + 4 > nbytes) { free(buf); close(fd); return -1; }
+            int32_t nb = hdr[6];
+            if (nb < 0 || p_bytes + 8 + (int64_t)nb > nbytes) { free(buf); close(fd); return -1; }
+            start[k]  = (p_bytes >> 2) + 1;
+            ivmin0[k] = i_min0;
+            ivmin1[k] = i_min1;
+            n0[k]     = (int64_t)(i_max0 - i_min0 + 1);
+            nv[k]     = (int64_t)(nb >> 3);
+            p_bytes  += 8 + (int64_t)nb;
+        } else {
+            start[k]  = 0;
+            ivmin0[k] = 0;
+            ivmin1[k] = 0;
+            n0[k]     = 0;
+            nv[k]     = 0;
+        }
+    }
+    /* Drain any trailing bytes of final payload sequentially so page cache is 100% warm */
+    while (file_pos + (int64_t)buf_len < nbytes) {
+        file_pos += (int64_t)buf_len;
+        ssize_t r = read(fd, buf, chunk_sz);
+        if (r <= 0) break;
+        buf_len = (size_t)r;
+    }
+    free(buf);
+    close(fd);
+    return 0;
+}
+
+/* Stream-walk 1D LOSVD histogram records via sequential 16 MB read() syscalls. */
+int walk_losvd_records_fd_c(
+    const char *path, int64_t header_bytes, int64_t n_pairs,
+    int64_t *start, int64_t *ivmin, int64_t *nv)
+{
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0) { close(fd); return -1; }
+    int64_t nbytes = (int64_t)st.st_size;
+    if (header_bytes < 0 || header_bytes > nbytes) { close(fd); return -1; }
+#ifdef POSIX_FADV_SEQUENTIAL
+    posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+#endif
+    const size_t chunk_sz = 16u * 1024u * 1024u;
+    uint8_t *buf = (uint8_t *)malloc(chunk_sz);
+    if (!buf) { close(fd); return -1; }
+
+    int64_t file_pos = 0;
+    size_t  buf_len  = 0;
+    int64_t p_bytes  = header_bytes;
+
+    for (int64_t k = 0; k < n_pairs; k++) {
+        if (p_bytes + 16 > nbytes) { free(buf); close(fd); return -1; }
+        int64_t need = (p_bytes + 20 <= nbytes) ? 20 : 16;
+        if (p_bytes + need > file_pos + (int64_t)buf_len) {
+            if (p_bytes >= file_pos + (int64_t)buf_len) {
+                while (p_bytes >= file_pos + (int64_t)buf_len) {
+                    file_pos += (int64_t)buf_len;
+                    ssize_t r = read(fd, buf, chunk_sz);
+                    if (r <= 0) { free(buf); close(fd); return -1; }
+                    buf_len = (size_t)r;
+                }
+            }
+            if (p_bytes + need > file_pos + (int64_t)buf_len) {
+                size_t keep = (size_t)(file_pos + (int64_t)buf_len - p_bytes);
+                memmove(buf, buf + (p_bytes - file_pos), keep);
+                file_pos = p_bytes;
+                buf_len = keep;
+                while (buf_len < (size_t)need) {
+                    ssize_t r = read(fd, buf + buf_len, chunk_sz - buf_len);
+                    if (r <= 0) { free(buf); close(fd); return -1; }
+                    buf_len += (size_t)r;
+                }
+            }
+        }
+        const int32_t *hdr = (const int32_t *)(buf + (p_bytes - file_pos));
+        int32_t i_min = hdr[1];
+        int32_t i_max = hdr[2];
+        p_bytes += 16;
+        if (i_min <= i_max) {
+            if (p_bytes + 4 > nbytes) { free(buf); close(fd); return -1; }
+            int32_t nb = hdr[4];
+            if (nb < 0 || p_bytes + 8 + (int64_t)nb > nbytes) { free(buf); close(fd); return -1; }
+            start[k] = (p_bytes >> 2) + 1;
+            ivmin[k] = i_min;
+            nv[k]    = (int64_t)(nb >> 3);
+            p_bytes += 8 + (int64_t)nb;
+        } else {
+            start[k] = 0;
+            ivmin[k] = 0;
+            nv[k]    = 0;
+        }
+    }
+    while (file_pos + (int64_t)buf_len < nbytes) {
+        file_pos += (int64_t)buf_len;
+        ssize_t r = read(fd, buf, chunk_sz);
+        if (r <= 0) break;
+        buf_len = (size_t)r;
+    }
+    free(buf);
+    close(fd);
+    return 0;
+}
+
+/* Sequential 16 MB streaming read + OpenMP unpack of (orbtypes, density_3D)
+ * from an uncompressed orblib_qgrid.dat file. Eliminates multi-threaded cold
+ * mmap page-fault storms on GPFS.
+ */
+int read_qgrid_density_fd_c(
+    const char *path, int64_t header_bytes,
+    int64_t norb, int64_t n_dith3, int64_t n_cells, int64_t size_ql,
+    int64_t *orbtypes_out, double *density_out)
+{
+    int64_t rec1_bytes = 28;
+    int64_t rec2_payload = 4 * n_dith3;
+    int64_t rec2_bytes = 8 + rec2_payload;
+    int64_t rec3_payload = 8 * n_cells * size_ql;
+    int64_t rec3_bytes = 8 + rec3_payload;
+    int64_t stride = rec1_bytes + rec2_bytes + rec3_bytes;
+
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0) { close(fd); return -1; }
+    if (header_bytes + norb * stride > (int64_t)st.st_size) { close(fd); return -1; }
+#ifdef POSIX_FADV_SEQUENTIAL
+    posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+#endif
+    if (lseek(fd, (off_t)header_bytes, SEEK_SET) != (off_t)header_bytes) { close(fd); return -1; }
+
+    int64_t target_bytes = 16LL * 1024LL * 1024LL;
+    int64_t batch_orbs = target_bytes / stride;
+    if (batch_orbs < 1) batch_orbs = 1;
+    if (batch_orbs > norb) batch_orbs = norb;
+    size_t buf_sz = (size_t)(batch_orbs * stride);
+    uint8_t *buf = (uint8_t *)malloc(buf_sz);
+    if (!buf) { close(fd); return -1; }
+
+    int err = 0;
+    for (int64_t j0 = 0; j0 < norb && !err; j0 += batch_orbs) {
+        int64_t cnt = (norb - j0 < batch_orbs) ? (norb - j0) : batch_orbs;
+        size_t want = (size_t)(cnt * stride);
+        size_t got = 0;
+        while (got < want) {
+            ssize_t r = read(fd, buf + got, want - got);
+            if (r <= 0) { err = 1; break; }
+            got += (size_t)r;
+        }
+        if (err) break;
+
+        #pragma omp parallel for schedule(static) reduction(|:err)
+        for (int64_t b = 0; b < cnt; b++) {
+            int64_t j = j0 + b;
+            int64_t base = b * stride;
+            int32_t m1 = *(const int32_t *)(buf + base);
+            int32_t m2 = *(const int32_t *)(buf + base + rec1_bytes);
+            int32_t m3 = *(const int32_t *)(buf + base + rec1_bytes + rec2_bytes);
+            if (m1 != 20 || m2 != (int32_t)rec2_payload || m3 != (int32_t)rec3_payload) {
+                err = 1;
+                continue;
+            }
+            const int32_t *ot = (const int32_t *)(buf + base + rec1_bytes + 4);
+            int64_t *ot_dst = orbtypes_out + j * n_dith3;
+            for (int64_t d = 0; d < n_dith3; d++) {
+                ot_dst[d] = (int64_t)ot[d];
+            }
+            const double *ql = (const double *)(buf + base + rec1_bytes + rec2_bytes + 4);
+            double *d_dst = density_out + j * n_cells;
+            if (size_ql == 1) {
+                memcpy(d_dst, ql, (size_t)n_cells * sizeof(double));
+            } else {
+                for (int64_t c = 0; c < n_cells; c++) {
+                    d_dst[c] = ql[c * size_ql];
+                }
+            }
+        }
+    }
+    free(buf);
+    close(fd);
+    return err ? -1 : 0;
 }

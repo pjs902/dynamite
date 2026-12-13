@@ -15,7 +15,7 @@ module dmpotent
     public:: dm_potent
 
     ! calculate accel ax,ay,ax at (x,y,z)
-    public:: dm_accel, dm_accel_nobh, bh_accel
+    public:: dm_accel, dm_accel_nobh, bh_accel, bh_and_dm_accel
 
     ! setup the constants for the potential
     public:: dm_setup
@@ -795,5 +795,82 @@ contains
         vy = vy + y*t
         vz = vz + z*t
     end subroutine bh_accel
+
+
+    subroutine bh_and_dm_accel(x, y, z, r2, vx, vy, vz)
+        ! Add exact analytic Plummer BH + dark matter halo + sBH accelerations
+        ! onto (vx, vy, vz) without calling tp_accel. Matches dm_accel identically.
+        use initial_parameters
+        real(kind=dp), intent(in) :: x, y, z, r2
+        real(kind=dp), intent(inout) :: vx, vy, vz
+        real(kind=dp) :: d, t, t1, t2, t3, t4, acceleration_r
+        real(kind=dp) :: ibeta_v2, xi, dnorm, zh_betai
+
+        ! 1. Exact Plummer black hole (softening softl_km unchanged)
+        if (xmbh > 0.0_dp) then
+            d = r2 + softl_km*softl_km
+            t = -grav_const_km*xmbh/(d*sqrt(d))
+            vx = vx + x*t
+            vy = vy + y*t
+            vz = vz + z*t
+        end if
+
+        if (r2 <= 0.0_dp) return
+
+        ! 2. Exact analytic dark matter halo (no grid approximation or cusp smoothing)
+        select case (dm_profile_type)
+        case (0)
+            ! no dark matter halo
+        case (1)   ! NFW dark matter halo
+            d = sqrt(r2)
+            dnorm = d / rc
+            t1 = -4.0_dp*pi_d*grav_const_km*rhoc*rc**3 / r2
+            if (dnorm >= 1.0_dp) then
+                t2 = log(1.0_dp + dnorm)
+            else
+                t2 = 2.0_dp*atanh(dnorm / (2.0_dp + dnorm))
+            end if
+            t3 = dnorm / (1.0_dp + dnorm)
+            t = (t1 * (t2 - t3)) / d
+            vx = vx + x*t
+            vy = vy + y*t
+            vz = vz + z*t
+        case (2)   ! Hernquist
+            d = sqrt(r2)
+            acceleration_r = -2.0_dp*pi_d*grav_const_km*rhoc*rc / (1.0_dp + d/rc)**2
+            t = acceleration_r / d
+            vx = vx + x*t
+            vy = vy + y*t
+            vz = vz + z*t
+        case (3)   ! cored logarithmic
+            t = dmparam(1) / (dmparam(2) + x*x + y*y/dmparam(3) + z*z/dmparam(4))
+            vx = vx - t*x
+            vy = vy - t*(y/dmparam(3))
+            vz = vz - t*(z/dmparam(4))
+        case (5)   ! gNFW
+            d = sqrt(r2)
+            dnorm = d / rc
+            xi = dnorm / (1.0_dp + dnorm)
+            ibeta_v2 = zh_betai(3.0_dp - gamma_var, 0.0_dp, xi)
+            acceleration_r = 4.0_dp*pi_d*grav_const_km*rhoc*rc / dnorm
+            t1 = xi**(2.0_dp - gamma_var)/(1.0_dp - xi)/rc/dnorm/(1.0_dp + dnorm)**2
+            t2 = xi**(1.0_dp - gamma_var)/rc/(1.0_dp + dnorm)**2
+            t3 = ibeta_v2*rc / r2
+            t4 = acceleration_r*(t1 - t2 - t3)
+            vx = vx + x*t4
+            vy = vy + y*t4
+            vz = vz + z*t4
+        end select
+
+        ! 3. Exact analytic sBH component if present
+        if (sbh_present) then
+            d = sqrt(r2)
+            acceleration_r = -grav_const_km*sbh_menc(d) / r2
+            t = acceleration_r / d
+            vx = vx + x*t
+            vy = vy + y*t
+            vz = vz + z*t
+        end if
+    end subroutine bh_and_dm_accel
 
 end module dmpotent

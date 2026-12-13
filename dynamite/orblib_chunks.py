@@ -595,7 +595,7 @@ def chunk_costs(bounds, n_orbits, weights=None, nE=None):
     return costs
 
 
-def _check_interpolgrid_file(path, magic, rec2_total):
+def _check_interpolgrid_file(path, magic, rec2_total, ghost_pad=0):
     try:
         sz = os.path.getsize(path)
         if sz < 24 + rec2_total + 8:
@@ -607,7 +607,7 @@ def _check_interpolgrid_file(path, magic, rec2_total):
             if (r1_len != 16 or r1_end != 16 or hdr_magic != magic
                     or d1 <= 0 or d2 <= 0 or d3 <= 0):
                 return False
-            rec3_bytes = 3 * d1 * d2 * d3 * 8
+            rec3_bytes = 3 * (d1 + ghost_pad) * (d2 + ghost_pad) * (d3 + ghost_pad) * 8
             expected_sz = 24 + rec2_total + 8 + rec3_bytes
             if sz != expected_sz:
                 return False
@@ -619,16 +619,16 @@ def _check_interpolgrid_file(path, magic, rec2_total):
 
 
 def interpolgrid_ready(mod_dir):
-    """Return True iff ``<mod_dir>/interpolgrid_v2`` or ``<mod_dir>/interpolgrid``
+    """Return True iff ``<mod_dir>/interpolgrid_v3`` or ``<mod_dir>/interpolgrid``
     is complete on disk.
 
     Checks exact byte size and trailing Fortran record marker for both:
-      - v2 cubic format (``interpolgrid_v2``): magic 314, rec2 = 68 B (4+7*8+8),
-        rec3 = ``3 * nrad * ntheta * nphi * 8`` B
+      - v3 C2 tricubic B-spline format (``interpolgrid_v3``): magic 315,
+        rec2 = 68 B (4+7*8+8), rec3 = ``3 * (nrad+2)*(ntheta+2)*(nphi+2)*8`` B
       - legacy format (``interpolgrid``): magic 3, rec2 = 60 B (4+6*8+8),
         rec3 = ``3 * nphi * ntheta * nrad * 8`` B
     """
     return (
-        _check_interpolgrid_file(os.path.join(mod_dir, 'interpolgrid_v2'), 314, 68)
-        or _check_interpolgrid_file(os.path.join(mod_dir, 'interpolgrid'), 3, 60)
+        _check_interpolgrid_file(os.path.join(mod_dir, 'interpolgrid_v3'), 315, 68, ghost_pad=2)
+        or _check_interpolgrid_file(os.path.join(mod_dir, 'interpolgrid'), 3, 60, ghost_pad=0)
     )

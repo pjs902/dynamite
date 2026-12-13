@@ -48,6 +48,25 @@ if os.path.isfile(_SO_PATH):
         ]
         _lib.read_qgrid_density_c.restype = ctypes.c_int
 
+        _lib.walk_pm_records_fd_c.argtypes = [
+            ctypes.c_char_p, ctypes.c_int64,
+            _i64p, _i64p, _i64p, _i64p, _i64p,
+        ]
+        _lib.walk_pm_records_fd_c.restype = ctypes.c_int
+
+        _lib.walk_losvd_records_fd_c.argtypes = [
+            ctypes.c_char_p, ctypes.c_int64, ctypes.c_int64,
+            _i64p, _i64p, _i64p,
+        ]
+        _lib.walk_losvd_records_fd_c.restype = ctypes.c_int
+
+        _lib.read_qgrid_density_fd_c.argtypes = [
+            ctypes.c_char_p, ctypes.c_int64,
+            ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,
+            _i64p, _f64p,
+        ]
+        _lib.read_qgrid_density_fd_c.restype = ctypes.c_int
+
         _i32p = ctypes.POINTER(ctypes.c_int32)
         _lib.count_row_nnz_f64_colmajor.argtypes = [_f64p, ctypes.c_int64, ctypes.c_int64, _i32p]
         _lib.count_row_nnz_f64_colmajor.restype = None
@@ -121,6 +140,52 @@ if os.path.isfile(_SO_PATH):
 
 def available():
     return _LIB is not None
+
+
+def walk_pm_records_file(fname, n_pairs):
+    """Stream-walk 2D PM histogram records directly from a file path via 16 MB
+    sequential read() syscalls (avoids GPFS 4 KB mmap page-fault storms while
+    warming the OS page cache for subsequent scatter_pm_hist passes)."""
+    if _LIB is None:
+        return None
+    start = np.empty(n_pairs, dtype=np.int64)
+    ivmin0 = np.empty(n_pairs, dtype=np.int64)
+    ivmin1 = np.empty(n_pairs, dtype=np.int64)
+    n0 = np.empty(n_pairs, dtype=np.int64)
+    nv = np.empty(n_pairs, dtype=np.int64)
+    rc = _LIB.walk_pm_records_fd_c(
+        os.fsencode(fname),
+        int(n_pairs),
+        start.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+        ivmin0.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+        ivmin1.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+        n0.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+        nv.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+    )
+    if rc != 0:
+        raise IndexError("truncated pm_hist file")
+    return start, ivmin0, ivmin1, n0, nv
+
+
+def walk_losvd_records_file(fname, header_bytes, n_pairs):
+    """Stream-walk 1D LOSVD histogram records directly from a file path via 16 MB
+    sequential read() syscalls."""
+    if _LIB is None:
+        return None
+    start = np.empty(n_pairs, dtype=np.int64)
+    ivmin = np.empty(n_pairs, dtype=np.int64)
+    nv = np.empty(n_pairs, dtype=np.int64)
+    rc = _LIB.walk_losvd_records_fd_c(
+        os.fsencode(fname),
+        int(header_bytes),
+        int(n_pairs),
+        start.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+        ivmin.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+        nv.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+    )
+    if rc != 0:
+        raise IndexError("truncated losvd_hist file")
+    return start, ivmin, nv
 
 
 def walk_pm_records(buf, n_pairs):
@@ -215,17 +280,15 @@ def scatter_add_upper(G, sub, idx):
 
 
 def read_qgrid_density(fname, header_bytes, norb, n_dith3, grid_shape, size_ql):
-    """OpenMP-parallel extraction of (orbtypes, density_3D) from uncompressed qgrid.dat.
-    Returns (orbtypes, density_3D) or None if C lib unavailable or framing differs."""
+    """Sequential 16 MB streamed read + OpenMP unpack of (orbtypes, density_3D)
+    from uncompressed qgrid.dat. Avoids cold GPFS mmap page-fault storms."""
     if _LIB is None:
         return None
-    buf = np.memmap(fname, dtype=np.uint8, mode="r")
     n_cells = int(np.prod(grid_shape))
     orbtypes = np.empty((norb, n_dith3), dtype=np.int64)
     density = np.empty((norb,) + tuple(grid_shape), dtype=np.float64)
-    rc = _LIB.read_qgrid_density_c(
-        buf.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
-        int(buf.nbytes),
+    rc = _LIB.read_qgrid_density_fd_c(
+        os.fsencode(fname),
         int(header_bytes),
         int(norb),
         int(n_dith3),
@@ -234,7 +297,6 @@ def read_qgrid_density(fname, header_bytes, norb, n_dith3, grid_shape, size_ql):
         orbtypes.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
         density.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
     )
-    del buf
     if rc != 0:
         return None
     return orbtypes, density
