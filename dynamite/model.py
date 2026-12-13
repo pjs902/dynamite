@@ -317,17 +317,17 @@ class AllModels(object):
             orblib_directory += '/'
         d = orblib_directory + 'datfil/'
         orblib_files_ok = True
+        def _has(stem):
+            return os.path.isfile(d + stem + '.bz2') or os.path.isfile(d + stem)
+
         # files that always need to be there...
-        check = os.path.isfile(d + 'orblib.dat.bz2') \
-                and os.path.isfile(d + 'orblibbox.dat.bz2')
+        check = _has('orblib.dat') and _has('orblibbox.dat')
         if not check:
-            check = os.path.isfile(d + 'orblib_qgrid.dat.bz2') \
-                    and os.path.isfile(d + 'orblibbox_qgrid.dat.bz2')
+            check = _has('orblib_qgrid.dat') and _has('orblibbox_qgrid.dat')
             orblib_files_ok = orblib_files_ok and check
             # check for 'regular' losvd kinematics
             if self.has_losvd_kins:
-                check = os.path.isfile(d + 'orblib_losvd_hist.dat.bz2') \
-                        and os.path.isfile(d + 'orblibbox_losvd_hist.dat.bz2')
+                check = _has('orblib_losvd_hist.dat') and _has('orblibbox_losvd_hist.dat')
                 orblib_files_ok = orblib_files_ok and check
         # additional files from orblib integration
         extra_files = ['orblib.dat_orbclass.out', 'orblibbox.dat_orbclass.out']
@@ -341,13 +341,11 @@ class AllModels(object):
         orblib_files_ok = orblib_files_ok and check
         # files that need to be there if populations with own apertures exist
         if self.has_pops:
-            check = os.path.isfile(d + 'orblib_pops.dat.bz2') \
-                    and os.path.isfile(d + 'orblibbox_pops.dat.bz2')
+            check = _has('orblib_pops.dat') and _has('orblibbox_pops.dat')
             orblib_files_ok = orblib_files_ok and check
         # files that need to be there if proper motion data exist
         if self.has_pms:
-            check = os.path.isfile(d + 'orblib_pm_hist.dat.bz2') \
-                    and os.path.isfile(d + 'orblibbox_pm_hist.dat.bz2')
+            check = _has('orblib_pm_hist.dat') and _has('orblibbox_pm_hist.dat')
             orblib_files_ok = orblib_files_ok and check
         # set the indicator files in the orblib directory
         ind_files = [pathlib.Path(d + f_name + '_done')
