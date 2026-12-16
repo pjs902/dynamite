@@ -1775,6 +1775,14 @@ class NNLS(WeightSolver):
         self.intrinsic_small_shell_rel_err = float(
             self.settings.get("intrinsic_small_shell_rel_err", 0.02)
         )
+        raw_sh_err = self.settings.get("intrinsic_shell_rel_err", None)
+        self.intrinsic_shell_rel_err = (
+            float(raw_sh_err) if raw_sh_err is not None else None
+        )
+        if self.intrinsic_shell_rel_err is not None and self.intrinsic_shell_rel_err <= 0.0:
+            raise ValueError(
+                f"intrinsic_shell_rel_err must be > 0, got {self.intrinsic_shell_rel_err}"
+            )
         # Optional per-dataset chi2 weights {kins.name: weight_float} (scales obs_kins_err by 1/sqrt(w))
         raw_dw = self.settings.get("dataset_weights", None)
         self.dataset_weights = (
@@ -1996,10 +2004,15 @@ class NNLS(WeightSolver):
         self._intr_k0 = k0
 
         shell_obs = im_obs.sum(axis=(1, 2))
+        base_sh_err = (
+            self.intrinsic_shell_rel_err
+            if getattr(self, "intrinsic_shell_rel_err", None) is not None
+            else self.intrinsic_mass_error
+        )
         rel_sh = np.where(
             shell_obs < self.intrinsic_small_shell_thresh,
             self.intrinsic_small_shell_rel_err,
-            self.intrinsic_mass_error,
+            base_sh_err,
         )
         sig_sh = np.maximum(np.abs(rel_sh * shell_obs), 1.0e-16)
 

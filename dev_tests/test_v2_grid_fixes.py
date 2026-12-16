@@ -296,3 +296,35 @@ def test_fix3b_dataset_weights_exact_scaling():
     # Blockwise Gram must match materialized weighted A4 identically
     assert np.allclose(gp4.G, A4[1:].T @ A4[1:], rtol=1e-12, atol=1e-12)
     assert np.allclose(gp4.v, A4[1:].T @ b4[1:], rtol=1e-12, atol=1e-12)
+
+
+def test_fast_orblib_available_and_shell_rel_err():
+    import dynamite._fast_orblib as fo
+    assert fo.available(), "libfast_orblib.so must be compiled and loadable in dynamite-v2"
+    # Verify intrinsic_shell_rel_err tightens explicit 40-shell uncertainties only
+    from types import SimpleNamespace
+    import numpy as np
+    from dynamite.weight_solvers import NNLS
+
+    n_r, n_th, n_ph = 40, 8, 8
+    im = np.full((n_r, n_th, n_ph), 1e-4, dtype=np.float64)
+    dummy = SimpleNamespace(
+        intrinsic_mass_mode="shell_plus_outer_polar",
+        intrinsic_mass_error=0.01,
+        intrinsic_shell_rel_err=0.004,
+        intrinsic_core_r_arcsec=15.0,
+        intrinsic_polar_floor_rel=0.02,
+        intrinsic_small_shell_thresh=1e-6,
+        intrinsic_small_shell_rel_err=0.02,
+        intrinsic_masses=im,
+        config=SimpleNamespace(
+            settings=SimpleNamespace(
+                orblib_settings={
+                    "quad_nr": n_r, "quad_nth": n_th, "quad_nph": n_ph,
+                    "logrmin": -0.5, "logrmax": 3.7,
+                }
+            )
+        ),
+    )
+    obs, err = NNLS._build_intrinsic_mass_obs_and_err(dummy)
+    assert np.allclose(err[:n_r], 0.004 * obs[:n_r]), "Shell rows must use intrinsic_shell_rel_err"
