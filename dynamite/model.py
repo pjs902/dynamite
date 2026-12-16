@@ -528,7 +528,9 @@ class AllModels(object):
 
         """
         for idx, row in enumerate(self.table[self.config.parspace.par_names]):
-            if np.allclose(tuple(parset), tuple(row)):
+            # exact match: np.allclose's default rtol 1e-5 resolved a 1e-6-perturbed row to its source row's
+            # orblib (noise replicas, 2026-12-06), so the intrinsic masses went to the wrong directory
+            if np.allclose(tuple(parset), tuple(row), rtol=1e-12, atol=0.0):
                 mod = self.get_model_from_row(idx)
                 break
         else:
@@ -1231,7 +1233,7 @@ class Model(object):
                               'Cannot set model directory.')
             raise
         for idx, parset in enumerate(all_models[self.config.parspace.par_names]):
-            if np.allclose(tuple(parset),tuple(self.parset)):
+            if np.allclose(tuple(parset), tuple(self.parset), rtol=1e-12, atol=0.0):
                 dir_string = all_models['directory'][idx]
                 if dir_string == 'None': # yes, really...
                     text = f'Something went wrong reading the model # {idx} ' \
