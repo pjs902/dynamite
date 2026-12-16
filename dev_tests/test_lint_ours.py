@@ -61,6 +61,7 @@ CLEAN: tuple[str, ...] = (
     "dev_tests/test_orblib_io_speedups.py",
     "dev_tests/test_orblib_ml_reuse.py",
     "dev_tests/test_pooled_chunking.py",
+    "dev_tests/test_psf_rng_chunk_invariance.py",
     "dev_tests/test_relative_pm.py",
     "dev_tests/test_start_grid.py",
     "dynamite/_array_types.py",

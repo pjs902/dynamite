@@ -103,46 +103,19 @@ contains
 
     !++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
     subroutine random_gauss(t)
-        use, intrinsic :: iso_fortran_env, only: int64
         real(kind=dp), dimension(:, :), intent(out) :: t
         !----------------------------------------------------------------------
-        integer(kind=i4b), parameter :: POOL_N = 65536
-        integer(kind=int64), parameter :: POOL_MASK = 65535_int64
-        real(kind=dp), save :: gpool(0:POOL_N-1)
-        integer(kind=int64), save :: s0 = 0_int64, s1 = 0_int64, s2 = 0_int64, s3 = 0_int64
-        logical, save :: pool_ready = .false.
-        integer(kind=i4b) :: k, n, i1, i2
-        integer(kind=int64) :: r1, r2, tmp
-        real(kind=dp) :: pair(2), ran1
+        integer(kind=i4b)                              :: k
 
-        if (.not. pool_ready) then
-            ! Fill 65,536-entry exact N(0,1) pool once using exact Box-Muller (gaussdev)
-            do k = 0, POOL_N - 2, 2
-                call gaussdev(pair)
-                gpool(k)     = pair(1)
-                gpool(k + 1) = pair(2)
-            end do
-            ! Seed xoshiro256+ deterministically from ran1
-            s0 = int(ran1(1) * 2147483647.0_dp, int64) * 6364136223846793005_int64 + 1442695040888963407_int64
-            s1 = int(ran1(1) * 2147483647.0_dp, int64) * 6364136223846793005_int64 + 1_int64
-            s2 = int(ran1(1) * 2147483647.0_dp, int64) * 6364136223846793005_int64 + 3_int64
-            s3 = int(ran1(1) * 2147483647.0_dp, int64) * 6364136223846793005_int64 + 5_int64
-            if (ior(ior(s0, s1), ior(s2, s3)) == 0_int64) s0 = 123456789_int64
-            pool_ready = .true.
-        end if
-
-        n = size(t, 1)
-        do k = 1, n
-            r1 = s0 + s3
-            tmp = shiftl(s1, 17)
-            s2 = ieor(s2, s0); s3 = ieor(s3, s1); s1 = ieor(s1, s2); s0 = ieor(s0, s3)
-            s2 = ieor(s2, tmp)
-            s3 = ior(shiftl(s3, 45), shiftr(s3, 19))
-            i1 = int(iand(shiftr(r1, 16), POOL_MASK), i4b)
-            i2 = int(iand(shiftr(r1, 32), POOL_MASK), i4b)
-            t(k, 1) = gpool(i1)
-            t(k, 2) = gpool(i2)
+        ! Draw from ran1 directly, as legacy does: integrator_integrate
+        ! re-seeds ran1 from the global orbit index at the start of every
+        ! orbit, so these deviates depend only on the orbit, never on how the
+        ! library is split into chunks. (A per-process pool/state here made
+        ! PSF>0 libraries depend on the chunk layout.)
+        do k = 1, size(t, 1)
+            call gaussdev(t(k, :))
         end do
+
     end subroutine random_gauss
 
 end module random_gauss_generator
