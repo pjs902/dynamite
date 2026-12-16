@@ -215,6 +215,24 @@ def _apply_diagonal_ridge(P, lam, scale=None):
     return lam * scale
 
 
+def _apply_uniform_w_ridge(P, col_norm, mu, cap=10.0):
+    """True Vasiliev (2013) Eq. 7 uniform-in-w ridge: ``mu * sum(w_j^2)``.
+
+    In column-normalised x-space (``x_j = c_j * w_j / b_max``), adding
+    ``mu * sum(w_j^2)`` to ``||A w - b||^2`` adds ``mu / c_j^2`` to ``P_jj``
+    (capped at ``cap`` for zero/tiny-norm columns). Returns the 1D shift
+    vector (or ``0.0`` if ``mu <= 0``) so ``AdmmNonNegSolver.gram_quadratic_form``
+    recovers the exact unregularised chi2 without double-counting.
+    """
+    if mu <= 0.0:
+        return 0.0
+    p = P.shape[0]
+    cn = np.asarray(col_norm, dtype=np.float64)
+    shift = np.minimum(float(mu) / (cn * cn), float(cap))
+    P.flat[:: p + 1] += shift
+    return shift
+
+
 class GramProfiler:
     """Opt-in per-phase wall/RSS profiler for the blockwise Gram build.
 
@@ -1727,8 +1745,46 @@ class NNLS(WeightSolver):
         # (unconverged cap) to 459. Default 0.0: no ridge, behaviour identical
         # to before this setting existed.
         self.ridge_lambda = float(self.settings.get("ridge_lambda", 0.0))
-        # absolute per-diagonal shift the last _apply_diagonal_ridge added
+        # ridge_mode: 'column_scaled' (legacy P += ridge_lambda*mean(diag(P)))
+        # or 'uniform_w' (true Vasiliev Eq. 7: P_jj += min(ridge_mu/c_j^2, cap)).
+        self.ridge_mode = str(self.settings.get("ridge_mode", "column_scaled"))
+        if self.ridge_mode not in ("column_scaled", "uniform_w"):
+            raise ValueError(f"Unknown ridge_mode: {self.ridge_mode!r}")
+        self.ridge_mu = float(self.settings.get("ridge_mu", 0.0))
+        self.ridge_mu_cap = float(self.settings.get("ridge_mu_cap", 10.0))
+        # absolute per-diagonal shift (scalar or 1D array) added to diag(P)
         self._ridge_shift = 0.0
+        # intrinsic_mass_mode: 'legacy' (16k raw cells) or 'shell_plus_outer_polar'
+        # (n_r exact radial-shell sums + outer r > core_r angular cells with shell-relative polar floor).
+        self.intrinsic_mass_mode = str(
+            self.settings.get("intrinsic_mass_mode", "legacy")
+        )
+        if self.intrinsic_mass_mode not in ("legacy", "shell_plus_outer_polar"):
+            raise ValueError(
+                f"Unknown intrinsic_mass_mode: {self.intrinsic_mass_mode!r}"
+            )
+        self.intrinsic_core_r_arcsec = float(
+            self.settings.get("intrinsic_core_r_arcsec", 15.0)
+        )
+        self.intrinsic_polar_floor_rel = float(
+            self.settings.get("intrinsic_polar_floor_rel", 0.02)
+        )
+        self.intrinsic_small_shell_thresh = float(
+            self.settings.get("intrinsic_small_shell_thresh", 1.0e-6)
+        )
+        self.intrinsic_small_shell_rel_err = float(
+            self.settings.get("intrinsic_small_shell_rel_err", 0.02)
+        )
+        # Optional per-dataset chi2 weights {kins.name: weight_float} (scales obs_kins_err by 1/sqrt(w))
+        raw_dw = self.settings.get("dataset_weights", None)
+        self.dataset_weights = (
+            {str(k): float(v) for k, v in raw_dw.items()} if raw_dw else {}
+        )
+        for k_dw, v_dw in self.dataset_weights.items():
+            if v_dw <= 0.0:
+                raise ValueError(f"dataset_weights[{k_dw!r}] must be > 0, got {v_dw}")
+        # Convergence metadata captured on the latest ADMM solve (written into orbit_weights.ecsv meta)
+        self._last_admm_meta = {}
         self.admm_max_iters = int(self.settings.get("admm_max_iters", 4000))
         self.admm_tol = float(self.settings.get("admm_tol", 1e-11))
         # admm_free_p (gram_blockwise only): destroy P inside the solver by
@@ -1873,13 +1929,110 @@ class NNLS(WeightSolver):
         # total mass constraint
         self.total_mass = np.sum(self.intrinsic_masses)
         self.total_mass_error = max(abs(1.0 - self.total_mass), 1e-8)
-        # enumerate the mass constriants
-        n_intrinsic = np.prod(self.intrinsic_masses.shape)
+        # enumerate the mass constraints
+        con_intr, econ_intr = NNLS._build_intrinsic_mass_obs_and_err(self)
+        self._intr_con = con_intr
+        self._intr_econ = econ_intr
+        n_intrinsic = int(con_intr.size)
         n_apertures = len(self.projected_masses)
         self.n_intrinsic = n_intrinsic
         self.n_apertures = n_apertures
         # mass constraints = total mass (1) + intrinsic mass + aperture mass
         self.n_mass_constraints = 1 + n_intrinsic + n_apertures
+
+    def _intrinsic_shell_edges_arcsec(self, n_r):
+        """Exact radial shell boundaries matching ``mges.py:1050-1055``."""
+        oset = self.config.settings.orblib_settings
+        rlogmin = float(oset["logrmin"])
+        rlogmax = float(oset["logrmax"])
+        edges = np.zeros(n_r + 1, dtype=np.float64)
+        for i in range(1, n_r):
+            edges[i] = 10.0 ** (
+                rlogmin + (rlogmax - rlogmin + np.log10(0.5)) * i / n_r
+            )
+        edges[n_r] = 10.0 ** (rlogmax + 2.0)
+        return edges
+
+    def _build_intrinsic_mass_obs_and_err(self):
+        """Build observed intrinsic-mass target vector and uncertainty vector.
+
+        In ``legacy`` mode, returns the flat ``n_r * n_th * n_ph`` cell vector.
+        In ``shell_plus_outer_polar`` mode, returns:
+          1. ``n_r`` explicit radial-shell mass sums (1% err, 2% where M_shell < thresh)
+          2. ``(n_r - k0) * n_th * n_ph`` outer (r_out > core_r) angular cells with
+             shell-relative polar floor ``sqrt((rel*m_i)^2 + (floor_rel*M_sh/N_ang)^2)``.
+        """
+        mode = getattr(self, "intrinsic_mass_mode", "legacy")
+        if mode != "shell_plus_outer_polar":
+            obs_f = np.ravel(self.intrinsic_masses).astype(np.float64)
+            err_f = np.abs(obs_f * self.intrinsic_mass_error)
+            err_f[err_f <= 0.0] = 1.0e-16
+            self._intr_dims = None
+            self._intr_k0 = 0
+            return obs_f, err_f
+
+        oset = self.config.settings.orblib_settings
+        n_r = int(oset["quad_nr"])
+        n_th = int(oset["quad_nth"])
+        n_ph = int(oset["quad_nph"])
+        if n_r * n_th * n_ph != int(self.intrinsic_masses.size):
+            raise ValueError(
+                f"intrinsic_masses size {self.intrinsic_masses.size} != "
+                f"quad_nr*quad_nth*quad_nph ({n_r}*{n_th}*{n_ph})"
+            )
+        # NOTE: mges.py:436 reshapes Fortran-flattened (n_ph, n_th, n_r) into
+        # shape (n_ph, n_th, n_r) in C-order even though flat memory order is
+        # C-order (n_r, n_th, n_ph) matching orblib.intrinsic_masses.
+        im_obs = (
+            np.asarray(self.intrinsic_masses, dtype=np.float64)
+            .ravel()
+            .reshape(n_r, n_th, n_ph)
+        )
+        n_ang = n_th * n_ph
+        edges = NNLS._intrinsic_shell_edges_arcsec(self, n_r)
+        k0 = int(np.searchsorted(edges[1:], self.intrinsic_core_r_arcsec, side="right"))
+        k0 = max(0, min(k0, n_r))
+        self._intr_dims = (n_r, n_th, n_ph)
+        self._intr_k0 = k0
+
+        shell_obs = im_obs.sum(axis=(1, 2))
+        rel_sh = np.where(
+            shell_obs < self.intrinsic_small_shell_thresh,
+            self.intrinsic_small_shell_rel_err,
+            self.intrinsic_mass_error,
+        )
+        sig_sh = np.maximum(np.abs(rel_sh * shell_obs), 1.0e-16)
+
+        if k0 < n_r:
+            obs_out = im_obs[k0:].reshape(-1)
+            sh_floor = np.repeat(
+                self.intrinsic_polar_floor_rel * shell_obs[k0:] / n_ang, n_ang
+            )
+            sig_out = np.sqrt(
+                (self.intrinsic_mass_error * obs_out) ** 2 + sh_floor ** 2
+            )
+            sig_out = np.maximum(sig_out, 1.0e-16)
+            return np.concatenate([shell_obs, obs_out]), np.concatenate([sig_sh, sig_out])
+        return shell_obs, sig_sh
+
+    def _build_intrinsic_mass_orb_block(self, orblib):
+        """Build unscaled ``(n_intrinsic, n_orbs)`` float64 orbit intrinsic-mass block."""
+        n_orbs = orblib.n_orbs
+        mode = getattr(self, "intrinsic_mass_mode", "legacy")
+        if mode != "shell_plus_outer_polar":
+            return np.reshape(orblib.intrinsic_masses, (n_orbs, -1)).T.astype(
+                np.float64, copy=True
+            )
+        n_r, n_th, n_ph = self._intr_dims
+        k0 = self._intr_k0
+        im_orb = np.asarray(orblib.intrinsic_masses, dtype=np.float64).reshape(
+            n_orbs, n_r, n_th, n_ph
+        )
+        shell_orb = im_orb.sum(axis=(2, 3)).T  # (n_r, n_orbs)
+        if k0 < n_r:
+            orb_out = im_orb[:, k0:, :, :].reshape(n_orbs, -1).T
+            return np.ascontiguousarray(np.vstack([shell_orb, orb_out]), dtype=np.float64)
+        return np.ascontiguousarray(shell_orb, dtype=np.float64)
 
     def construct_nnls_matrix_and_rhs(self, orblib):
         """construct nnls matrix_and rhs
@@ -1944,14 +2097,10 @@ class NNLS(WeightSolver):
         orbmat[0, :] = 1.0
         # intrinsic mass
         idx = slice(1, 1 + self.n_intrinsic)
-        con[idx] = np.ravel(self.intrinsic_masses)
-        error = self.intrinsic_masses * self.intrinsic_mass_error
-        error = np.abs(np.ravel(error))
-        error[np.where(error <= 0.0)] = 1.0e-16
-        econ[idx] = np.abs(np.ravel(error))
-        orb_int_masses = orblib.intrinsic_masses
-        orb_int_masses = np.reshape(orb_int_masses, (orblib.n_orbs, -1))
-        orbmat[idx, :] = orb_int_masses.T
+        con_intr, econ_intr = NNLS._build_intrinsic_mass_obs_and_err(self)
+        con[idx] = con_intr
+        econ[idx] = econ_intr
+        orbmat[idx, :] = NNLS._build_intrinsic_mass_orb_block(self, orblib)
         # projected mass
         idx = slice(1 + self.n_intrinsic, 1 + self.n_intrinsic + self.n_apertures)
         con[idx] = self.projected_masses
@@ -2066,11 +2215,10 @@ class NNLS(WeightSolver):
         econ[0] = self.total_mass_error
         # intrinsic mass -> X rows 1..n_intrinsic
         idx = slice(1, 1 + self.n_intrinsic)
-        con[idx] = np.ravel(self.intrinsic_masses)
-        error = np.abs(np.ravel(self.intrinsic_masses * self.intrinsic_mass_error))
-        error[np.where(error <= 0.0)] = 1.0e-16
-        econ[idx] = error
-        X[idx, :] = np.reshape(orblib.intrinsic_masses, (n_orbs, -1)).T
+        con_intr, econ_intr = NNLS._build_intrinsic_mass_obs_and_err(self)
+        con[idx] = con_intr
+        econ[idx] = econ_intr
+        X[idx, :] = NNLS._build_intrinsic_mass_orb_block(self, orblib)
         # projected mass: the constraint vector is known up front, the matrix
         # rows are filled per set inside the loop below (each set owns a
         # contiguous aperture range, so this is the same content the old
@@ -2284,10 +2432,9 @@ class NNLS(WeightSolver):
         con[0] = self.total_mass
         econ[0] = self.total_mass_error
         idx = slice(1, 1 + self.n_intrinsic)
-        con[idx] = np.ravel(self.intrinsic_masses)
-        error = np.abs(np.ravel(self.intrinsic_masses * self.intrinsic_mass_error))
-        error[error <= 0.0] = 1.0e-16
-        econ[idx] = error
+        con_intr, econ_intr = NNLS._build_intrinsic_mass_obs_and_err(self)
+        con[idx] = con_intr
+        econ[idx] = econ_intr
         idx_prj = slice(1 + self.n_intrinsic, 1 + self.n_intrinsic + self.n_apertures)
         con[idx_prj] = self.projected_masses
         econ[idx_prj] = np.abs(self.projected_masses * self.projected_mass_error)
@@ -2319,9 +2466,7 @@ class NNLS(WeightSolver):
         econ_intrinsic = econ[idx]
         acc.tag = "intrinsic/"
         with _maybe_phase(prof, "intrinsic/block_astype"):
-            orb_int = np.reshape(orblib.intrinsic_masses, (n_orbs, -1)).T.astype(
-                np.float64, copy=True
-            )  # (n_intrinsic, n_orbs)
+            orb_int = NNLS._build_intrinsic_mass_orb_block(self, orblib)
         with _maybe_phase(prof, "intrinsic/econ_divide"):
             self._econ_divide_block(orb_int, econ_intrinsic, row_offset=1)
         A_mass[0 : self.n_intrinsic, :] = orb_int
@@ -2330,15 +2475,23 @@ class NNLS(WeightSolver):
         np.divide(
             con_intrinsic, econ_intrinsic, out=b_intrinsic, where=econ_intrinsic != 0
         )
-        int_shape = getattr(orblib.intrinsic_masses, "shape", ())
-        if len(int_shape) >= 2 and int_shape[1] > 1 and self.n_intrinsic % int_shape[1] == 0:
-            n_r = int_shape[1]
-            shell_rows = self.n_intrinsic // n_r
-            for ir in range(n_r):
-                r0 = ir * shell_rows
-                acc.add(orb_int[r0 : r0 + shell_rows, :], b_intrinsic[r0 : r0 + shell_rows])
+        if getattr(self, "intrinsic_mass_mode", "legacy") == "shell_plus_outer_polar":
+            n_r, n_th, n_ph = self._intr_dims
+            n_ang = n_th * n_ph
+            acc.add(orb_int[0:n_r, :], b_intrinsic[0:n_r])
+            for r0 in range(n_r, self.n_intrinsic, n_ang):
+                r1 = min(r0 + n_ang, self.n_intrinsic)
+                acc.add(orb_int[r0:r1, :], b_intrinsic[r0:r1])
         else:
-            acc.add(orb_int, b_intrinsic)
+            int_shape = getattr(orblib.intrinsic_masses, "shape", ())
+            if len(int_shape) >= 2 and int_shape[1] > 1 and self.n_intrinsic % int_shape[1] == 0:
+                n_r = int_shape[1]
+                shell_rows = self.n_intrinsic // n_r
+                for ir in range(n_r):
+                    r0 = ir * shell_rows
+                    acc.add(orb_int[r0 : r0 + shell_rows, :], b_intrinsic[r0 : r0 + shell_rows])
+            else:
+                acc.add(orb_int, b_intrinsic)
         del orb_int
 
         # projected masses + kinematics, per set (projected masses share the
@@ -2699,6 +2852,11 @@ class NNLS(WeightSolver):
         elif getattr(kins, "statistic", "diag") == "laplace":
             obs_kins, obs_kins_err, orb_kins = self._laplace_pm_block(
                 kins, obs_kins, orb_kins, prj_mass_i, ap0)
+        dw_map = getattr(self, "dataset_weights", None)
+        if dw_map:
+            ds_w = float(dw_map.get(getattr(kins, "name", ""), 1.0))
+            if ds_w != 1.0:
+                obs_kins_err = obs_kins_err / np.sqrt(ds_w)
         return np.ravel(obs_kins), np.ravel(obs_kins_err), orb_kins
 
     def _laplace_pm_block(self, kins, obs, orb, prj_mass_i, ap0):
@@ -4717,12 +4875,23 @@ class NNLS(WeightSolver):
                     # Vasiliev Eq. 7 diagonal ridge on the normalised P (no-op at
                     # ridge_lambda=0). chi2 is still reported on the UNREGULARISED
                     # problem - the raw-G quadratic form below never sees it.
-                    self._ridge_shift = _apply_diagonal_ridge(P, self.ridge_lambda)
-                    if self._ridge_shift > 0:
-                        self.logger.info(
-                            f"ridge: lambda={self.ridge_lambda:g}, absolute shift "
-                            f"{self._ridge_shift:.6e} added to diag(P)"
+                    if getattr(self, "ridge_mode", "column_scaled") == "uniform_w":
+                        self._ridge_shift = _apply_uniform_w_ridge(
+                            P, col_norm, self.ridge_mu, cap=self.ridge_mu_cap
                         )
+                        if np.ndim(self._ridge_shift) > 0:
+                            self.logger.info(
+                                f"ridge (uniform_w): mu={self.ridge_mu:g}, "
+                                f"med={float(np.median(self._ridge_shift)):.3e}, "
+                                f"max={float(np.max(self._ridge_shift)):.3e}"
+                            )
+                    else:
+                        self._ridge_shift = _apply_diagonal_ridge(P, self.ridge_lambda)
+                        if self._ridge_shift > 0:
+                            self.logger.info(
+                                f"ridge: lambda={self.ridge_lambda:g}, absolute shift "
+                                f"{self._ridge_shift:.6e} added to diag(P)"
+                            )
                     # w = x * b_max / col_norm, so the mass constraint
                     # sum(w) = total_mass becomes (b_max/col_norm) . x = total_mass
                     self.logger.info(
@@ -4795,12 +4964,23 @@ class NNLS(WeightSolver):
                         P = np.dot(A_normalized.T, A_normalized)
                         q = -1.0 * np.dot(A_normalized.T, b_normalized)
                     # same ridge as the cvxopt branch above; no-op at 0.0
-                    self._ridge_shift = _apply_diagonal_ridge(P, self.ridge_lambda)
-                    if self._ridge_shift > 0:
-                        self.logger.info(
-                            f"ridge: lambda={self.ridge_lambda:g}, absolute shift "
-                            f"{self._ridge_shift:.6e} added to diag(P)"
+                    if getattr(self, "ridge_mode", "column_scaled") == "uniform_w":
+                        self._ridge_shift = _apply_uniform_w_ridge(
+                            P, col_norm, self.ridge_mu, cap=self.ridge_mu_cap
                         )
+                        if np.ndim(self._ridge_shift) > 0:
+                            self.logger.info(
+                                f"ridge (uniform_w): mu={self.ridge_mu:g}, "
+                                f"med={float(np.median(self._ridge_shift)):.3e}, "
+                                f"max={float(np.max(self._ridge_shift)):.3e}"
+                            )
+                    else:
+                        self._ridge_shift = _apply_diagonal_ridge(P, self.ridge_lambda)
+                        if self._ridge_shift > 0:
+                            self.logger.info(
+                                f"ridge: lambda={self.ridge_lambda:g}, absolute shift "
+                                f"{self._ridge_shift:.6e} added to diag(P)"
+                            )
                     rho_str = (f"{self.admm_rho:.6e}" if self.admm_rho
                                is not None else "default(trace/p)")
                     self.logger.info(
@@ -4835,6 +5015,20 @@ class NNLS(WeightSolver):
                         del gram_problem, P
                     x_normalized = solver.beta
                     weights = x_normalized * b_max / col_norm
+                    self._last_admm_meta = {
+                        "admm_status": str(solver.status),
+                        "admm_success": bool(solver.success),
+                        "admm_iterations": int(solver.iterations),
+                        "admm_rho": float(solver.rho),
+                        "admm_r_pri": float(solver.r_pri),
+                        "admm_r_dual": float(solver.r_dual),
+                        "admm_elapsed_s": float(solver.elapsed),
+                        "ridge_mode": str(getattr(self, "ridge_mode", "column_scaled")),
+                        "ridge_mu": float(getattr(self, "ridge_mu", 0.0)),
+                        "intrinsic_mass_mode": str(
+                            getattr(self, "intrinsic_mass_mode", "legacy")
+                        ),
+                    }
                     self.logger.info(
                         f"ADMM QP: status={solver.status}, "
                         f"{solver.iterations} iterations, rho={solver.rho:.6e}, "
@@ -4949,6 +5143,10 @@ class NNLS(WeightSolver):
                     "chi2_kin": chi2_kin,
                     "chi2_kinmap": chi2_kinmap,
                 }
+                if getattr(self, "_last_admm_meta", None):
+                    results.meta.update(self._last_admm_meta)
+                if getattr(self, "dataset_weights", None):
+                    results.meta["dataset_weights"] = dict(self.dataset_weights)
                 results.write(self.weight_file, format="ascii.ecsv", overwrite=True)
                 self.logger.info("NNLS problem solved and chi2 calculated.")
             else:
@@ -5533,9 +5731,17 @@ class AdmmNonNegSolver:
         """
         C = np.asarray(self.chol_factor, dtype=float)  # no-op at f64;
         # an f32 factor is upcast here (transient) so the form stays exact
-        Lt_w = dtrmv(C, np.asarray(w, dtype=float).ravel(), lower=1, trans=1)
-        shift = self.rho + float(extra_shift)
-        return float(Lt_w @ Lt_w - shift * float(w @ w))
+        w_arr = np.asarray(w, dtype=float).ravel()
+        Lt_w = dtrmv(C, w_arr, lower=1, trans=1)
+        if np.ndim(extra_shift) == 0:
+            shift = self.rho + float(extra_shift)
+            return float(Lt_w @ Lt_w - shift * float(w_arr @ w_arr))
+        extra_vec = np.asarray(extra_shift, dtype=float).ravel()
+        return float(
+            Lt_w @ Lt_w
+            - self.rho * float(w_arr @ w_arr)
+            - float(np.dot(extra_vec, w_arr * w_arr))
+        )
 
 
 # end
