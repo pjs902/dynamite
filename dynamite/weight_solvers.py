@@ -56,7 +56,7 @@ from dynamite import kinematics as dyn_kin
 from collections.abc import Callable
 from typing import Any
 from numpy.typing import DTypeLike
-from dynamite._array_types import Float, Int
+from dynamite._array_types import Float
 
 
 class AdelieProblem(NamedTuple):
