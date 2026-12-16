@@ -290,7 +290,7 @@ class Configuration(object):
                     elif isinstance(c, physys.Chi2Ext):
                         keys_ok.extend(['ext_module', 'ext_class',
                                        'ext_class_args', 'ext_chi2'])
-                    if isinstance(c, physys.StellarBlackHolesMGE):
+                    if isinstance(c, (physys.StellarBlackHolesMGE, physys.MassSegregationMGE)):
                         keys_ok.append('mge_pot')
                     if any(k not in keys_ok for k in data_comp):
                         text = f'Component {c.name} has unknown config ' \
@@ -1112,10 +1112,11 @@ class Configuration(object):
         # raises if there is more than one of either kind
         has_halo = self.system.get_halo_component() is not None
         has_sbh = self.system.get_sbh_component() is not None
+        has_seg = self.system.get_seg_component() is not None
 
         # base = one Plummer + one VisibleComponent, plus the optional
-        # halo, sBH and Chi2Ext components
-        n_expected = 2 + int(has_halo) + int(has_sbh)
+        # halo, sBH, MassSegregationMGE and Chi2Ext components
+        n_expected = 2 + int(has_halo) + int(has_sbh) + int(has_seg)
         if self.system.get_unique_ext_chi2_component() is not None:
             n_expected += 1
         if len(self.system.cmp_list) != n_expected:

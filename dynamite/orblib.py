@@ -751,11 +751,23 @@ class LegacyOrbitLibrary(OrbitLibrary):
         text += f"{settngs['quad_nph']}\n"
         text += f"{dm_specs}\n"
         text += f"{dm_par_vals}\n"
+        seg_pot = None
+        get_seg = getattr(self.system, "get_seg_component", None)
+        seg = get_seg() if callable(get_seg) else None
+        if isinstance(seg, physys.MassSegregationMGE):
+            # Already in luminosity-equivalent units [Lsun/pc^2]; Fortran multiplies by ml
+            seg_pot = seg.scaled_mge(self.parset)
         sbh_pot = None
         if isinstance(sbh, physys.StellarBlackHolesMGE):
             # physical Msun/pc^2 -> the ml-scaled potential MGE's units
             sbh_pot = sbh.scaled_mge(self.parset)
             sbh_pot.data['I'] = sbh_pot.data['I'] / self.parset['ml']
+        import copy as _copy
+        bulge_pot = _copy.deepcopy(stars.mge_pot) if (seg_pot is not None or sbh_pot is not None) else stars.mge_pot
+        if seg_pot is not None:
+            bulge_pot = bulge_pot + seg_pot
+        if sbh_pot is not None:
+            bulge_pot = bulge_pot + sbh_pot
         if self.system.is_bar_disk_system():
             len_disk_lum = len(stars.disk_lum.data)
             header_string_lum = (
@@ -768,11 +780,10 @@ class LegacyOrbitLibrary(OrbitLibrary):
             text += f"{self.parset['omega']}\n"
             # the Fortran (iniparam_f.f90) reads the first ngaus_bulge rows
             # as the bulge/stars and the NEXT ngaus_disk rows as the disk,
-            # so any sBH Gaussians must be folded in BEFORE the disk block:
-            # the on-disk row order has to stay [stars, sbh, disk].
+            # so any seg/sBH Gaussians must be folded in BEFORE the disk block:
+            # the on-disk row order has to stay [stars, seg, sbh, disk].
             len_disk_pot = len(stars.disk_pot.data)
-            mge_pot = stars.mge_pot + stars.disk_pot if sbh_pot is None \
-                else stars.mge_pot + sbh_pot + stars.disk_pot
+            mge_pot = bulge_pot + stars.disk_pot
             len_mge_pot = len(mge_pot.data)
             header_string_pot = (
                 f"{len_mge_pot} 1 {len_mge_pot - len_disk_pot} "
@@ -781,20 +792,25 @@ class LegacyOrbitLibrary(OrbitLibrary):
             mge_lum = stars.mge_lum + stars.disk_lum
         else:
             header_string_lum = str(len_mge_lum)
-            mge_pot = stars.mge_pot if sbh_pot is None \
-                else stars.mge_pot + sbh_pot
+            mge_pot = bulge_pot
             header_string_pot = str(len(mge_pot.data))
             mge_lum = stars.mge_lum
         text += f"{self.system.H * 1e-6}"
 
-        # parameters_pot.in
+        # parameters_pot.in (preserve exact pre-seg byte format when seg_pot is None;
+        # use 6-decimal I when seg_pot is active so faint outer Gaussians stay exact)
+        pot_fmt = (
+            ["%14.6f", "%10.5f", "%10.5f", "%10.2f"]
+            if seg_pot is not None
+            else ["%10.2f", "%10.5f", "%10.5f", "%10.2f"]
+        )
         np.savetxt(
             path + "parameters_pot.in",
             mge_pot.data,
             header=header_string_pot,
             footer=text,
             comments="",
-            fmt=["%10.2f", "%10.5f", "%10.5f", "%10.2f"],
+            fmt=pot_fmt,
         )
         if sbh_block:
             with open(path + "parameters_pot.in", "a") as f_sbh:

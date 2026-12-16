@@ -298,6 +298,27 @@ class System(object):
         dark_non_plum_cmp = [c for c in dark_cmp if not isinstance(c, Plummer)]
         return dark_non_plum_cmp
 
+    def get_seg_component(self):
+        """Get the stellar mass-segregation excess MGE component, if any
+
+        Returns
+        -------
+        MassSegregationMGE or None
+
+        Raises
+        ------
+        ValueError : if more than one MassSegregationMGE component is present
+
+        """
+        seg = [c for c in self.cmp_list
+               if isinstance(c, MassSegregationMGE)]
+        if len(seg) > 1:
+            text = (f'System can have at most one MassSegregationMGE '
+                    f'component, not {len(seg)}')
+            self.logger.error(text)
+            raise ValueError(text)
+        return seg[0] if seg else None
+
     def get_sbh_component(self):
         """Get the stellar-black-hole component, if any
 
@@ -2147,6 +2168,60 @@ class StellarBlackHolesMGE(DarkComponent):
         scaled = copy.deepcopy(self.mge_pot)
         scaled.data["I"] = scaled.data["I"] * ms / rs**2
         scaled.data["sigma"] = scaled.data["sigma"] * rs
+        return scaled
+
+
+class MassSegregationMGE(Component):
+    """Spherical non-BH stellar mass-segregation excess MGE (Option B)
+
+    Adds a strictly positive, spherical (q = 0.9999) radial excess MGE to
+    ``parameters_pot.in`` ONLY (never to ``parameters_lum.in``), scaled by
+    ``ml * alpha`` where ``ml`` is the stellar mass-to-light ratio and
+    ``alpha`` (>= 0, default 1.0) is the dimensionless segregation amplitude.
+
+    Setting ``alpha = 0`` returns ``None`` from ``scaled_mge`` and recovers
+    exact constant M/L byte-for-byte. Inheriting from ``Component`` (not
+    ``DarkComponent``) keeps it distinct from dark-matter halos and sBH
+    components, while preserving ``stars.qobs`` and the triaxial shape domain.
+
+    Parameters
+    ----------
+    mge_pot : a ``dyn.mges.MGE`` object
+        the luminosity-equivalent surface density excess [Lsun/pc^2]
+
+    """
+    par_names = ['alpha']
+
+    def __init__(self, mge_pot=None, **kwds):
+        self.mge_pot = mge_pot
+        super().__init__(symmetry='spherical', visible=False, **kwds)
+        self.logger = logging.getLogger(f'{__name__}.{__class__.__name__}')
+
+    def validate(self):
+        if not isinstance(self.mge_pot, mge.MGE):
+            text = f'{self.__class__.__name__}.mge_pot must be an mges.MGE ' \
+                   'object'
+            self.logger.error(text)
+            raise ValueError(text)
+        if self.parameters:
+            super().validate(par=self.par_names)
+
+    def validate_parset(self, par):
+        # Allow alpha >= 0 (alpha = 0 recovers exact constant M/L)
+        log = {self.get_parname(p.name): p.logarithmic
+               for p in self.parameters or []}
+        return all(np.isfinite(v) and (log.get(k) or v >= 0.)
+                   for k, v in par.items())
+
+    def scaled_mge(self, parset):
+        """Return excess MGE scaled by ``alpha`` [Lsun/pc^2], or None if alpha <= 0."""
+        name = f'alpha-{self.name}'
+        keys = parset.colnames if hasattr(parset, 'colnames') else parset
+        alpha = float(parset[name]) if name in keys else 1.0
+        if alpha <= 0.0:
+            return None
+        scaled = copy.deepcopy(self.mge_pot)
+        scaled.data['I'] = scaled.data['I'] * alpha
         return scaled
 
 
