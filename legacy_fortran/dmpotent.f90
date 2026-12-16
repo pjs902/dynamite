@@ -130,7 +130,7 @@ contains
         end do
         if (k .gt. sbh_series_maxit) then
             print *, 'sbh_beta_series: no convergence, x,p,q =', x, p, q
-            stop 'sbh_beta_series: series did not converge'
+            error stop 'sbh_beta_series: series did not converge'
         end if
         val = x**p*total
     end function sbh_beta_series
@@ -178,7 +178,7 @@ contains
         end do
         if (m .gt. maxit) then
             print *, 'sbh_betacf: no convergence, a,b,x =', a, b, x
-            stop 'sbh_betacf: continued fraction did not converge'
+            error stop 'sbh_betacf: continued fraction did not converge'
         end if
     end function sbh_betacf
 
@@ -285,7 +285,7 @@ contains
         end do
         if (k .gt. sbh_series_maxit) then
             print *, 'sbh_outer_tail_integral: no convergence, y,p,q =', y, p, q
-            stop 'sbh_outer_tail_integral: series did not converge'
+            error stop 'sbh_outer_tail_integral: series did not converge'
         end if
         val = total
     end function sbh_outer_tail_integral
@@ -340,30 +340,30 @@ contains
         ! input file, and a caller that sets sbh_profile_type by hand (the
         ! Task 7 probe) can reach here without allocating it. Diagnose that
         ! rather than reading out of bounds.
-        if (.not. allocated(sbhparam)) stop 'sBH parameters not allocated'
-        if (size(sbhparam) .lt. 5) stop 'sBH parameter array too small'
-        if (n_sbhparam .ne. 5) stop 'wrong number of sBH parameters'
+        if (.not. allocated(sbhparam)) error stop 'sBH parameters not allocated'
+        if (size(sbhparam) .lt. 5) error stop 'sBH parameter array too small'
+        if (n_sbhparam .ne. 5) error stop 'wrong number of sBH parameters'
         sbh_rho0 = sbhparam(1)   ! Msun/km^3
         sbh_a = sbhparam(2)      ! km
         sbh_al = sbhparam(3)
         sbh_be = sbhparam(4)
         sbh_ga = sbhparam(5)
-        if (sbh_rho0 .le. 0.0_dp) stop 'sBH rho0 must be > 0'
-        if (sbh_a .le. 0.0_dp) stop 'sBH scale radius must be > 0'
-        if (sbh_al .le. 0.0_dp) stop 'sBH alpha must be > 0'
-        if (sbh_be .le. 3.0_dp) stop 'sBH beta must be > 3 (finite mass)'
-        if (sbh_ga .ge. 3.0_dp) stop 'sBH gamma must be < 3'
+        if (sbh_rho0 .le. 0.0_dp) error stop 'sBH rho0 must be > 0'
+        if (sbh_a .le. 0.0_dp) error stop 'sBH scale radius must be > 0'
+        if (sbh_al .le. 0.0_dp) error stop 'sBH alpha must be > 0'
+        if (sbh_be .le. 3.0_dp) error stop 'sBH beta must be > 3 (finite mass)'
+        if (sbh_ga .ge. 3.0_dp) error stop 'sBH gamma must be < 3'
         ! .le., not .lt., to match StellarBlackHoles.validate_parset, which
         ! requires abs(gamma-2) > 1e-6 and so rejects exactly 1e-6 too.
         if (abs(sbh_ga - 2.0_dp) .le. 1.0e-6_dp) &
-            stop 'sBH gamma must not equal 2'
+            error stop 'sBH gamma must not equal 2'
     end subroutine sbh_assign
 
     ! sBH-only entry points for the agreement probe (Task 7). They share
     ! sbh_menc / sbh_outer_tail with the real code paths above.
     subroutine dm_setup_sbh_only()
         sbh_present = (sbh_profile_type .eq. 6)
-        if (.not. sbh_present) stop 'dm_setup_sbh_only: no sBH block'
+        if (.not. sbh_present) error stop 'dm_setup_sbh_only: no sBH block'
         call sbh_assign()
     end subroutine dm_setup_sbh_only
 
@@ -400,7 +400,7 @@ contains
         case (1)
             !             dmparam(1) = concentration
             !        dmparam(2) = dm_fraction   (fraction of DM mass within R200 radius)
-            if (n_dmparam .ne. 2) stop 'wrong number of NFW halo parameters'
+            if (n_dmparam .ne. 2) error stop 'wrong number of NFW halo parameters'
             print *, 'Parameters of NFW concentration and fraction', dmparam(1), dmparam(2)
 
             ! Parameters for NFW profile
@@ -421,22 +421,22 @@ contains
         case (2)
             !             dmparam(1) = rhoc
             !        dmparam(2) = rc
-            if (n_dmparam .ne. 2) stop 'wrong number of Hernquist halo parameters'
+            if (n_dmparam .ne. 2) error stop 'wrong number of Hernquist halo parameters'
             rhoc = dmparam(1)
             rc = dmparam(2)
             print *, 'Parameters of Hernquist profile', rhoc, rc
         case (3)
             print *, "  * triaxial cored logarithmic potential. "
             ! from Thomas et al. 2005  & B&T 1987 (p. 46)
-            if (n_dmparam .ne. 4) stop 'wrong number of halo parameters'
+            if (n_dmparam .ne. 4) error stop 'wrong number of halo parameters'
 
             print *, "  Vc (km/s), Rc (kpc,km):", dmparam(1), dmparam(2), dmparam(2)*parsec_km*1d3
-            if (dmparam(1) .le. 0.0_dp) stop 'VC < 0'
-            if (dmparam(2) .le. 0.0_dp) stop 'Rc < 0'
+            if (dmparam(1) .le. 0.0_dp) error stop 'VC < 0'
+            if (dmparam(2) .le. 0.0_dp) error stop 'Rc < 0'
 
             print *, "  flattening p & q", dmparam(3), dmparam(4)
             if (dmparam(3) .gt. 1.0_dp .or. dmparam(4) .le. 0.0_dp &
-                .or. dmparam(3) .lt. dmparam(4)) stop ' Flattening is not 0<q<=p<=1'
+                .or. dmparam(3) .lt. dmparam(4)) error stop ' Flattening is not 0<q<=p<=1'
 
             ! turning p and q into p^2 and q^2
             dmparam(3) = dmparam(3)**2
@@ -463,7 +463,7 @@ contains
         case (5)
             !             dmparam(1) = concentration=r_vir/r_s
             !        dmparam(2) = dm_fraction   (fraction of DM mass within R200 radius)
-            if (n_dmparam .ne. 3) stop 'wrong number of gNFW halo parameters'
+            if (n_dmparam .ne. 3) error stop 'wrong number of gNFW halo parameters'
             print *, 'Parameters of NFW concentration, Mvir, inner log-slope', dmparam(1), dmparam(2), dmparam(3)
             !Update, JJA. Use c_vir=r_vir/r_s, M_vir=(4/3)*pi*Del_c*rho_crit*r_v^3,
             !analytically integrated to M(r), and equate to get rho_s/rho_crit==delta_c.
@@ -557,7 +557,7 @@ contains
             ! phi=1/2*vc^2*log(rc^2+x^2+y^2/p^2+z^2/q^2)
             pot = pot - 0.5_dp*dmparam(1)*log(dmparam(2) + (x**2.0_dp + y**2.0_dp/dmparam(3) + z**2.0_dp/dmparam(4)))
             if ((x**2.0_dp + y**2.0_dp/dmparam(3) + z**2.0_dp/dmparam(4))/dmparam(2) .le. 1.0d-14) &
-                stop ' potential fails log(x+y) test'
+                error stop ' potential fails log(x+y) test'
             ! density rho is the laplacian of the potential phi:
             !rho = -vc**2*(-p**4*q**4*rc**2+x**2*p**4*q**4-p**2*q**4*y**2-p*        $
             !    *4*q**2*z**2-q**4*rc**2*p**2-q**4*x**2*p**2+y**2*q**4-q**2*z**2*   $
@@ -631,7 +631,7 @@ contains
                 print *, vx, x/sqrt(d2)*t1*(t2 - t3), d2
                 print *, t1, t2, t3
                 print *, sqrt(d2)/rc, d2, rc
-                stop 'NFW accelations flipped sign'
+                error stop 'NFW accelations flipped sign'
             end if
         case (2)     !Hernquist
             acceleration_r = -2.0_dp*pi_d*grav_const_km*rhoc*rc/(1 + sqrt(d2)/rc)**2
@@ -725,7 +725,7 @@ contains
                 print *, vx, x/sqrt(d2)*t1*(t2 - t3), d2
                 print *, t1, t2, t3
                 print *, sqrt(d2)/rc, d2, rc
-                stop 'NFW accelations flipped sign'
+                error stop 'NFW accelations flipped sign'
             end if
         case (2)     !Hernquist
             acceleration_r = -2.0_dp*pi_d*grav_const_km*rhoc*rc/(1 + sqrt(d2)/rc)**2

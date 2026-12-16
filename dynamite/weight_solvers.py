@@ -556,13 +556,13 @@ class NormalEquationAccumulator:
                                 if nz_c.size > 0:
                                     A_sub = _fast_orblib.gather_rows_cols_c_to_c(A_g, dn_rows, nz_c, dtype=np.float32)
                                     G_sub = self._get_g_sub(nz_c.size, np.float32)
-                                    ssyrk(1.0, A_sub.T, beta=0.0, c=G_sub, trans=0, lower=0, overwrite_c=1)
+                                    G_sub = ssyrk(1.0, A_sub.T, beta=0.0, c=G_sub, trans=0, lower=0, overwrite_c=1)
                                     _fast_orblib.scatter_add_upper(self.G, G_sub, nz_c)
                                     del A_sub
                             elif nz_c.size > 0 and nz_c.size < int(0.60 * n_g):
                                 A_sub = _fast_orblib.gather_rows_cols_c_to_c(A_g, dn_rows, nz_c, dtype=np.float64)
                                 G_sub = self._get_g_sub(nz_c.size, np.float64)
-                                dsyrk(1.0, A_sub.T, beta=0.0, c=G_sub, trans=0, lower=0, overwrite_c=1)
+                                G_sub = dsyrk(1.0, A_sub.T, beta=0.0, c=G_sub, trans=0, lower=0, overwrite_c=1)
                                 _fast_orblib.scatter_add_upper(self.G, G_sub, nz_c)
                                 del A_sub
                             elif nz_c.size > 0:
@@ -584,7 +584,7 @@ class NormalEquationAccumulator:
                             elif nz_c.size > 0 and nz_c.size < int(0.60 * n_g):
                                 A_sub = np.asfortranarray(A_dn[:, nz_c], dtype=np.float64)
                                 G_sub = self._get_g_sub(nz_c.size, np.float64)
-                                dsyrk(1.0, A_sub, beta=0.0, c=G_sub, trans=1, lower=0, overwrite_c=1)
+                                G_sub = dsyrk(1.0, A_sub, beta=0.0, c=G_sub, trans=1, lower=0, overwrite_c=1)
                                 _fast_orblib.scatter_add_upper(self.G, G_sub, nz_c)
                                 del A_sub
                             elif nz_c.size > 0:
@@ -1745,6 +1745,11 @@ class NNLS(WeightSolver):
         # iterates/residuals stay f64. Default 'float64' = today's method.
         self.admm_precision = str(
             self.settings.get("admm_precision", "float64"))
+        if self.admm_precision != "float64":
+            raise ValueError(
+                f"admm_precision: {self.admm_precision!r} is blocked; only "
+                "'float64' is allowed (float32 gave chi2 = NaN on the real "
+                "omega Cen library, turbo audit 10, weight-solving F3).")
         # ridge_lambda (cvxopt/admm, Gram paths): diagonal ridge applied to the
         # column-normalised P as  P += ridge_lambda * mean(diag(P))  BEFORE
         # solving - Vasiliev Eq. 7 regularisation, dimensionless so a value
@@ -1865,9 +1870,11 @@ class NNLS(WeightSolver):
             self.settings.get("gram_active_cols", True))
         self.gram_syrk_dtype = str(
             self.settings.get("gram_syrk_dtype", "float64"))
-        assert self.gram_syrk_dtype in ("float32", "float64"), (
-            "gram_syrk_dtype must be float32 or float64"
-        )
+        if self.gram_syrk_dtype != "float64":
+            raise ValueError(
+                f"gram_syrk_dtype: {self.gram_syrk_dtype!r} is blocked; only "
+                "'float64' is allowed (float32 gave chi2 = NaN on the real "
+                "omega Cen library, turbo audit 10, weight-solving F3).")
         self.get_observed_mass_constraints()
 
     def get_observed_mass_constraints(self):

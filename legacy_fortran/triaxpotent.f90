@@ -127,7 +127,7 @@ contains
         ! Quick check to see if we are not going to take the sqrt of
         ! a negative number.
         if (any(qintr(:) < 0.0_dp) .or. any(pintr(:) < 0.0_dp)) &
-            stop "p^2 or q^2 is below 0."
+            error stop "p^2 or q^2 is below 0."
 
         ! intrinsic axial ratios p and q
         qintr(:) = sqrt(qintr(:))
@@ -141,13 +141,13 @@ contains
         ! triaxiality parameter T = (1-p^2)/(1-q^2)
         triaxpar(:) = (1.0_dp - pintr(:)**2)/(1.0_dp - qintr(:)**2)
         if (any(triaxpar(:) < 0.0_dp) .or. any(triaxpar(:) > 1.0_dp)) &
-            stop "No triaxial deprojection possible"
+            error stop "No triaxial deprojection possible"
 
         print *, "triaxiality parameters:"
         print *, triaxpar(:)
 
-        if (any(qintr(:) > pintr(:))) stop "q>p"
-        if (any(pintr(:) > 1.0_dp)) stop "p>1"
+        if (any(qintr(:) > pintr(:))) error stop "q>p"
+        if (any(pintr(:) > 1.0_dp)) error stop "p>1"
 
         ! intrinsic sigma (Cappellari 2002 eq 9.)
         sigintr_km(:) = sigobs_km(:)*sqrt(qobs(:)/sqrt((pintr(:)*cos(theta_view))**2 &
@@ -213,28 +213,28 @@ contains
         do i = 1, ngauss_mge
             call potin(i, inner_approx*sigintr_km(i), 1.0_dp, 1.0_dp, ax)
             call potmid(i, inner_approx*sigintr_km(i), 1.0_dp, 1.0_dp, ix)
-            if (abs((ix - ax)/ix) > 1.0e-4) stop "Failed test 1"
+            if (abs((ix - ax)/ix) > 1.0e-4) error stop "Failed test 1"
             call potin(i, 1.0_dp, 1.0_dp, inner_approx*sigintr_km(i), ax)
             call potmid(i, 1.0_dp, 1.0_dp, inner_approx*sigintr_km(i), ix)
-            if (abs((ix - ax)/ix) > 1.0e-4) stop "Failed test 2"
+            if (abs((ix - ax)/ix) > 1.0e-4) error stop "Failed test 2"
             ax = sqrt(pi_d/2.0_dp)*V0(i)/outer_approx
             call potmid(i, outer_approx*sigintr_km(i), 0.0_dp, 0.0_dp, ix)
-            if (abs((ix - ax)/ix) > 1.0e-4) stop "Failed test 3"
+            if (abs((ix - ax)/ix) > 1.0e-4) error stop "Failed test 3"
             ax = sqrt(pi_d/2.0_dp)*V0(i)/outer_approx
             call potmid(i, 1.0_dp, 1.0_dp, outer_approx*sigintr_km(i), ix)
-            if (abs((ix - ax)/ix) > 1.0e-4) stop "Failed test 4"
+            if (abs((ix - ax)/ix) > 1.0e-4) error stop "Failed test 4"
             call accin(i, inner_approx*sigintr_km(i)*0.95, &
                        0.2*inner_approx*sigintr_km(i), 0.2*inner_approx*sigintr_km(i), ax, ay, az)
             call accmid(i, inner_approx*sigintr_km(i)*0.95, &
                         0.2*inner_approx*sigintr_km(i), 0.2*inner_approx*sigintr_km(i), ix, iy, iz)
             if (sqrt((ix - ax)**2 + (iy - ay)**2 + (iz - az)**2) &
-                /sqrt(ix**2 + iy**2 + iz**2) > 1.0e-3) stop "Failed test 5"
+                /sqrt(ix**2 + iy**2 + iz**2) > 1.0e-3) error stop "Failed test 5"
             call accin(i, 0.2*inner_approx*sigintr_km(i), &
                        0.2*inner_approx*sigintr_km(i), 0.95*inner_approx*sigintr_km(i), ax, ay, az)
             call accmid(i, 0.2*inner_approx*sigintr_km(i), &
                         0.2*inner_approx*sigintr_km(i), 0.95*inner_approx*sigintr_km(i), ix, iy, iz)
             if (sqrt((ix - ax)**2 + (iy - ay)**2 + (iz - az)**2) &
-                /sqrt(ix**2 + iy**2 + iz**2) > 1.0e-2) stop "Failed test 6"
+                /sqrt(ix**2 + iy**2 + iz**2) > 1.0e-2) error stop "Failed test 6"
         end do
 
         print *, "  Triaxial potential routines setup finished"
@@ -281,11 +281,11 @@ contains
         sigintr_km_d(:) = sigobs_km_d(:)
 
         if ( any(qintr_d(:) < 0.0_dp) ) &
-        stop " q^2 is below 0 (in disk)."
+        error stop " q^2 is below 0 (in disk)."
 
         qintr_d(:) = sqrt(qintr_d(:))
 
-        if ( any ( qintr_d(:) > pintr_d(:) )) stop "q>p in disk"
+        if ( any ( qintr_d(:) > pintr_d(:) )) error stop "q>p in disk"
 
         !======== for bulge
         delp(:) = 1.0_dp - qobs_b(:)**2
@@ -307,14 +307,14 @@ contains
         ! Quick check to see if we are not going to take the sqrt of
         ! a negative number.
         if ( any(qintr_b(:) < 0.0_dp) .or. any (pintr_b(:) < 0.0_dp)) &
-             stop "p^2 or q^2 is below 0 (In bulge)."
+             error stop "p^2 or q^2 is below 0 (In bulge)."
 
         ! intrinsic axial ratios p and q
         qintr_b(:) = sqrt(qintr_b(:))
         pintr_b(:) = sqrt(pintr_b(:))
 
-        if ( any ( qintr_b(:) > pintr_b(:) )) stop "q>p in bulge"
-        if ( any ( pintr_b(:) > 1.0_dp   )) stop "p>1 in bulge"
+        if ( any ( qintr_b(:) > pintr_b(:) )) error stop "q>p in bulge"
+        if ( any ( pintr_b(:) > 1.0_dp   )) error stop "p>1 in bulge"
 
         ! intrinsic sigma (Cappellari 2002 eq 9.)
         sigintr_km_b(:) = sigobs_km_b(:)*sqrt( qobs_b(:)/sqrt((pintr_b(:)*&
@@ -325,7 +325,7 @@ contains
         ! triaxiality parameter T = (1-p^2)/(1-q^2)
         triaxpar_b(:)=(1.0_dp-pintr_b(:)**2)/(1.0_dp-qintr_b(:)**2)
         if ( any(triaxpar_b(:) < 0.0_dp) .or.  any(triaxpar_b(:) > 1.0_dp) ) &
-             stop "No triaxial deprojection possible for bulge"
+             error stop "No triaxial deprojection possible for bulge"
 
         ! combile all the gaussians together (disk + bulge)
         !===========
@@ -400,28 +400,28 @@ contains
         do i = 1, ngauss_mge
             call potin(i, inner_approx*sigintr_km(i), 1.0_dp, 1.0_dp, ax)
             call potmid(i, inner_approx*sigintr_km(i), 1.0_dp, 1.0_dp, ix)
-            if (abs((ix - ax)/ix) > 1.0e-4) stop "Failed test 1"
+            if (abs((ix - ax)/ix) > 1.0e-4) error stop "Failed test 1"
             call potin(i, 1.0_dp, 1.0_dp, inner_approx*sigintr_km(i), ax)
             call potmid(i, 1.0_dp, 1.0_dp, inner_approx*sigintr_km(i), ix)
-            if (abs((ix - ax)/ix) > 1.0e-4) stop "Failed test 2"
+            if (abs((ix - ax)/ix) > 1.0e-4) error stop "Failed test 2"
             ax = sqrt(pi_d/2.0_dp)*V0(i)/outer_approx
             call potmid(i, outer_approx*sigintr_km(i), 0.0_dp, 0.0_dp, ix)
-            if (abs((ix - ax)/ix) > 1.0e-4) stop "Failed test 3"
+            if (abs((ix - ax)/ix) > 1.0e-4) error stop "Failed test 3"
             ax = sqrt(pi_d/2.0_dp)*V0(i)/outer_approx
             call potmid(i, 1.0_dp, 1.0_dp, outer_approx*sigintr_km(i), ix)
-            if (abs((ix - ax)/ix) > 1.0e-4) stop "Failed test 4"
+            if (abs((ix - ax)/ix) > 1.0e-4) error stop "Failed test 4"
             call accin(i, inner_approx*sigintr_km(i)*0.95, &
                        0.2*inner_approx*sigintr_km(i), 0.2*inner_approx*sigintr_km(i), ax, ay, az)
             call accmid(i, inner_approx*sigintr_km(i)*0.95, &
                         0.2*inner_approx*sigintr_km(i), 0.2*inner_approx*sigintr_km(i), ix, iy, iz)
             if (sqrt((ix - ax)**2 + (iy - ay)**2 + (iz - az)**2) &
-                /sqrt(ix**2 + iy**2 + iz**2) > 1.0e-3) stop "Failed test 5"
+                /sqrt(ix**2 + iy**2 + iz**2) > 1.0e-3) error stop "Failed test 5"
             call accin(i, 0.2*inner_approx*sigintr_km(i), &
                        0.2*inner_approx*sigintr_km(i), 0.95*inner_approx*sigintr_km(i), ax, ay, az)
             call accmid(i, 0.2*inner_approx*sigintr_km(i), &
                         0.2*inner_approx*sigintr_km(i), 0.95*inner_approx*sigintr_km(i), ix, iy, iz)
             if (sqrt((ix - ax)**2 + (iy - ay)**2 + (iz - az)**2) &
-                /sqrt(ix**2 + iy**2 + iz**2) > 1.0e-2) stop "Failed test 6"
+                /sqrt(ix**2 + iy**2 + iz**2) > 1.0e-2) error stop "Failed test 6"
         end do
 
         print *, "  Triaxial potential routines setup finished"
@@ -711,7 +711,7 @@ contains
 
         do
             read(unit=unit, fmt='(A)', iostat=iostat) next_content_line
-            if (iostat /= 0) stop "End of file or error!"
+            if (iostat /= 0) error stop "End of file or error!"
             if ( index(adjustl(next_content_line), "#") == 1 ) cycle
             exit
         end do

@@ -215,9 +215,9 @@ contains
         !----------------------------------------------------------------------
         integrator_current = orbit
         Print *, "  * Starting at orbit", orbit + 1
-        if (orbit < 0) stop " Can't start at that orbit"
+        if (orbit < 0) error stop " Can't start at that orbit"
         if (orbit > (nEner*nI2*nI3/integrator_dithering**3) - 1) &
-            stop " Not so many orbits"
+            error stop " Not so many orbits"
 
     end subroutine integrator_set_current
 
@@ -252,7 +252,7 @@ contains
         print *, "  * How many orbits should be integrated?"
         read *, integrator_n_orbits
         print *, "    ", integrator_n_orbits
-        if (integrator_n_orbits < 1) stop " Too few orbits"
+        if (integrator_n_orbits < 1) error stop " Too few orbits"
         print *, "  * How many points should be generated per starting point?"
         read *, integrator_points
         print *, "    ", integrator_points
@@ -260,7 +260,7 @@ contains
         ndith3 = integrator_dithering**3
         allocate (integrator_orbittypes(ndith3))
         allocate (integrator_moments(5, ndith3))
-        if (integrator_points < 1) stop " Too few points"
+        if (integrator_points < 1) error stop " Too few points"
         print *, "  * At which starting point should be started?"
         read *, integrator_start
         print *, "    ", integrator_start
@@ -271,15 +271,15 @@ contains
         if (integrator_number == -1) integrator_number = &
             (nEner*nI2*nI3/integrator_dithering**3)
 
-        if (integrator_number < 1) stop " To few starting points"
+        if (integrator_number < 1) error stop " To few starting points"
         if (integrator_number > &
             (nEner*nI2*nI3/integrator_dithering**3)) &
-            & stop " Too many orbits in total"
+            & error stop " Too many orbits in total"
         print *, "  * How great should te accuracy be of the integrator?"
         read *, integrator_accuracy
         print *, "    ", integrator_accuracy
         if (integrator_accuracy < 0 .or. 0.5 < integrator_accuracy) &
-          & stop " wrong accuracy"
+          & error stop " wrong accuracy"
 
         print *, "  ** integrator module setup finished"
 
@@ -301,7 +301,7 @@ contains
         print *, "  * How many orbits should be integrated?"
         read *, integrator_n_orbits
         print *, "    ", integrator_n_orbits
-        if (integrator_n_orbits < 1) stop " Too few orbits"
+        if (integrator_n_orbits < 1) error stop " Too few orbits"
         print *, "  * How many points should be generated per starting point?"
         read *, integrator_points
         print *, "    ", integrator_points
@@ -309,7 +309,7 @@ contains
         ndith3 = integrator_dithering**3
         allocate (integrator_orbittypes(ndith3))
         allocate (integrator_moments(5, ndith3))
-        if (integrator_points < 1) stop " Too few points"
+        if (integrator_points < 1) error stop " Too few points"
         print *, "  * At which starting point should be started?"
         read *, integrator_start
         print *, "    ", integrator_start
@@ -320,15 +320,15 @@ contains
         if (integrator_number == -1) integrator_number = &
             (nEner*nI2*nI3/integrator_dithering**3)
 
-        if (integrator_number < 1) stop " To few starting points"
+        if (integrator_number < 1) error stop " To few starting points"
         if (integrator_number > &
             (nEner*nI2*nI3/integrator_dithering**3)) &
-            & stop " Too many orbits in total"
+            & error stop " Too many orbits in total"
         print *, "  * How great should te accuracy be of the integrator?"
         read *, integrator_accuracy
         print *, "    ", integrator_accuracy
         if (integrator_accuracy < 0 .or. 0.5 < integrator_accuracy) &
-          & stop " wrong accuracy"
+          & error stop " wrong accuracy"
 
         print *, "  ** integrator module setup finished"
 
@@ -632,13 +632,13 @@ contains
 
             select case (IDID)
             case (-1)
-                stop "integrator:  INPUT IS NOT CONSISTENT,"
+                error stop "integrator:  INPUT IS NOT CONSISTENT,"
             case (-2)
                 print *, "integrator:  LARGER NMAX IS NEEDED,"
             case (-3)
                 print *, "integrator:  STEP SIZE BECOMES TOO SMALL."
             case (-4)
-                stop "integrator:  PROBLEM IS PROBABLY STIFF (INTERRUPTED)."
+                error stop "integrator:  PROBLEM IS PROBABLY STIFF (INTERRUPTED)."
             case default
                 ! Integrating went ok!
 
@@ -667,7 +667,7 @@ contains
             if (RTOL .lt. 1e-10_dp) then
                 print *, '  * orbit ', orbit, ' failed. Energy conserved up to ', (Ebeg - Eend)/Ebeg*100.0_dp
                 ! Orbit integration unsuccesfull even at higher accuracy
-                if (stored_orbit .eq. 0) stop 'Abort, No backup orbit stored'
+                if (stored_orbit .eq. 0) error stop 'Abort, No backup orbit stored'
                 pos_t(:, :) = pos_old(:, :)
                 vel_t(:, :) = vel_old(:, :)
                 EXIT ! Integration not succesfull
@@ -1098,7 +1098,7 @@ contains
         phi = phi_proj
 
         ! check orbit type
-        if (type > 5 .or. type < 1) stop "project_n: Wrong orbit type"
+        if (type > 5 .or. type < 1) error stop "project_n: Wrong orbit type"
 
         ! Use sign matrix for the symmetries.
         ! Using the inverse (transpose) of the projection (eq. 4) of Thesis Ellen.
@@ -1278,7 +1278,7 @@ contains
             print *, "  * How many gaussians does the ", i, "psf consist of?"
             read *, psf_kind(i)
             print *, psf_kind(i)
-            if (psf_kind(i) < 1) stop "gaussian value too low"
+            if (psf_kind(i) < 1) error stop "gaussian value too low"
         end do
 
         allocate (psf_sigma(maxval(psf_kind(:)), psf_n))
@@ -1767,14 +1767,14 @@ contains
             print *, "  * To which psf does this aperture belong?"
             read *, aperture_psf(i)
             if (aperture_psf(i) < 1 .or. aperture_psf(i) > psf_n) then
-                stop " That PSF does not exist!"
+                error stop " That PSF does not exist!"
             end if
 
             print *, "  * Histogram dimensions for this aperture (0, 1, or 2)?"
             read *, ap_hist_dim(i)
             print *, "  * The histograms are ", ap_hist_dim(i), " dimensional."
             if (ap_hist_dim(i) < 0 .or. ap_hist_dim(i) > 2) then
-                stop "  Histogram dimension must be 0, 1, or 2!"
+                error stop "  Histogram dimension must be 0, 1, or 2!"
             end if
             if (ap_hist_dim(i) == 0) ap_hist0d_n = ap_hist0d_n + 1
             if (ap_hist_dim(i) == 2) ap_hist2d_n = ap_hist2d_n + 1
@@ -1995,9 +1995,9 @@ contains
         newsize = bin_max(ap)
         t(:, :) = 0.0_dp
         ! check boundaries
-        if (newsize > size(h, 1)) stop "Error: binning_add_it_up: new bin&
+        if (newsize > size(h, 1)) error stop "Error: binning_add_it_up: new bin&
              &s are bigger then the original "
-        if (size(h, 1) /= bin_size(ap)) stop " Wrong number of bins in a bin"
+        if (size(h, 1) /= bin_size(ap)) error stop " Wrong number of bins in a bin"
 
         do i = 1, size(h, 1)
             t(bin_order(i, ap), :) = t(bin_order(i, ap), :) + h(i, :)
@@ -2021,9 +2021,9 @@ contains
         newsize = bin_max(ap)
         t(:, :, :) = 0.0_dp
         ! check boundaries
-        if (newsize > size(h, 1)) stop "Error: binning_add_it_up: new bin&
+        if (newsize > size(h, 1)) error stop "Error: binning_add_it_up: new bin&
              &s are bigger then the original "
-        if (size(h, 1) /= bin_size(ap)) stop " Wrong number of bins in a bin"
+        if (size(h, 1) /= bin_size(ap)) error stop " Wrong number of bins in a bin"
 
         do i = 1, size(h, 1)
             t(bin_order(i, ap), :, :) = t(bin_order(i, ap), :, :) + h(i, :, :)
@@ -2140,7 +2140,7 @@ contains
             if (ap_hist_dim(i) < 2) then  ! 0d or 1d histograms
                 histogram(1:h_bin(i, 1), bg:ed) = h_n_stored(i) * histogram(1:h_bin(i, 1), bg:ed)
                 if (ap_hist_dim(i) == 0) then
-                    if (h_bin(i, 1) /= 1) stop " 0d histogram must have 1 bin only."
+                    if (h_bin(i, 1) /= 1) error stop " 0d histogram must have 1 bin only."
                     write (unit=handle_pops) histogram(1, bg:ed)
                 else
                     call histogram_write_compat_sparse(handle, i, histogram(1:h_bin(i, 1), bg:ed))
@@ -2474,14 +2474,14 @@ contains
                     print *, "    amount of bins for dimension ", j
                     read *, width, center, bins
                     print *, width, center, bins
-                    if (width <= 0) stop " Width to small"
-                    if (bins < 1) stop " Too few bins"
+                    if (width <= 0) error stop " Width to small"
+                    if (bins < 1) error stop " Too few bins"
                     hist_basic(psf_aperture(i), 1, j) = width
                     hist_basic(psf_aperture(i), 2, j) = center
                     hist_basic(psf_aperture(i), 3, j) = bins
                 end do
             else
-                stop "  * Only 0d, 1d, and 2d histograms are supported"
+                error stop "  * Only 0d, 1d, and 2d histograms are supported"
             end if
         end do
 
@@ -3037,58 +3037,58 @@ contains
              & status="new", position="rewind")
         if (error == 0) then
 
-            if (error /= 0) stop "  Error opening file."
+            if (error /= 0) error stop "  Error opening file."
             ! Write orbit library header in *binary* (typically orblib.dat)
             open (unit=out_handle, iostat=error, file=out_file_qgrid, action="write", &
                   status="new", form="unformatted")
             call integrator_setup_write(out_handle)
             call qgrid_setup_write(out_handle)
             close (unit=out_handle, iostat=error)
-            if (error /= 0) stop "  Error closing qgrid file."
+            if (error /= 0) error stop "  Error closing qgrid file."
             if (ap_hist0d_n > 0) then
                 open (unit=out_handle, iostat=error, file=out_file_pops, action="write", &
                     status="new", form="unformatted")
                 close (unit=out_handle, iostat=error)  ! no setup, just create file
-                if (error /= 0) stop "  Error closing pops file."
+                if (error /= 0) error stop "  Error closing pops file."
             end if
             if (aperture_n - ap_hist0d_n - ap_hist2d_n > 0) then
                 open (unit=out_handle, iostat=error, file=out_file_losvd, action="write", &
                     status="new", form="unformatted")
                 call histogram_setup_write(out_handle)  ! for LegacyWeightSolver only
                 close (unit=out_handle, iostat=error)
-                if (error /= 0) stop "  Error closing losvd file."
+                if (error /= 0) error stop "  Error closing losvd file."
             end if
             if (ap_hist2d_n > 0) then
                 open (unit=out_handle, iostat=error, file=out_file_pm, action="write", &
                   status="new", form="unformatted")
                 close (unit=out_handle, iostat=error)  ! no setup, just create file
-                if (error /= 0) stop "  Error closing proper motions file."
+                if (error /= 0) error stop "  Error closing proper motions file."
             end if
 
             ! Write status file
             write (unit=out_handle + 1, fmt=*, iostat=error) integrator_current
-            if (error /= 0) stop "  Error writing to status file."
+            if (error /= 0) error stop "  Error writing to status file."
             close (unit=out_handle + 1, iostat=error)
-            if (error /= 0) stop "  Error closing status file."
+            if (error /= 0) error stop "  Error closing status file."
         else
             print *, "  * Trying to resume previous calculations"
             ! Try to read the status file
             open (unit=out_handle + 1, iostat=error, file=out_tmp_file, action="read", &
                  & status="old", position="rewind")
-            if (error /= 0) stop "  Error: Inconsistent status file."
+            if (error /= 0) error stop "  Error: Inconsistent status file."
             read (unit=out_handle + 1, fmt=*) tmp
-            if (tmp == -1) stop " Error: Orbit library already finished or orbit &
+            if (tmp == -1) error stop " Error: Orbit library already finished or orbit &
                  & library in inconsistent state"
             call integrator_set_current(tmp)
             close (unit=out_handle + 1, iostat=error)
-            if (error /= 0) stop "  Error closing status file."
+            if (error /= 0) error stop "  Error closing status file."
 
             ! Checking if orbit library file exists
             open (unit=out_handle, iostat=error, file=out_file_qgrid, action="write", &
                  & status="old", position="append", form="unformatted")
-            if (error /= 0) stop "  Error opening library file. Does it exist?"
+            if (error /= 0) error stop "  Error opening library file. Does it exist?"
             close (unit=out_handle, iostat=error)
-            if (error /= 0) stop "  Error closing library file."
+            if (error /= 0) error stop "  Error closing library file."
             print *, "  * Resuming with orbit :", tmp + 1
         end if
 
@@ -3115,52 +3115,52 @@ contains
         if (out_handle /= 0) then
             open (unit=out_handle, iostat=error, file=out_file_qgrid, action="write", &
                  & status="old", position="append", form="unformatted")
-            if (error /= 0) stop "  Error opening qgrid file."
+            if (error /= 0) error stop "  Error opening qgrid file."
             write (unit=out_handle, iostat=error) " "
-            if (error /= 0) stop "  Error writing to qgrid file. Disk full?"
+            if (error /= 0) error stop "  Error writing to qgrid file. Disk full?"
             close (unit=out_handle, iostat=error)
-            if (error /= 0) stop "  Error closing qgrid file."
+            if (error /= 0) error stop "  Error closing qgrid file."
             if (ap_hist0d_n > 0) then
                 open (unit=out_handle, iostat=error, file=out_file_pops, action="write", &
                     & status="old", position="append", form="unformatted")
-                if (error /= 0) stop "  Error opening pops file."
+                if (error /= 0) error stop "  Error opening pops file."
                 write (unit=out_handle, iostat=error) " "
-                if (error /= 0) stop "  Error writing to pops file. Disk full?"
+                if (error /= 0) error stop "  Error writing to pops file. Disk full?"
                 close (unit=out_handle, iostat=error)
-                if (error /= 0) stop "  Error closing pops file."
+                if (error /= 0) error stop "  Error closing pops file."
             end if
             if (aperture_n - ap_hist0d_n - ap_hist2d_n > 0) then
                 open (unit=out_handle, iostat=error, file=out_file_losvd, action="write", &
                     & status="old", position="append", form="unformatted")
-                if (error /= 0) stop "  Error opening losvd file."
+                if (error /= 0) error stop "  Error opening losvd file."
                 write (unit=out_handle, iostat=error) " "
-                if (error /= 0) stop "  Error writing to losvd file. Disk full?"
+                if (error /= 0) error stop "  Error writing to losvd file. Disk full?"
                 close (unit=out_handle, iostat=error)
-                if (error /= 0) stop "  Error closing losvd file."
+                if (error /= 0) error stop "  Error closing losvd file."
             end if
             if (ap_hist2d_n > 0) then
                 open (unit=out_handle, iostat=error, file=out_file_pm, action="write", &
                     & status="old", position="append", form="unformatted")
-                if (error /= 0) stop "  Error opening proper motions file."
+                if (error /= 0) error stop "  Error opening proper motions file."
                 write (unit=out_handle, iostat=error) " "
-                if (error /= 0) stop "  Error writing to proper motions file. Disk full?"
+                if (error /= 0) error stop "  Error writing to proper motions file. Disk full?"
                 close (unit=out_handle, iostat=error)
-                if (error /= 0) stop "  Error closing proper motions file."
+                if (error /= 0) error stop "  Error closing proper motions file."
             end if
         end if
 
         ! Update the temp file to finished status
         open (unit=out_handle + 1, iostat=error, file=out_tmp_file, action="write", &
              & status="old", position="rewind")
-        if (error /= 0) stop "  Error opening status file."
+        if (error /= 0) error stop "  Error opening status file."
         write (unit=out_handle + 1, fmt=*, iostat=error) - 1_i4b, "orbit library &
              & finished ", integrator_current
-        if (error /= 0) stop "  Error writing to status file."
+        if (error /= 0) error stop "  Error writing to status file."
         close (unit=out_handle + 1, iostat=error)
-        if (error /= 0) stop "  Error closing status file."
+        if (error /= 0) error stop "  Error closing status file."
 
         close(unit=32,iostat=error)                           ! for orbit info (BT)
-        if (error/=0) stop "  Error closing status file."
+        if (error/=0) error stop "  Error closing status file."
 
         print *, " * Finished closing files"
 
@@ -3178,21 +3178,21 @@ contains
         if (.not. files_open) then
             open (unit=uh_qgrid, iostat=error, file=out_file_qgrid, action="write", &
                   status="old", position="append", form="unformatted")
-            if (error /= 0) stop "  Error opening qgrid file."
+            if (error /= 0) error stop "  Error opening qgrid file."
             if (ap_hist0d_n > 0) then
                 open (unit=uh_pops, iostat=error, file=out_file_pops, action="write", &
                       status="old", position="append", form="unformatted")
-                if (error /= 0) stop "  Error opening pops file."
+                if (error /= 0) error stop "  Error opening pops file."
             end if
             if (aperture_n - ap_hist0d_n - ap_hist2d_n > 0) then
                 open (unit=uh_losvd, iostat=error, file=out_file_losvd, action="write", &
                       status="old", position="append", form="unformatted")
-                if (error /= 0) stop "  Error opening losvd file."
+                if (error /= 0) error stop "  Error opening losvd file."
             end if
             if (ap_hist2d_n > 0) then
                 open (unit=uh_pm, iostat=error, file=out_file_pm, action="write", &
                       status="old", position="append", form="unformatted")
-                if (error /= 0) stop "  Error opening proper motions file."
+                if (error /= 0) error stop "  Error opening proper motions file."
             end if
             files_open = .true.
         end if

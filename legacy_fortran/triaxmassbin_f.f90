@@ -245,14 +245,14 @@ contains
         print *, "  * pixels in this aperture:", bins
 
         if (bins /= size(grid)) &
-            stop " bin and aperture file do not agree on the amount of pixels"
+            error stop " bin and aperture file do not agree on the amount of pixels"
         read (unit=30, fmt=*) bin_order(:)
         close (unit=30)
 
         print *, "  * Bins in this aperture:", maxval(bin_order)
 
         if (maxval(bin_order) > size(grid)) &
-            stop " Cannot store the highest bins in the grid"
+            error stop " Cannot store the highest bins in the grid"
 
         binned = 0.0_dp
 
@@ -264,7 +264,7 @@ contains
         maxst = global_n_apermass + maxval(bin_order)
 
         if (maxst > size(global_apermass)) &
-            stop "  TOo few elements in static array global_apermass"
+            error stop "  TOo few elements in static array global_apermass"
 
         global_apermass(minst:maxst) = global_apermass(minst:maxst) &
                                        + binned(1:maxval(bin_order))

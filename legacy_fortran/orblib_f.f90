@@ -178,9 +178,9 @@ contains
         !----------------------------------------------------------------------
         integrator_current = orbit
         Print *, "  * Starting at orbit", orbit + 1
-        if (orbit < 0) stop " Can't start at that orbit"
+        if (orbit < 0) error stop " Can't start at that orbit"
         if (orbit > (nEner*nI2*nI3/integrator_dithering**3) - 1) &
-            stop " Not so many orbits"
+            error stop " Not so many orbits"
 
     end subroutine integrator_set_current
 
@@ -199,7 +199,7 @@ contains
         print *, "  * How many orbits should be integrated?"
         read *, integrator_n_orbits
         print *, "    ", integrator_n_orbits
-        if (integrator_n_orbits < 1) stop " Too few orbits"
+        if (integrator_n_orbits < 1) error stop " Too few orbits"
         print *, "  * How many points should be generated per starting point?"
         read *, integrator_points
         print *, "    ", integrator_points
@@ -207,7 +207,7 @@ contains
         ndith3 = integrator_dithering**3
         allocate (integrator_orbittypes(ndith3))
         allocate (integrator_moments(5, ndith3))
-        if (integrator_points < 1) stop " Too few points"
+        if (integrator_points < 1) error stop " Too few points"
         print *, "  * At which starting point should be started?"
         read *, integrator_start
         print *, "    ", integrator_start
@@ -218,15 +218,15 @@ contains
         if (integrator_number == -1) integrator_number = &
             (nEner*nI2*nI3/integrator_dithering**3)
 
-        if (integrator_number < 1) stop " To few starting points"
+        if (integrator_number < 1) error stop " To few starting points"
         if (integrator_number > &
              (nEner*nI2*nI3/integrator_dithering**3)) &
-             & stop " Too many orbits in total"
+             & error stop " Too many orbits in total"
         print *, "  * How great should te accuracy be of the integrator?"
         read *, integrator_accuracy
         print *, "    ", integrator_accuracy
         if (integrator_accuracy < 0 .or. 0.5 < integrator_accuracy) &
-          & stop " wrong accuracy"
+          & error stop " wrong accuracy"
 
         print *, "  ** integrator module setup finished"
 
@@ -461,13 +461,13 @@ contains
 
             select case (IDID)
             case (-1)
-                stop "integrator:  INPUT IS NOT CONSISTENT,"
+                error stop "integrator:  INPUT IS NOT CONSISTENT,"
             case (-2)
                 print *, "integrator:  LARGER NMAX IS NEEDED,"
             case (-3)
                 print *, "integrator:  STEP SIZE BECOMES TOO SMALL."
             case (-4)
-                stop "integrator:  PROBLEM IS PROBABLY STIFF (INTERRUPTED)."
+                error stop "integrator:  PROBLEM IS PROBABLY STIFF (INTERRUPTED)."
             case default
                 ! Integrating went ok!
 
@@ -490,7 +490,7 @@ contains
             if (RTOL .lt. 1e-10_dp) then
                 print *, '  * orbit ', orbit, ' failed. Energy conserved up to ', (Ebeg - Eend)/Ebeg*100.0_dp
                 ! Orbit integration unsuccesfull even at higher accuracy
-                if (stored_orbit .eq. 0) stop 'Abort, No backup orbit stored'
+                if (stored_orbit .eq. 0) error stop 'Abort, No backup orbit stored'
                 pos_t(:, :) = pos_old(:, :)
                 vel_t(:, :) = vel_old(:, :)
                 EXIT ! Integration not succesfull
@@ -837,7 +837,7 @@ contains
         phi = phi_proj
 
         ! check orbit type
-        if (type > 5 .or. type < 1) stop "project_n: Wrong orbit type"
+        if (type > 5 .or. type < 1) error stop "project_n: Wrong orbit type"
 
         ! Use sign matrix for the symmetries.
         ! Using the inverse (transpose) of the projection (eq. 4) of Thesis Ellen.
@@ -980,7 +980,7 @@ contains
             print *, "  * How many gaussians does the ", i, "psf consist of?"
             read *, psf_kind(i)
             print *, psf_kind(i)
-            if (psf_kind(i) < 1) stop "gaussian value too low"
+            if (psf_kind(i) < 1) error stop "gaussian value too low"
         end do
 
         allocate (psf_sigma(maxval(psf_kind(:)), psf_n))
@@ -1276,7 +1276,7 @@ contains
         logical                                                          :: found
 
         !DEBUG
-        if (aperture_type(ap) /= 1) stop "FIXME: BUG in aperture_find_m"
+        if (aperture_type(ap) /= 1) error stop "FIXME: BUG in aperture_find_m"
 
         res(:) = 0
         do k = 1, size(vec, 1)
@@ -1474,7 +1474,7 @@ contains
         !real (kind=dp), dimension(size(vec,1)) :: t, q, x, y
 
         !DEBUG
-        if (aperture_type(ap) /= 2) stop "FIXME: BUG in aperture_boxed_find"
+        if (aperture_type(ap) /= 2) error stop "FIXME: BUG in aperture_boxed_find"
 
         ! The number of this aperture in the memory
         n = aperture_start(ap)
@@ -1603,14 +1603,14 @@ contains
                 print *, "     #counter_rotation_boxed_aperturefile_version_2"
                 print *, "    This file is of type:"
                 print *, "  ", string
-                stop " program ended because of wrong input."
+                error stop " program ended because of wrong input."
             end select
 
             close (unit=handle)
             print *, "  * To which psf does this aperture belong?"
             read *, aperture_psf(i)
             if (aperture_psf(i) < 1 .or. aperture_psf(i) > psf_n) then
-                stop " That PSF does not exist!"
+                error stop " That PSF does not exist!"
             end if
         end do
         print *, "  ** aperture setup finished"
@@ -1645,7 +1645,7 @@ contains
             call aperture_boxed_find(ap, v_m, poly)
         case default
             print *, " aperture type :", ap, " found"
-            stop " Wrong aperture type in aperture_find"
+            error stop " Wrong aperture type in aperture_find"
         end select
 
     end subroutine aperture_find
@@ -1677,7 +1677,7 @@ contains
                     call aperture_boxed_field(i, x, y)
                 case default
                     print *, " aperture type :", i, " found"
-                    stop " Wrong aperture type in aperture_field"
+                    error stop " Wrong aperture type in aperture_field"
                 end select
                 f_x(pfn, 1) = min(f_x(pfn, 1), x(1))
                 f_x(pfn, 2) = max(f_x(pfn, 2), x(2))
@@ -1793,7 +1793,7 @@ contains
                   &, position="rewind")
                 read (unit=30 + i, fmt=*) string
                 if (string /= "#Counterrotaton_binning_version_1") &
-                    stop " Wrong version of file"
+                    error stop " Wrong version of file"
                 read (unit=30 + i, fmt=*) bin_size(i)
                 print *, "  * bins in this aperture:", bin_size(i)
             end if
@@ -1846,9 +1846,9 @@ contains
         newsize = bin_max(ap)
         t(:, :) = 0.0_dp
         ! check boundaries
-        if (newsize > size(h, 1)) stop "Error: binning_add_it_up: new bin&
+        if (newsize > size(h, 1)) error stop "Error: binning_add_it_up: new bin&
              &s are bigger then the original "
-        if (size(h, 1) /= bin_size(ap)) stop " Wrong number of bins in a bin"
+        if (size(h, 1) /= bin_size(ap)) error stop " Wrong number of bins in a bin"
 
         do i = 1, size(h, 1)
             t(bin_order(i, ap), :) = t(bin_order(i, ap), :) + h(i, :)
@@ -2083,8 +2083,8 @@ contains
             print *, "    amount of bins"
             read *, width, center, bins
             print *, width, center, bins
-            if (width <= 0) stop " Width to small"
-            if (bins < 1) stop " Too few bins"
+            if (width <= 0) error stop " Width to small"
+            if (bins < 1) error stop " Too few bins"
             do j = 1, h_n
                 if (aperture_psf(j) == i) then
                     hist_basic(j, 1) = width
@@ -2457,7 +2457,7 @@ contains
              & status="new", position="rewind")
         if (error == 0) then
 
-            if (error /= 0) stop "  Error opening file."
+            if (error /= 0) error stop "  Error opening file."
             ! Write orbit library header in *binary* (typically orblib.dat)
             open (unit=out_handle, iostat=error, file=out_file, action="write", &
                   status="new", form="unformatted")
@@ -2465,32 +2465,32 @@ contains
             call qgrid_setup_write(out_handle)
             call histogram_setup_write(out_handle)
             close (unit=out_handle, iostat=error)
-            if (error /= 0) stop "  Error closing file."
+            if (error /= 0) error stop "  Error closing file."
 
             ! Write status file
             write (unit=out_handle + 1, fmt=*, iostat=error) integrator_current
-            if (error /= 0) stop "  Error writing to status file."
+            if (error /= 0) error stop "  Error writing to status file."
             close (unit=out_handle + 1, iostat=error)
-            if (error /= 0) stop "  Error closing status file."
+            if (error /= 0) error stop "  Error closing status file."
         else
             print *, "  * Trying to resume previous calculations"
             ! Try to read the status file
             open (unit=out_handle + 1, iostat=error, file=out_tmp_file, action="read", &
                  & status="old", position="rewind")
-            if (error /= 0) stop "  Error: Inconsistent status file."
+            if (error /= 0) error stop "  Error: Inconsistent status file."
             read (unit=out_handle + 1, fmt=*) tmp
-            if (tmp == -1) stop " Error: Orbit library already finished or orbit &
+            if (tmp == -1) error stop " Error: Orbit library already finished or orbit &
                  & library in inconsistent state"
             call integrator_set_current(tmp)
             close (unit=out_handle + 1, iostat=error)
-            if (error /= 0) stop "  Error closing status file."
+            if (error /= 0) error stop "  Error closing status file."
 
             ! Checking if orbit library file exists
             open (unit=out_handle, iostat=error, file=out_file, action="write", &
                  & status="old", position="append", form="unformatted")
-            if (error /= 0) stop "  Error opening library file. Does it exist?"
+            if (error /= 0) error stop "  Error opening library file. Does it exist?"
             close (unit=out_handle, iostat=error)
-            if (error /= 0) stop "  Error closing library file."
+            if (error /= 0) error stop "  Error closing library file."
             print *, "  * Resuming with orbit :", tmp + 1
         end if
 
@@ -2510,22 +2510,22 @@ contains
         if (out_handle /= 0) then
             open (unit=out_handle, iostat=error, file=out_file, action="write", &
                  & status="old", position="append", form="unformatted")
-            if (error /= 0) stop "  Error opening file."
+            if (error /= 0) error stop "  Error opening file."
             write (unit=out_handle, iostat=error) " "
-            if (error /= 0) stop "  Error writing to file. Disk full?"
+            if (error /= 0) error stop "  Error writing to file. Disk full?"
             close (unit=out_handle, iostat=error)
-            if (error /= 0) stop "  Error closing file."
+            if (error /= 0) error stop "  Error closing file."
         end if
 
         ! Update the temp file to finished status
         open (unit=out_handle + 1, iostat=error, file=out_tmp_file, action="write", &
              & status="old", position="rewind")
-        if (error /= 0) stop "  Error opening status file."
+        if (error /= 0) error stop "  Error opening status file."
         write (unit=out_handle + 1, fmt=*, iostat=error) - 1_i4b, "orbit library &
              & finished ", integrator_current
-        if (error /= 0) stop "  Error writing to status file."
+        if (error /= 0) error stop "  Error writing to status file."
         close (unit=out_handle + 1, iostat=error)
-        if (error /= 0) stop "  Error closing status file."
+        if (error /= 0) error stop "  Error closing status file."
 
         print *, " * Finished closing files"
 
@@ -2541,31 +2541,31 @@ contains
         ! Update the temp file to writing status
         open (unit=out_handle + 1, iostat=error, file=out_tmp_file, action="write", &
              & status="old", position="rewind")
-        if (error /= 0) stop "  Error opening status file."
+        if (error /= 0) error stop "  Error opening status file."
         write (unit=out_handle + 1, fmt=*, iostat=error) - 1_i4b, "Writing orbit: ", &
              & integrator_current - 1
-        if (error /= 0) stop "  Error writing to status file."
+        if (error /= 0) error stop "  Error writing to status file."
         close (unit=out_handle + 1, iostat=error)
-        if (error /= 0) stop "  Error closing status file."
+        if (error /= 0) error stop "  Error closing status file."
 
         ! Write the orbit to the *binary* output file (typically orblib.dat).
         open (unit=out_handle, iostat=error, file=out_file, action="write", &
              & status="old", position="append", form="unformatted")
-        if (error /= 0) stop "  Error opening file."
+        if (error /= 0) error stop "  Error opening file."
         call integrator_write(out_handle)
         call qgrid_write(out_handle)
         call histogram_write(out_handle)
         close (unit=out_handle, iostat=error)
-        if (error /= 0) stop "  Error closing file."
+        if (error /= 0) error stop "  Error closing file."
 
         ! Update the temp file to intermediate status
         open (unit=out_handle + 1, iostat=error, file=out_tmp_file, action="write", &
              & status="old", position="rewind")
-        if (error /= 0) stop "  Error opening status file."
+        if (error /= 0) error stop "  Error opening status file."
         write (unit=out_handle + 1, fmt=*, iostat=error) integrator_current
-        if (error /= 0) stop "  Error writing to status file."
+        if (error /= 0) error stop "  Error writing to status file."
         close (unit=out_handle + 1, iostat=error)
-        if (error /= 0) stop "  Error closing status file."
+        if (error /= 0) error stop "  Error closing status file."
 
     end subroutine output_write
 
@@ -2615,7 +2615,7 @@ contains
             call output_setup()
         else
             print *, "This version is not understood by this program"
-            STOP "program terminated in high_level:setup"
+            error stop "program terminated in high_level:setup"
         end if
 
         print *, "  ** Setup Finished"

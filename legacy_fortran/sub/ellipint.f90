@@ -17,7 +17,7 @@ contains
          C1=1.0/24.0,C2=0.1,C3=3.0/44.0,C4=1.0/14.0  
     REAL (kind=dp) :: alamb,ave,delx,dely,delz,e2,e3,sqrtx,sqrty,sqrtz,xt,yt,zt 
     if(min(x,y,z) < 0.0.or.min(x+y,x+z,y+z) < TINY.or.max(x,y,z) > BIG)&
-         stop "invalid arguments in rf"
+         error stop "invalid arguments in rf"
     xt=x
     yt=y
     zt=z
@@ -49,7 +49,7 @@ contains
     REAL (kind=dp) :: alamb,ave,delx,dely,delz,ea,eb,ec,ed,ee,fac,&
          sqrtx,sqrty,sqrtz,sum,xt,yt,zt 
     if(min(x,y) < 0.0.or.min(x+y,z) < TINY.or.max(x,y,z) > BIG)&
-         stop "invalid arguments in rd"
+         error stop "invalid arguments in rd"
     xt=x
     yt=y
     zt=z

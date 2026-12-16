@@ -37,7 +37,7 @@ contains
             call ip_init_recip()
             call ip_save()
             call ip_testaccuracy(error)
-            if (error /= 0) stop "failed to setup interpolation grid"
+            if (error /= 0) error stop "failed to setup interpolation grid"
         end if
         print *, "  * Potential interpolation setup (C2 tricubic B-spline + analytic BH/DM)"
     end subroutine ip_setup
@@ -60,7 +60,7 @@ contains
             call ip_init_recip()
             call ip_save()
             call ip_testaccuracy(error)
-            if (error /= 0) stop "failed to setup interpolation grid"
+            if (error /= 0) error stop "failed to setup interpolation grid"
         end if
         print *, "  * Potential interpolation setup (C2 tricubic B-spline + analytic BH/DM, bar)"
     end subroutine ip_setup_bar
@@ -229,7 +229,7 @@ contains
             sqrt(rmin2)/conversion_factor, " rmax=", sqrt(rmax2)/conversion_factor, &
             " rlogstep=", rlogstep
         if (rlogpolmax <= rlogminp .or. rlogstep > 0.05_dp) then
-            stop "interpolpot: invalid radial grid span or step (unit mismatch?)"
+            error stop "interpolpot: invalid radial grid span or step (unit mismatch?)"
         end if
 
         tinyval = 1.0e-6_dp

@@ -320,7 +320,7 @@ contains
 
         print *, "Finding inner tubes"
 
-        if (nI2 <= 3) stop "nI2 is smaller then 4"
+        if (nI2 <= 3) error stop "nI2 is smaller then 4"
 
         irregular(:) = 0
         do j = 1, nEner
@@ -401,7 +401,7 @@ contains
         integer(kind=i2b) ::i1, i2
 
         print *, "Finding outer tubes"
-        if (nI2 <= 3) stop "nI2 is smaller then 4"
+        if (nI2 <= 3) error stop "nI2 is smaller then 4"
 
         ! if we cannot find the outer thin tubes use equipotential.
         boundmid(:, :) = boundout(:, :)
@@ -500,7 +500,7 @@ contains
                         ! Sanity check on the boundaries
                         if (rbi .ge. rbu) then
                             print *, 'inner boundary ', rbi, ' bigger than outer boundary ', rbu
-                            stop 'inner boundary bigger than outer boundary'
+                            error stop 'inner boundary bigger than outer boundary'
                         end if
                         if (rg .le. rbi .or. rg .ge. rbu) rg = 0.5*(rbi + rbu)
 
@@ -584,7 +584,7 @@ contains
             if (i > 60000_i4b) then
                 print *, E, emn, emx
                 print *, R, rmn, rmx, 1.5_dp*Req, 0.01_dp*Req
-                stop "Can not find R_eq"
+                error stop "Can not find R_eq"
             end if
 
         end do
@@ -705,13 +705,13 @@ contains
              &                  WORK, LWORK, IWORK, LIWORK, RPAR, IPAR, IDID)
         select case (IDID)
         case (-1)
-            stop "integrator:  INPUT IS NOT CONSISTENT,"
+            error stop "integrator:  INPUT IS NOT CONSISTENT,"
         case (-2)
-            stop "integrator:  LARGER NMAX IS NEEDED,"
+            error stop "integrator:  LARGER NMAX IS NEEDED,"
         case (-3)
-            stop "integrator:  STEP SIZE BECOMES TOO SMALL."
+            error stop "integrator:  STEP SIZE BECOMES TOO SMALL."
         case (-4)
-            stop "integrator:  PROBLEM IS PROBABLY STIFF (INTERRUPTED)."
+            error stop "integrator:  PROBLEM IS PROBABLY STIFF (INTERRUPTED)."
         case default
             ! Integrating went ok!
         end select
@@ -887,13 +887,13 @@ contains
              &                  WORK, LWORK, IWORK, LIWORK, RPAR, IPAR, IDID)
         select case (IDID)
         case (-1)
-            stop "integrator:  INPUT IS NOT CONSISTENT,"
+            error stop "integrator:  INPUT IS NOT CONSISTENT,"
         case (-2)
-            stop "integrator:  LARGER NMAX IS NEEDED,"
+            error stop "integrator:  LARGER NMAX IS NEEDED,"
         case (-3)
-            stop "integrator:  STEP SIZE BECOMES TOO SMALL."
+            error stop "integrator:  STEP SIZE BECOMES TOO SMALL."
         case (-4)
-            stop "integrator:  PROBLEM IS PROBABLY STIFF (INTERRUPTED)."
+            error stop "integrator:  PROBLEM IS PROBABLY STIFF (INTERRUPTED)."
         case default
             ! Integrating went ok!
         end select

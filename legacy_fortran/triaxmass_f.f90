@@ -103,7 +103,7 @@ contains
             res = 0.0e0
         end if
         if (ifail /= 0) print *, ifail, res, acc
-        if (ifail /= 0 .and. ifail /= 2) stop "integrator failed"
+        if (ifail /= 0 .and. ifail /= 2) error stop "integrator failed"
     end subroutine intrin_spher_grid
 
     subroutine intrin_spher()
@@ -194,7 +194,7 @@ contains
         real(kind=dp) :: res
 
         nr = nener/orbit_dithering
-        if (nr > size(radmass)) stop 'increase arraysize radmass'
+        if (nr > size(radmass)) error stop 'increase arraysize radmass'
         print *, nr
         do i = 1, nr
             quad_lr(i) = 10.0_dp**(rLogMin + (rLogMax - rLogMin)*(i - 2.0)/(nr - 1.0))

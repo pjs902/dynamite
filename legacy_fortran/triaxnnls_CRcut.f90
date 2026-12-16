@@ -133,7 +133,7 @@ contains
         print *, smom1, sph1, sth1, slr1
         smom1 = 16
         if (slr1*sth1*sph1 /= massconstr) &
-            stop " The number of mass constraints is not the same"
+            error stop " The number of mass constraints is not the same"
         ! remember that N bins have N+1 boundaries
         allocate (quad_lr(slr1 + 1), quad_lth(sth1 + 1), quad_lph(sph1 + 1), &
                   quad_light(smom1, sph1, sth1, slr1))
@@ -178,7 +178,7 @@ contains
         deallocate (quad_lr, quad_lth, quad_lph)
 
         if (nconstr /= nconstrl(1) .or. nconstr /= nconstrl(2)) &
-            stop " number of apertures is not consistent"
+            error stop " number of apertures is not consistent"
 
         norbtotal = 2*norb(1) + norb(2)
 
@@ -206,7 +206,7 @@ contains
                     read_from = qgrid_unit2
                 end if
                 read (read_from) t1, orbnumbers(1:4)
-                if (t1 /= j) stop " orbit number does not match"
+                if (t1 /= j) error stop " orbit number does not match"
                 read (unit=read_from) orbtypes(:)
                 read (unit=read_from) quad_light(:, :, :, :)
 
@@ -249,7 +249,7 @@ contains
 
                     do l = 1, nconstr ! loop over aperture
                         !orbmat(massconstr+l,orboffset)=sum(velhist(:,l))
-                        if (sum(velhist(:, l)) < 0.0) stop "sum is less then zero"
+                        if (sum(velhist(:, l)) < 0.0) error stop "sum is less then zero"
                         if (sum(velhist(:, l)) > 0.0_dp) then
                             ! Store aperture mass
                             orbmat(massconstr + 1 + l, orboffset) = sum(velhist(:, l))
@@ -419,7 +419,7 @@ contains
                 do k = 1, nmass3
                     if (intrinsicmass(i, j, k) > 0.0_dp .and. intrinsicmass(i, j, k) < minmass) &
                         minmass = intrinsicmass(i, j, k)
-                    if (intrinsicmass(i, j, k) < 0.0_dp) stop " grid mass is less then zero!"
+                    if (intrinsicmass(i, j, k) < 0.0_dp) error stop " grid mass is less then zero!"
                 end do
             end do
         end do
@@ -438,7 +438,7 @@ contains
         read (unit=41, fmt=*) i
         print *, " Number of energies:"
         print *, i, "=", nEner/orbit_dithering
-        if (i /= nEner/orbit_dithering) stop 'number of energies dont match'
+        if (i /= nEner/orbit_dithering) error stop 'number of energies dont match'
         read (unit=41, fmt=*) enermass(:)
         close (unit=41)
 
@@ -461,7 +461,7 @@ contains
         allocate (apermass(nconstr))
         do i = 1, nconstr
             read (unit=43, fmt=*, iostat=ios) tmp, apermass(i)
-            if (ios /= 0) stop "error reading aperture masses"
+            if (ios /= 0) error stop "error reading aperture masses"
         end do
         close (unit=43)
 
@@ -478,7 +478,7 @@ contains
         open (unit=44, file=infile, status="old", action="read", position="rewind")
         read (unit=44, fmt=*) ntemp
         print *, "ntemp,nconstr", ntemp, nconstr, hermax
-        if (ntemp /= nconstr) stop "input error in GET_KinDATA"
+        if (ntemp /= nconstr) error stop "input error in GET_KinDATA"
 
         allocate (velmom(nconstr, hermax), dvelmom(nconstr, hermax))
         ! read the input data
@@ -494,8 +494,8 @@ contains
         end do
 
         ! this maximum error exist because this is what it sets zero error's to.
-        if (maxval(dvelmom) > 1.0e32_dp) stop " maximum error on kinematics exceeded"
-        if (minval(dvelmom) .le. 0.0_dp) stop " min error on kin is less than zero"
+        if (maxval(dvelmom) > 1.0e32_dp) error stop " maximum error on kinematics exceeded"
+        if (minval(dvelmom) .le. 0.0_dp) error stop " min error on kin is less than zero"
 
         close (unit=44)
 
@@ -582,7 +582,7 @@ contains
 
             print *, "Adding regularization"
 
-            if (reguldelta <= 0.0_dp) stop " zero regularization not implemented"
+            if (reguldelta <= 0.0_dp) error stop " zero regularization not implemented"
 
             ! add error to the whole range to avoid devide by zero.
             econ(nconstr*(hermax + 1) + massconstr + 1:convecl) = 1.0_dp
@@ -684,7 +684,7 @@ contains
         nreg = nreg + 1
         row = nconstr*(hermax + 1) + massconstr + 1 + nreg
 
-        if (row > convecl) stop " array to small for regularization"
+        if (row > convecl) error stop " array to small for regularization"
 
         con(row) = 0.0_dp + (r - 0.5_dp)*reguldelta*1.0e-5
         econ(row) = reguldelta
@@ -762,7 +762,7 @@ contains
         b(:) = con(:)/econ(:)
 
         do it = 1, size(con)
-            if (econ(it) <= 0.0_dp) stop "Zero error"
+            if (econ(it) <= 0.0_dp) error stop "Zero error"
             orbmat(it, :) = orbmat(it, :)/econ(it)
         end do
 
@@ -909,7 +909,7 @@ contains
         con(a:b) = con(a:b)/econ(a:b)
         do it = a, b
             if (econ(it) <= 0.0_dp) print *, "Zero error in ", it, econ(it)
-            if (econ(it) <= 0.0_dp) stop "Zero error"
+            if (econ(it) <= 0.0_dp) error stop "Zero error"
             orbmat(it, :) = orbmat(it, :)/econ(it)
         end do
 
@@ -998,11 +998,11 @@ contains
         real(kind=dp) :: mxv
 
         n = size(obsmat, 2)
-        if (size(obsmat, 2) /= size(fixmat, 2)) stop ' fixmat wrong size'
-        if (size(cons) /= size(obsmat, 1)) stop ' cons wrong size'
+        if (size(obsmat, 2) /= size(fixmat, 2)) error stop ' fixmat wrong size'
+        if (size(cons) /= size(obsmat, 1)) error stop ' cons wrong size'
         m = size(fixmat, 1)
-        if (m /= size(conf)) stop '  conf wrong size'
-        if (m /= size(econf)) stop ' econf wrong size'
+        if (m /= size(conf)) error stop '  conf wrong size'
+        if (m /= size(econf)) error stop ' econf wrong size'
 
         print *, "n,m,obs:", n, m, size(cons)
         ! start problem data
@@ -1052,7 +1052,7 @@ contains
 
         !print*,'Converting A to row sparse'
         call QPT_A_from_C_to_S(p, stat)
-        IF (stat /= 0) STOP ' Failed to Convert'
+        IF (stat /= 0) error stop ' Failed to Convert'
 
         print *, 'Computing H'
         allocate (tmpmat(n, n))
@@ -1089,7 +1089,7 @@ contains
         deallocate (tmpmat)
         print *, 'Converting H to row sparse'
         call QPT_H_from_C_to_S(p, stat)
-        IF (stat /= 0) STOP ' Failed to Convert'
+        IF (stat /= 0) error stop ' Failed to Convert'
 
         print *, 'Calling Solver'
         !  presolve
@@ -1206,7 +1206,7 @@ contains
 
         do it = 1, size(con)
             if (econ(it) <= 0.0_dp) print *, "Zero error in ", it, econ(it)
-            if (econ(it) <= 0.0_dp .and. it > 1) stop "Zero error"
+            if (econ(it) <= 0.0_dp .and. it > 1) error stop "Zero error"
             orbmat(it, :) = orbmat(it, :)/econ(it)
         end do
 
@@ -1438,7 +1438,7 @@ contains
         read (unit=hist_unit2) nconstrl(2), nvhist(2), dvhist(2)
 
         if (nvhist(1) /= nvhist(2) .or. dvhist(1) /= dvhist(2)) &
-            stop " Velocity histograms of both libs are inconsistent"
+            error stop " Velocity histograms of both libs are inconsistent"
 
         norbtotal = 2*norb(1) + norb(2)
 
@@ -1465,7 +1465,7 @@ contains
                     read_from = qgrid_unit2
                 end if
                 read (unit=read_from) t1, t2, t3, t4
-                if (t1 /= j) stop " orbit number does not match"
+                if (t1 /= j) error stop " orbit number does not match"
                 read (unit=read_from) orbtypes(:)
                 read (unit=read_from) quad_light(:, :, :, :)
                 velhist(:, :) = 0.0_dp
@@ -1489,7 +1489,7 @@ contains
                     orboffset = orboffset + 1
                     ! Check if we cruise the orbits the same way:
                     if (orbinmat(orboffset) /= (j + (i - 1)*norb(1))*k) &
-                        stop "  ?!? Reading different orbit library?"
+                        error stop "  ?!? Reading different orbit library?"
 
                     ! In the normal case all orbits qualify.
                     orb_qualify = 1
@@ -1727,7 +1727,7 @@ contains
 
             !stop ' FIXME: Read mass_radmass.dat file to get approx energy weights'
 
-            if (reguldelta <= 0.0_dp) stop " zero regularization not implemented"
+            if (reguldelta <= 0.0_dp) error stop " zero regularization not implemented"
 
             ! add error to the whole range to avoid devide by zero.
             econ(nconstr*(hermax + 1) + massconstr + 1:convecl) = 1.0_dp
@@ -1755,7 +1755,7 @@ contains
                 nreg = nreg + 1
                 row = nconstr*(hermax + 1) + massconstr + 1 + nreg
 
-                if (row > convecl) stop " array to small for regularization"
+                if (row > convecl) error stop " array to small for regularization"
 
                 con(row) = abelorb(6, i)
                 econ(row) = maxval((/reguldelta, rnorm/))
@@ -1827,7 +1827,7 @@ program triaxnnls
     i = 0
     read (unit=*, fmt=*) i
     print *, i
-    if (i < 0 .or. i > 6) stop " Input not valid."
+    if (i < 0 .or. i > 6) error stop " Input not valid."
 
     print *, "Starting Solver"
 

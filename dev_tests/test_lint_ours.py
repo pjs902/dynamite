@@ -48,6 +48,7 @@ CLEAN: tuple[str, ...] = (
     "dev_tests/test_admm_relaxation.py",
     "dev_tests/test_array_contracts.py",
     "dev_tests/test_combine_mirror_aperture_locality.py",
+    "dev_tests/test_fast_orblib_bounds.py",
     "dev_tests/test_fit_exclude_sets.py",
     "dev_tests/test_gram_aperture_groups.py",
     "dev_tests/test_hold_across_passes.py",

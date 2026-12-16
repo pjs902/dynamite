@@ -254,6 +254,58 @@ if os.path.isfile(_SO_PATH):
         _LIB = None
 
 
+def _check_index(idx: np.ndarray, n: int, what: str) -> None:
+    """Index arrays go to C unchecked, so check them here: every entry in [0, n)."""
+    if idx.size and (int(idx.min()) < 0 or int(idx.max()) >= n):
+        raise IndexError(f"{what}: indices [{int(idx.min())}, {int(idx.max())}] outside [0, {n})")
+
+
+def _check_pm_records(  # noqa: PLR0913  # the record arrays of scatter_pm_hist
+    buf: Shaped[np.ndarray, " b"],
+    norb: int,
+    n_ap_file: int,
+    ks: I64,
+    ka: I64,
+    recs: tuple[I64, I64, I64, I64, I64],
+    centre: tuple[int, int],
+    out_shape: tuple[int, ...],
+) -> None:
+    """Every write and read of :func:`scatter_pm_hist`'s C kernel inside ``out`` and ``buf``."""
+    start, ivmin0, ivmin1, n0, nv = recs
+    n_rec = norb * n_ap_file
+    if out_shape[0] < norb or min(a.size for a in recs) < n_rec:
+        raise IndexError(f"scatter_pm_hist: {norb} orbits x {n_ap_file} apertures exceed out or the record arrays")
+    _check_index(ks, n_ap_file, "scatter_pm_hist kept_slots")
+    _check_index(ka, out_shape[3], "scatter_pm_hist kept_local_ap")
+    k = (np.arange(norb, dtype=np.int64)[:, None] * n_ap_file + ks[None, :]).ravel()
+    k = k[nv[k] > 0]
+    if k.size == 0:
+        return
+    rows, cols = ivmin0[k] + centre[0], ivmin1[k] + centre[1]
+    bad = (
+        (n0[k] <= 0)
+        | (rows < 0)
+        | (rows + n0[k] > out_shape[1])
+        | (cols < 0)
+        | (cols + nv[k] // np.maximum(n0[k], 1) > out_shape[2])
+        | (start[k] < 0)
+        | (start[k] * 4 + nv[k] * 8 > buf.size)
+    )
+    if bad.any():
+        raise IndexError(f"scatter_pm_hist: {int(bad.sum())} records fall outside the histogram or the buffer")
+
+
+def _check_pack(src: np.ndarray, r0: int, m: int, econ: np.ndarray, out_C: np.ndarray) -> None:
+    """Columns [r0, r0 + m) of the C-ordered ``src`` (n_orbs, stride) into ``out_C`` (m, n_orbs)."""
+    if not (src.flags["C_CONTIGUOUS"] and out_C.flags["C_CONTIGUOUS"]) or out_C.dtype != np.float64:
+        raise IndexError("pack_kin_block_and_nnz: src and out_C must be C-contiguous, out_C float64")
+    if r0 < 0 or r0 + m > src.shape[1] or econ.size < m or out_C.shape != (m, src.shape[0]):
+        raise IndexError(
+            f"pack_kin_block_and_nnz: rows [{r0}, {r0 + m}) of src {src.shape}, "
+            f"econ ({econ.size},), out_C {out_C.shape}"
+        )
+
+
 def _loaded() -> ctypes.CDLL:
     """``_LIB`` for callers that already checked :func:`available` (None still fails on attribute access)."""
     return cast("ctypes.CDLL", _LIB)
@@ -379,6 +431,9 @@ def scatter_add_upper(G: Float[np.ndarray, "n n"], sub: Float[np.ndarray, "m m"]
     n = G.shape[0]
     m = sub.shape[0]
     idx64 = np.ascontiguousarray(idx, dtype=np.int64)
+    if G.shape != (n, n) or sub.shape != (m, m) or idx64.size != m:
+        raise IndexError(f"scatter_add_upper: G {G.shape}, sub {sub.shape}, idx ({idx64.size},) do not match")
+    _check_index(idx64, n, "scatter_add_upper idx")
     if _LIB is not None:
         if sub.dtype == np.float64:
             _LIB.scatter_add_upper_f64(
@@ -457,6 +512,8 @@ def sparse_ata_upper_f64(A_sp: F64Mat, G: Float[np.ndarray, "n n"]) -> None:
     assert G.flags["F_CONTIGUOUS"]
     assert G.dtype == np.float64
     A_c = np.ascontiguousarray(A_sp, dtype=np.float64)
+    if G.shape != (A_c.shape[1], A_c.shape[1]):
+        raise IndexError(f"sparse_ata_upper_f64: G {G.shape} for A {A_c.shape}")
     _LIB.dense_rowmajor_sparse_ata_upper_f64(
         A_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
         int(A_c.shape[0]),
@@ -484,6 +541,9 @@ def scatter_pm_hist(  # noqa: PLR0913  # mirrors the C signature; frozen
         return False
     ks = np.ascontiguousarray(kept_slots, dtype=np.int64)
     ka = np.ascontiguousarray(kept_local_ap, dtype=np.int64)
+    if ks.size != ka.size:
+        raise IndexError(f"scatter_pm_hist: {ks.size} kept slots but {ka.size} local apertures")
+    _check_pm_records(buf, norb, n_ap_file, ks, ka, (start, ivmin0, ivmin1, n0, nv), (centre0, centre1), out.shape)
     nv0, nv1, na = out.shape[1], out.shape[2], out.shape[3]
     if out.dtype == np.float64:
         fn, ctype = _LIB.scatter_pm_hist_c, ctypes.c_double
@@ -518,6 +578,8 @@ def set_omp_threads(n: int) -> None:
 
 def potrs_lower_f64(L: Float[np.ndarray, "n n"], b: Float[np.ndarray, "n ..."]) -> Float[np.ndarray, " n"]:
     x = np.array(b, dtype=np.float64, copy=True).ravel()
+    if L.shape != (x.size, x.size):
+        raise IndexError(f"potrs_lower_f64: L {L.shape} for b of size {x.size}")
     _loaded().potrs_lower_f64_omp(
         L.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
         int(L.shape[0]),
@@ -531,6 +593,7 @@ def pack_kin_block_and_nnz_f32(
 ) -> Int[np.ndarray, " m"]:
     rnnz = np.empty(int(m), dtype=np.int32)
     e = np.ascontiguousarray(econ, dtype=np.float64)
+    _check_pack(src, r0, m, e, out_C)
     _loaded().pack_kin_block_and_nnz_f32_c(
         src.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
         int(src.shape[0]),
@@ -546,6 +609,9 @@ def pack_kin_block_and_nnz_f32(
 
 def sparse_ata_upper_rows_f64(A_C: F64Mat, rows: Int[np.ndarray, " k"], G: Float[np.ndarray, "n n"]) -> None:
     r64 = np.ascontiguousarray(rows, dtype=np.int64)
+    _check_index(r64, A_C.shape[0], "sparse_ata_upper_rows_f64 rows")
+    if G.shape != (A_C.shape[1], A_C.shape[1]):
+        raise IndexError(f"sparse_ata_upper_rows_f64: G {G.shape} for A {A_C.shape}")
     _loaded().sparse_ata_upper_rows_f64_c(
         A_C.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
         int(A_C.shape[1]),
@@ -557,6 +623,7 @@ def sparse_ata_upper_rows_f64(A_C: F64Mat, rows: Int[np.ndarray, " k"], G: Float
 
 def active_cols_rows_f64(A_C: F64Mat, rows: Int[np.ndarray, " k"]) -> Int[np.ndarray, " c"]:
     r64 = np.ascontiguousarray(rows, dtype=np.int64)
+    _check_index(r64, A_C.shape[0], "active_cols_rows_f64 rows")
     out = np.empty(A_C.shape[1], dtype=np.int64)
     k = int(
         _loaded().active_cols_rows_f64_c(
@@ -575,6 +642,7 @@ def pack_kin_block_and_nnz_f64(
 ) -> Int[np.ndarray, " m"]:
     rnnz = np.empty(int(m), dtype=np.int32)
     e = np.ascontiguousarray(econ, dtype=np.float64)
+    _check_pack(src, r0, m, e, out_C)
     _loaded().pack_kin_block_and_nnz_f64_c(
         src.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
         int(src.shape[0]),
@@ -593,6 +661,8 @@ def gather_rows_cols_c_to_c(
 ) -> Float[np.ndarray, "r c"]:
     r64 = np.ascontiguousarray(rows, dtype=np.int64)
     c64 = np.ascontiguousarray(cols, dtype=np.int64)
+    _check_index(r64, A_C.shape[0], "gather_rows_cols_c_to_c rows")
+    _check_index(c64, A_C.shape[1], "gather_rows_cols_c_to_c cols")
     if dtype == np.float32:
         out = np.empty((r64.size, c64.size), dtype=np.float32, order="C")
         _loaded().gather_rows_cols_c_to_c_f32_c(
@@ -620,6 +690,7 @@ def gather_rows_cols_c_to_c(
 
 def gather_rows_c_f64(A_C: F64Mat, rows: Int[np.ndarray, " r"]) -> Float[np.ndarray, "r n"]:
     r64 = np.ascontiguousarray(rows, dtype=np.int64)
+    _check_index(r64, A_C.shape[0], "gather_rows_c_f64 rows")
     out = np.empty((r64.size, A_C.shape[1]), dtype=np.float64, order="C")
     _loaded().gather_rows_c_f64_c(
         A_C.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
