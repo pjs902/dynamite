@@ -378,9 +378,13 @@ class ModelIterator(object):
                                    phase='chi2_ext')
                 for i, row in enumerate(rows_with_no_chi2_ext):
                     chi2, kinchi2, kinmapchi2, chi2_ext, time = output[i]
-                    all_models.table[row]['chi2'] += chi2
-                    all_models.table[row]['kinchi2'] += kinchi2
-                    all_models.table[row]['kinmapchi2'] += kinmapchi2
+                    # get_missing_chi2_ext returns TOTALS (the model's chi2
+                    # re-read from its weights, plus chi2_ext): assign, don't
+                    # add -- `+=` doubled kinchi2/chi2 of every re-solved row
+                    # (sBH_GP_grid_v4 iteration 4, 2026-11-15)
+                    all_models.table[row]['chi2'] = chi2
+                    all_models.table[row]['kinchi2'] = kinchi2
+                    all_models.table[row]['kinmapchi2'] = kinmapchi2
                     all_models.table[row]['chi2_ext_added'] = chi2_ext
                     all_models.table[row]['time_modified'] = time
                     directory = all_models.table[row]['directory']
