@@ -1,0 +1,14 @@
+# Strict ty config for OUR code in this fork only (see dev_tests/test_lint_ours.py).
+[environment]
+python-version = "3.10"
+extra-paths = ["dev_tests"]
+
+[analysis]
+# optional dependency (initial_conditions: actions), not pip-installable in the lint env
+allowed-unresolved-imports = ["agama"]
+
+[rules]
+# Strictest gate: every diagnostic is an error.
+all = "error"
+# typing.override needs Python 3.12 (or a typing_extensions dependency); the package supports 3.10.
+missing-override-decorator = "ignore"

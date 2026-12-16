@@ -87,12 +87,13 @@ def test_alpha_one_is_identical_to_unrelaxed():
     problem stalls its dual residual above 1e-9, so both runs stop at the
     cap -- with identical trajectories, which is exactly what is pinned."""
     P, q, eq_coeff, m = _gram()
-    kw = dict(eq_coeff=eq_coeff, eq_rhs=m, max_iters=2000, tol=1e-9)
+    kw = {"eq_coeff": eq_coeff, "eq_rhs": m, "max_iters": 2000, "tol": 1e-9}
     s_plain = AdmmNonNegSolver(P, q, **kw)
     s_one = AdmmNonNegSolver(P, q, alpha=1.0, **kw)
     assert s_one.iterations == s_plain.iterations == 2000
     assert np.array_equal(s_one.beta, s_plain.beta)
-    assert s_one.r_pri == s_plain.r_pri and s_one.r_dual == s_plain.r_dual
+    assert s_one.r_pri == s_plain.r_pri
+    assert s_one.r_dual == s_plain.r_dual
     assert s_one.alpha == 1.0
 
 
@@ -118,28 +119,22 @@ def test_alpha_changes_trajectory_not_the_answer():
         rel = np.linalg.norm(s.beta - ref.beta) / np.linalg.norm(ref.beta)
         assert rel < 2e-2, (alpha, rel)
         iters[alpha] = s.iterations
-    assert any(n != ref.iterations for n in iters.values()), (
-        f"alpha never engaged: all iters == {ref.iterations}"
-    )
+    assert any(n != ref.iterations for n in iters.values()), f"alpha never engaged: all iters == {ref.iterations}"
 
 
 def test_alpha_agrees_with_cvxopt_on_chi2():
     """Independent-algorithm anchor per alpha: chi2 must match cvxopt
     within the same 1e-6 relative standard as the unrelaxed solver."""
     P, q, eq_coeff, m = _gram()
-    s_cvx = CvxoptNonNegSolver(
-        P, q, eq_coeff=eq_coeff, eq_rhs=m, tol=1e-12, maxiters=200
-    )
+    s_cvx = CvxoptNonNegSolver(P, q, eq_coeff=eq_coeff, eq_rhs=m, tol=1e-12, maxiters=200)
     assert s_cvx.success
 
     def chi2(w):
         return float(0.5 * w @ (P @ w) + q @ w)
 
     c_cvx = chi2(s_cvx.beta)
-    for alpha in (1.0,) + ALPHAS:
-        s = AdmmNonNegSolver(
-            P, q, eq_coeff=eq_coeff, eq_rhs=m, max_iters=20000, tol=5e-6, alpha=alpha
-        )
+    for alpha in (1.0, *ALPHAS):
+        s = AdmmNonNegSolver(P, q, eq_coeff=eq_coeff, eq_rhs=m, max_iters=20000, tol=5e-6, alpha=alpha)
         assert s.success, (alpha, s.status)
         c = chi2(s.beta)
         assert abs(c - c_cvx) <= 1e-6 * max(abs(c_cvx), 1.0), (alpha, c)
@@ -150,10 +145,8 @@ def test_alpha_out_of_range_raises(bad):
     """alpha outside (0, 2) has no convergence guarantee -- reject it
     loudly rather than silently diverging or (at 0) freezing."""
     P, q, eq_coeff, m = _gram()
-    with pytest.raises(ValueError):
-        AdmmNonNegSolver(
-            P, q, eq_coeff=eq_coeff, eq_rhs=m, max_iters=100, tol=1e-6, alpha=bad
-        )
+    with pytest.raises(ValueError):  # noqa: PT011  # any ValueError is the contract
+        AdmmNonNegSolver(P, q, eq_coeff=eq_coeff, eq_rhs=m, max_iters=100, tol=1e-6, alpha=bad)
 
 
 if __name__ == "__main__":
@@ -168,7 +161,7 @@ if __name__ == "__main__":
     for _bad in (0.0, -0.5, 2.0, 2.5):
         try:
             test_alpha_out_of_range_raises(_bad)
-        except TypeError:
-            raise AssertionError(f"alpha={_bad} must raise ValueError")
+        except TypeError:  # noqa: PERF203  # script mode, four iterations
+            raise AssertionError(f"alpha={_bad} must raise ValueError") from None
     print("alpha range OK")
     print("test_admm_relaxation OK")

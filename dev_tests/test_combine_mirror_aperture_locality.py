@@ -23,7 +23,6 @@ Run from the repo root:
 """
 
 import logging
-import types
 
 import numpy as np
 import pytest
@@ -58,8 +57,7 @@ def _pair(ndim, n_ap, norb_t=4, norb_b=3, seed=20260907):
         cls = dyn_kin.Histogram2D
         shape_t, shape_b = (norb_t, 5, 5, n_ap), (norb_b, 5, 5, n_ap)
         xedg = (edg0, edg1)
-    return (cls(xedg=xedg, y=rng.random(shape_t)),
-            cls(xedg=xedg, y=rng.random(shape_b)))
+    return (cls(xedg=xedg, y=rng.random(shape_t)), cls(xedg=xedg, y=rng.random(shape_b)))
 
 
 def _slice_apertures(hist, sl):
@@ -88,9 +86,7 @@ def test_slice_matches_full(ndim, mirror):
     for start, stop in [(0, 1), (0, 3), (2, 5), (3, 7), (6, 7), (0, n_ap)]:
         sl = slice(start, stop)
         tube_g, box_g = _pair(ndim, n_ap)  # same seed -> same data
-        part = lib.combine_and_mirror_orblibs(
-            _slice_apertures(tube_g, sl), _slice_apertures(box_g, sl),
-            mirror=mirror)
+        part = lib.combine_and_mirror_orblibs(_slice_apertures(tube_g, sl), _slice_apertures(box_g, sl), mirror=mirror)
         assert np.array_equal(part.y, full.y[..., sl]), (
             f"aperture group [{start}:{stop}] differs from the full "
             f"combine sliced the same way (ndim={ndim}, mirror={mirror}) - "
@@ -114,9 +110,7 @@ def test_non_contiguous_aperture_group(ndim):
     full = lib.combine_and_mirror_orblibs(tube, box, mirror=True)
 
     tube_g, box_g = _pair(ndim, n_ap)
-    part = lib.combine_and_mirror_orblibs(
-        _slice_apertures(tube_g, pick), _slice_apertures(box_g, pick),
-        mirror=True)
+    part = lib.combine_and_mirror_orblibs(_slice_apertures(tube_g, pick), _slice_apertures(box_g, pick), mirror=True)
     assert np.array_equal(part.y, full.y[..., pick])
 
 
@@ -133,8 +127,7 @@ def test_dtype_matches_combine_then_downcast(ndim):
     """
     lib = _bare_lib()
     tube, box = _pair(ndim, 4)
-    direct = lib.combine_and_mirror_orblibs(tube, box, mirror=True,
-                                            dtype=np.float32)
+    direct = lib.combine_and_mirror_orblibs(tube, box, mirror=True, dtype=np.float32)
     tube2, box2 = _pair(ndim, 4)
     after = lib.combine_and_mirror_orblibs(tube2, box2, mirror=True)
 
@@ -158,15 +151,11 @@ def test_free_inputs_releases_sources_without_changing_result(ndim):
     kept = lib.combine_and_mirror_orblibs(tube, box, mirror=True)
 
     tube2, box2 = _pair(ndim, 4)
-    freed = lib.combine_and_mirror_orblibs(tube2, box2, mirror=True,
-                                           free_inputs=True)
+    freed = lib.combine_and_mirror_orblibs(tube2, box2, mirror=True, free_inputs=True)
 
     assert tube2.y is None, "free_inputs=True must release tube.y"
     assert box2.y is None, "free_inputs=True must release box.y"
-    assert type(freed) is type(kept), (
-        "returned histogram class must not depend on data released by "
-        "free_inputs"
-    )
+    assert type(freed) is type(kept), "returned histogram class must not depend on data released by free_inputs"
     assert np.array_equal(freed.y, kept.y)
     assert freed.y.shape == kept.y.shape
 

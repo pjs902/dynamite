@@ -17,9 +17,9 @@ Run from the repo root:
 
 import numpy as np
 import pytest
+from test_admm_relaxation import _gram
 
 from dynamite.weight_solvers import AdmmNonNegSolver, _apply_diagonal_ridge
-from test_admm_relaxation import _gram
 
 
 def _solve(precision, tol=1e-7, max_iters=100000, ridge=0.0):
@@ -46,7 +46,11 @@ def test_refuses_in_place_combo():
     P, q, eq_coeff, m = _gram()
     with pytest.raises(ValueError, match="factor_in_place"):
         AdmmNonNegSolver(
-            P, q, eq_coeff=eq_coeff, eq_rhs=m, factor_in_place=True,
+            P,
+            q,
+            eq_coeff=eq_coeff,
+            eq_rhs=m,
+            factor_in_place=True,
             precision="float32",
         )
 

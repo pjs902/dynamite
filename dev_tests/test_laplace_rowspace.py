@@ -10,14 +10,14 @@ and the bound E(w) = sum_a |Lt d|^2 - |R d|^2 >= 0 (d = H_a'w - h0) in ``laplace
 Run from the repo root:
     PYTHONPATH=. pytest dev_tests/test_laplace_rowspace.py
 """
+
 import numpy as np
 import pytest
+from test_laplace_pm import MEANS, _lap_at_data_h0, _toy_lap, make_pm_lap
+from test_relative_pm import N_ORBS, _fake_nnls, _orblib
 
 from dynamite import fitstat_pm as fs
 from dynamite.weight_solvers import NNLS, NormalEquationAccumulator
-
-from test_laplace_pm import MEANS, _lap_at_data_h0, _toy_lap, make_pm_lap
-from test_relative_pm import N_ORBS, _fake_nnls, _orblib
 
 
 def _build(tmp_path, kappa, **kw):
@@ -49,7 +49,8 @@ def _parts(pm, lib, prj, a, kappa):
 def test_rowspace_is_rank_deficient_in_the_toy():
     # the identities below are only informative if some aperture has fewer stars than cells
     from test_relative_pm import NB
-    assert 20 < NB * NB
+
+    assert NB * NB > 20
 
 
 @pytest.mark.parametrize("kappa", [0.0, 10.0])
@@ -63,31 +64,39 @@ def test_block_rows_carry_and_linear_term(tmp_path, kappa):
     fake._laplace_pm_block = NNLS._laplace_pm_block.__get__(fake)
     fake.settings = {"pm_laplace_rowspace_kappa": kappa}
     rec = {"lin": [], "carry": [], "A": [], "b": []}
-    fake._lap_acc = type("A", (), {"chi2_w": None,
-                                   "add": lambda self, A, b: (rec["A"].append(np.array(A)),
-                                                              rec["b"].append(np.array(b))),
-                                   "add_linear": lambda self, c: rec["lin"].append(np.array(c)),
-                                   "add_diag_carry": lambda self, c: rec["carry"].append(np.array(c))})()
+    fake._lap_acc = type(
+        "A",
+        (),
+        {
+            "chi2_w": None,
+            "add": lambda self, A, b: (rec["A"].append(np.array(A)), rec["b"].append(np.array(b))),
+            "add_linear": lambda self, c: rec["lin"].append(np.array(c)),
+            "add_diag_carry": lambda self, c: rec["carry"].append(np.array(c)),
+        },
+    )()
     obs, err = pm.get_observed_values_and_uncertainties({})
     prj = fake.projected_masses[2:]
-    o, e, orb = fake._prepare_kinematic_block(pm, lib.full[1], (obs, err), prj)
-    assert orb is None and not o.any()
+    o, _e, orb = fake._prepare_kinematic_block(pm, lib.full[1], (obs, err), prj)
+    assert orb is None
+    assert not o.any()
     A_all, b_all = np.concatenate(rec["A"]), np.concatenate(rec["b"])
     carry, lin, i = np.zeros(N_ORBS), np.zeros(N_ORBS), 0
     for a in range(3):
-        H, Lt, g, h0, R, delta, V = _parts(pm, lib, prj, a, kappa)
+        H, Lt, g, h0, R, _delta, _V = _parts(pm, lib, prj, a, kappa)
         r = R.shape[0]
         assert r < H.shape[1]
-        rows, dat = A_all[i:i + r].T, b_all[i:i + r]
+        rows, dat = A_all[i : i + r].T, b_all[i : i + r]
         i += r
-        np.testing.assert_allclose(rows @ rows.T, H @ R.T @ R @ H.T, rtol=1e-9,
-                                   atol=1e-9 * np.abs(H @ R.T @ R @ H.T).max())
+        np.testing.assert_allclose(
+            rows @ rows.T, H @ R.T @ R @ H.T, rtol=1e-9, atol=1e-9 * np.abs(H @ R.T @ R @ H.T).max()
+        )
         np.testing.assert_allclose(rows @ dat, H @ R.T @ R @ h0, rtol=1e-9)
         carry += np.einsum("ij,jk,ik->i", H, Lt.T @ Lt - R.T @ R, H)
         lin += H @ g
     np.testing.assert_allclose(np.sum(rec["carry"], axis=0), carry, rtol=1e-6, atol=1e-12 * np.abs(carry).max())
     np.testing.assert_allclose(np.sum(rec["lin"], axis=0), lin, rtol=1e-10)
-    assert i == len(A_all) and A_all.any(axis=1).all()
+    assert i == len(A_all)
+    assert A_all.any(axis=1).all()
 
 
 def test_finalize_column_scaling_includes_the_carry():
@@ -108,11 +117,11 @@ def test_chi2_read_reports_the_full_statistic_and_the_bound(tmp_path):
     prj = fake.projected_masses[2:]
     ref = _lap_at_data_h0(pm, lib, prj, w)
     mass_r2 = (gp.A_mass @ w - gp.b_mass) ** 2
-    set_chi2 = gp.chi2_by_tag["set1/"] - mass_r2[fake.n_intrinsic + 2:].sum()
+    set_chi2 = gp.chi2_by_tag["set1/"] - mass_r2[fake.n_intrinsic + 2 :].sum()
     assert set_chi2 == pytest.approx(ref, rel=1e-8, abs=1e-6)
     E = 0.0
     for a in range(3):
-        H, Lt, g, h0, R, delta, V = _parts(pm, lib, prj, a, kappa)
+        H, Lt, _g, h0, R, _delta, _V = _parts(pm, lib, prj, a, kappa)
         d = H.T @ w - h0
         E += np.sum((Lt @ d) ** 2) - np.sum((R @ d) ** 2)
     assert E > 0
@@ -132,18 +141,19 @@ def test_accumulator_drops_all_zero_rows(tmp_path):
     acc.add(np.asfortranarray(A), b)
     np.testing.assert_allclose(np.triu(acc.G), np.triu(ref.G), rtol=1e-14)
     np.testing.assert_allclose(acc.v, ref.v, rtol=1e-14)
-    assert acc.b_sq_sum == pytest.approx(ref.b_sq_sum) and acc.rows_used == 5
+    assert acc.b_sq_sum == pytest.approx(ref.b_sq_sum)
+    assert acc.rows_used == 5
 
 
 def test_driver_solution_is_within_the_reported_bound(tmp_path):
     """Q(w_rs) - Q(w_full) <= E(w_rs) for the statistic about the data h0 (pass 1 only)."""
     out = {}
     for kappa in (None, 10.0):
-        fake, lib, pm, _ = _toy_lap(tmp_path, reexpand=0)
+        fake, lib, _pm, _ = _toy_lap(tmp_path, reexpand=0)
         if kappa is not None:
             fake.settings["pm_laplace_rowspace_kappa"] = kappa
         lib.vel_histograms = list(lib.full)
-        w, *_ , chi2 = fake._solve_laplace(lib)
+        w, *_, chi2 = fake._solve_laplace(lib)
         out[kappa] = (w, {c[0]: c[1] for c in chi2}, getattr(fake, "laplace_bound", {}))
     q_full, q_rs = out[None][1]["hst"], out[10.0][1]["hst"]
     E = out[10.0][2]["hst"]
@@ -173,7 +183,8 @@ def test_dropped_rows_keep_their_data_term():
     allzero = NormalEquationAccumulator(5, chi2_w=w)
     allzero.drop_zero_rows = True
     allzero.add(np.zeros((3, 5)), np.array([1.0, 2.0, 0.0]))
-    assert allzero.b_sq_sum == pytest.approx(5.0) and allzero.chi2[""] == pytest.approx(5.0)
+    assert allzero.b_sq_sum == pytest.approx(5.0)
+    assert allzero.chi2[""] == pytest.approx(5.0)
 
 
 @pytest.mark.parametrize("order", ["F", "C"])
@@ -194,10 +205,11 @@ def test_dropped_rows_with_a_working_set_and_vp_terms(order):
         acc.add(np.asarray(A, order=order), b)
         out.append(acc)
     ref, acc = out
-    np.testing.assert_allclose(np.triu(acc.G), np.triu(ref.G[np.ix_(S, S)]), rtol=1e-14)
-    np.testing.assert_allclose(acc.diag_full, np.diag(ref.G), rtol=1e-14)
+    np.testing.assert_allclose(np.triu(acc.G), np.triu(ref.G[np.ix_(S, S)]), rtol=1e-14)  # ty: ignore[not-subscriptable]
+    np.testing.assert_allclose(acc.diag_full, np.diag(ref.G), rtol=1e-14)  # ty: ignore[no-matching-overload]
     for k in ("v", "g", "line_q"):
         np.testing.assert_allclose(getattr(acc, k), getattr(ref, k), rtol=1e-14)
     assert acc.chi2[""] == pytest.approx(ref.chi2[""], rel=1e-14)
-    assert acc.b_sq_sum == pytest.approx(ref.b_sq_sum, rel=1e-14) and acc.b_max == ref.b_max
+    assert acc.b_sq_sum == pytest.approx(ref.b_sq_sum, rel=1e-14)
+    assert acc.b_max == ref.b_max
     assert acc.rows_used == 6

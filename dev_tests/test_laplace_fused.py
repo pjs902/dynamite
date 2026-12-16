@@ -8,18 +8,18 @@ read needs only ``Q(h_a) = |Lt (h_a - h0)|^2 + 2 g'(h_a - h0)``, not the rows ``
 Run from the repo root:
     PYTHONPATH=.:dev_tests pytest dev_tests/test_laplace_fused.py
 """
+
 import numpy as np
 import pytest
+from test_laplace_pm import _lap_at_data_h0, _toy_lap
 
 from dynamite import weight_solvers as ws
 from dynamite.weight_solvers import NNLS, laplace_reexpand_mix
 
-from test_laplace_pm import _lap_at_data_h0, _toy_lap
-
 
 def _two_read_reference(fake, lib, w1, floor):
     """The pre-B path: rhs-only capture read at w1, then a full build about the mixed model."""
-    fake._lap_capture = dict(w=w1, h={})
+    fake._lap_capture = {"w": w1, "h": {}}
     fake.construct_gram_and_rhs_blockwise(lib, rhs_only=True)
     h = fake._lap_capture["h"]["hst"]
     fake._lap_capture = None
@@ -30,14 +30,14 @@ def _two_read_reference(fake, lib, w1, floor):
     return gp, h0
 
 
-@pytest.mark.parametrize("stream,gap", [(False, 0), (True, 2)])
+@pytest.mark.parametrize(("stream", "gap"), [(False, 0), (True, 2)])
 def test_fused_build_equals_capture_read_then_build(tmp_path, stream, gap):
-    fake, lib, pm, w_true = _toy_lap(tmp_path, 1)
+    fake, lib, _pm, w_true = _toy_lap(tmp_path, 1)
     fake.stream_reads, fake.gram_aperture_group = stream, gap  # 3 apertures in groups of 2
     lib.vel_histograms = list(lib.full)
     w1 = w_true * np.random.default_rng(3).uniform(0.5, 1.5, w_true.size)
     ref, h0_ref = _two_read_reference(fake, lib, w1, 1e-3)
-    fake._lap_reexpand = dict(w=w1, floor=1e-3, h0={})
+    fake._lap_reexpand = {"w": w1, "floor": 1e-3, "h0": {}}
     gp = fake.construct_gram_and_rhs_blockwise(lib)
     h0 = fake._lap_reexpand["h0"]["hst"]
     fake._lap_reexpand = None
@@ -56,6 +56,7 @@ def test_driver_reads_the_library_once_per_pass_plus_the_chi2_read(tmp_path, mon
     def spy(self, orblib, **kw):
         calls.append(kw)
         return orig(self, orblib, **kw)
+
     fake.construct_gram_and_rhs_blockwise = spy.__get__(fake)
     w, *_ = fake._solve_laplace(lib)
     assert len(calls) == reexpand + 2  # one build per pass, one chi2 read
@@ -82,6 +83,7 @@ def test_chi2_read_forms_no_laplace_rows(tmp_path, monkeypatch):
         if self.chi2_w is not None and self.tag == "set1/":
             seen.append((np.shape(A)[0], bool(np.asarray(A).any())))
         return orig(self, A, b)
+
     monkeypatch.setattr(ws.NormalEquationAccumulator, "add", spy)
     w, _, _, chi2 = fake._solve_laplace(lib)
     n_ap = pm.n_spatial_bins  # the set's first block is its projected-mass rows
@@ -92,7 +94,7 @@ def test_chi2_read_forms_no_laplace_rows(tmp_path, monkeypatch):
 
 def test_chi2_read_with_a_gradient_keeps_the_laplace_gradient(tmp_path):
     """A chi2 read that also asks for g = A'(A w - b) + c (vp reads) must not lose the Laplace rows' part."""
-    fake, lib, pm, w_true = _toy_lap(tmp_path, 0)
+    fake, lib, _pm, w_true = _toy_lap(tmp_path, 0)
     lib.vel_histograms = list(lib.full)
     gp = fake.construct_gram_and_rhs_blockwise(lib)
     w = w_true * 1.1
@@ -103,11 +105,11 @@ def test_chi2_read_with_a_gradient_keeps_the_laplace_gradient(tmp_path):
     np.testing.assert_allclose(g, want, rtol=1e-10, atol=1e-10 * np.abs(want).max())
 
 
-@pytest.mark.parametrize("stream,gap", [(False, 0), (True, 2)])
+@pytest.mark.parametrize(("stream", "gap"), [(False, 0), (True, 2)])
 def test_rowspace_build_feeds_no_zero_rows(tmp_path, monkeypatch, stream, gap):
     """Row-space builds hand the accumulator only the r_a kept rows per aperture (no zero padding
     to copy, scan and drop), and the Gram matrix is unchanged."""
-    fake, lib, pm, _ = _toy_lap(tmp_path, 0)
+    fake, lib, _pm, _ = _toy_lap(tmp_path, 0)
     fake.stream_reads, fake.gram_aperture_group = stream, gap
     lib.vel_histograms = list(lib.full)
     ref = fake.construct_gram_and_rhs_blockwise(lib)
@@ -119,7 +121,9 @@ def test_rowspace_build_feeds_no_zero_rows(tmp_path, monkeypatch, stream, gap):
         if self.tag == "set1/":
             seen.append(np.asarray(A).any(axis=1).all())
         return orig(self, A, b)
+
     monkeypatch.setattr(ws.NormalEquationAccumulator, "add", spy)
     gp = fake.construct_gram_and_rhs_blockwise(lib)
-    assert seen and all(seen)
+    assert seen
+    assert all(seen)
     assert np.abs(gp.G - ref.G).max() > 0  # kappa 10 changes G: the check below is not vacuous

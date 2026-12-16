@@ -37,7 +37,6 @@ class FakeKins2D:
 
     kind = "pm"
     n_spatial_bins = 2
-    constraint_shape = (16,)
     name = "fake_pm"
 
     def get_observed_values_and_uncertainties(self, settings):
@@ -71,9 +70,7 @@ def _make_fake_nnls(dtype, stream_reads=True, kins_cls=None):
     # returned namespace is silently discarded by the next call.
     fake.system = _t.SimpleNamespace(
         get_unique_triaxial_visible_component=(
-            lambda kins_cls=kins_cls or FakeKins2D: _t.SimpleNamespace(
-                kinematic_data=[kins_cls()]
-            )
+            lambda kins_cls=kins_cls or FakeKins2D: _t.SimpleNamespace(kinematic_data=[kins_cls()])
         )
     )
     for name in (
@@ -89,9 +86,7 @@ def _make_fake_nnls(dtype, stream_reads=True, kins_cls=None):
 def _make_fake_orblib():
     rng = np.random.default_rng(11)
     y2 = rng.random((N_ORBS, 4, 5, 2))
-    hist2 = dyn_kin.Histogram2D(
-        xedg=(np.linspace(-2.0, 2.0, 5), np.linspace(-2.5, 2.5, 6)), y=y2
-    )
+    hist2 = dyn_kin.Histogram2D(xedg=(np.linspace(-2.0, 2.0, 5), np.linspace(-2.5, 2.5, 6)), y=y2)
     orblib = _t.SimpleNamespace()
     orblib.n_orbs = N_ORBS
     orblib.vel_histograms = [hist2]
@@ -131,7 +126,7 @@ def test_hist_released_before_kin_chunks():
     fake = _make_fake_nnls(np.float64, stream_reads=True)
     orblib = _make_fake_orblib()
     fake._prepare_kinematic_block = _t.MethodType(spy_prepare, fake)
-    NormalEquationAccumulator.add = spy_add
+    NormalEquationAccumulator.add = spy_add  # ty: ignore[invalid-assignment]
     try:
         NNLS.construct_gram_and_rhs_blockwise(fake, orblib)
     finally:
@@ -140,8 +135,7 @@ def test_hist_released_before_kin_chunks():
     kin_adds = add_hist_state[n_adds_at_prepare[0] :]
     assert kin_adds, "no accumulator feeds after prepare"
     assert all(kin_adds), (
-        f"O6a violated: histogram still resident for "
-        f"{kin_adds.count(False)}/{len(kin_adds)} post-prepare feeds"
+        f"O6a violated: histogram still resident for {kin_adds.count(False)}/{len(kin_adds)} post-prepare feeds"
     )
 
 
@@ -164,9 +158,7 @@ def test_streamed_matches_nonstreamed(dtype):
     for attr in ("P", "q", "v"):
         a, b = getattr(gp_stream, attr), getattr(gp_keep, attr)
         assert np.abs(a - b).max() / np.abs(b).max() < tol, attr
-    assert abs(gp_stream.b_sq_rest - gp_keep.b_sq_rest) <= (
-        tol * abs(gp_keep.b_sq_rest)
-    )
+    assert abs(gp_stream.b_sq_rest - gp_keep.b_sq_rest) <= (tol * abs(gp_keep.b_sq_rest))  # ty: ignore[missing-union-attribute]
 
 
 class FakeKinsRebinned(FakeKins2D):

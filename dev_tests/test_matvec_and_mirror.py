@@ -9,9 +9,11 @@ round-off, which is what these tests pin.
 
 Run: PYTHONPATH=<repo> python test_matvec_and_mirror.py
 """
+
+import tracemalloc
+
 import numpy as np
 import pytest
-import tracemalloc
 
 from dynamite.weight_solvers import NormalEquationAccumulator, _matvec_f64
 
@@ -48,7 +50,7 @@ def test_finalize_mirror_is_exactly_symmetric():
         acc = NormalEquationAccumulator(n_orbs)
         acc.add(rng.standard_normal((20, n_orbs)), rng.standard_normal(20))
         acc.finalize()
-        assert np.array_equal(acc.G, acc.G.T), (n_orbs, block)
+        assert np.array_equal(acc.G, acc.G.T), (n_orbs, block)  # ty: ignore[missing-union-attribute]
     print("test_finalize_mirror_is_exactly_symmetric: OK")
 
 
@@ -66,7 +68,7 @@ def test_finalize_is_invariant_to_the_mirror_block_size():
         if ref is None:
             ref = out
         else:
-            for got, want in zip(out, ref):
+            for got, want in zip(out, ref, strict=False):
                 assert np.array_equal(got, want), block
     print("test_finalize_is_invariant_to_the_mirror_block_size: OK")
 
@@ -84,7 +86,7 @@ def test_finalize_does_not_allocate_a_second_full_matrix(in_place):
     full = n * n * 8
     tracemalloc.start()
     base = tracemalloc.get_traced_memory()[0]
-    P, q, col, b_max = acc.finalize(in_place=in_place)
+    _P, _q, _col, _b_max = acc.finalize(in_place=in_place)
     peak = tracemalloc.get_traced_memory()[1]
     tracemalloc.stop()
     if in_place:
@@ -92,8 +94,7 @@ def test_finalize_does_not_allocate_a_second_full_matrix(in_place):
     # P itself is one full matrix and is the returned value; anything beyond
     # ~1.25x that means a temporary of the kind we removed came back.
     assert peak - base < 1.25 * full, (peak - base, full)
-    print(f"test_finalize_does_not_allocate_a_second_full_matrix: OK "
-          f"(peak {(peak - base) / full:.2f}x one matrix)")
+    print(f"test_finalize_does_not_allocate_a_second_full_matrix: OK (peak {(peak - base) / full:.2f}x one matrix)")
 
 
 def test_matvec_f64_is_bit_exact_for_float64():
@@ -153,9 +154,11 @@ def test_matvec_f64_does_not_promote_the_whole_float32_matrix():
     one_block = block * n * 8
     assert peak - base < 2.0 * one_block, (peak - base, one_block)
     assert peak - base < 0.5 * nbytes, (peak - base, nbytes)
-    print(f"test_matvec_f64_does_not_promote_the_whole_float32_matrix: OK "
-          f"(peak {(peak - base) / nbytes:.3f}x sizeof(M); the promoted gemv "
-          f"it replaced cost 2.0x)")
+    print(
+        f"test_matvec_f64_does_not_promote_the_whole_float32_matrix: OK "
+        f"(peak {(peak - base) / nbytes:.3f}x sizeof(M); the promoted gemv "
+        f"it replaced cost 2.0x)"
+    )
 
 
 if __name__ == "__main__":

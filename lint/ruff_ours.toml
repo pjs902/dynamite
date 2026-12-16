@@ -1,0 +1,39 @@
+# Strict ruff config for OUR code in this fork only (see dev_tests/test_lint_ours.py).
+# Never run it on upstream files: they keep upstream's style.
+target-version = "py310"
+line-length = 120
+
+[lint]
+select = ["ALL"]
+ignore = [
+  "D",
+  "COM812", "ISC001",
+  "ANN401",
+  "E741",
+  "N802", "N803", "N806", "N815", "N816",
+  "UP037", "TC001", "TC002", "TC003",
+  "F722",
+  "F821",
+  "RUF001", "RUF002", "RUF003",
+  "PLW2901",
+  "TD", "FIX", "CPY",
+  "S101",
+  "PD",
+  "PLR0904", "PLR0917",
+  "EM", "TRY003",
+  "DTZ", "INP001", "G004", "PTH",
+]
+
+[lint.mccabe]
+max-complexity = 10
+
+[lint.pylint]
+max-args = 6
+max-branches = 12
+max-returns = 6
+max-statements = 40
+
+[lint.per-file-ignores]
+# Tests: the skill's standard set, plus T201 (dev tests print their diagnostics on purpose)
+# and PLC0415 (tests import lazily so a monkeypatch or a missing optional dependency stays local).
+"dev_tests/**" = ["ANN", "ARG", "FBT", "PLR2004", "PLR0913", "SLF001", "S", "T201", "PLC0415"]

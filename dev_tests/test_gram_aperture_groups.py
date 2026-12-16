@@ -23,10 +23,10 @@ import types as _t
 
 import numpy as np
 import pytest
+import test_hist_bulk_read as hbr
 
 from dynamite import kinematics as dyn_kin
 from dynamite.weight_solvers import NNLS
-import test_hist_bulk_read as hbr
 
 N_ORBS = 7
 
@@ -36,8 +36,7 @@ class FakeKins2D:
 
     kind = "pm"
     n_spatial_bins = 2
-    constraint_shape = (16,)
-    hist_bins = [16, 16]  # 2D PM: list-valued (int => 1D GH/LOSVD)
+    hist_bins = [16, 16]  # noqa: RUF012  # 2D PM: list-valued (int => 1D GH/LOSVD), as the real class
     name = "fake_pm"
 
     def get_observed_values_and_uncertainties(self, settings):
@@ -68,9 +67,7 @@ def _make_fake_nnls(dtype, stream_reads=True, aperture_group=0):
     fake.total_mass_error = max(abs(1.0 - 1e6), 1e-8)
     fake.logger = logging.getLogger("test_gram_aperture_groups")
     fake.system = _t.SimpleNamespace(
-        get_unique_triaxial_visible_component=lambda: _t.SimpleNamespace(
-            kinematic_data=[FakeKins2D()]
-        )
+        get_unique_triaxial_visible_component=lambda: _t.SimpleNamespace(kinematic_data=[FakeKins2D()])
     )
     for name in (
         "construct_gram_and_rhs_blockwise",
@@ -85,9 +82,7 @@ def _make_fake_nnls(dtype, stream_reads=True, aperture_group=0):
 def _make_fake_orblib():
     rng = np.random.default_rng(11)
     y2 = rng.random((N_ORBS, 4, 5, 2))
-    hist2 = dyn_kin.Histogram2D(
-        xedg=(np.linspace(-2.0, 2.0, 5), np.linspace(-2.5, 2.5, 6)), y=y2
-    )
+    hist2 = dyn_kin.Histogram2D(xedg=(np.linspace(-2.0, 2.0, 5), np.linspace(-2.5, 2.5, 6)), y=y2)
     orblib = _t.SimpleNamespace()
     orblib.n_orbs = N_ORBS
     orblib.vel_histograms = [hist2]
@@ -140,8 +135,7 @@ def test_grouped_gram_agrees_with_full_set(dtype):
         assert abs(gp.b_sq_rest - ref.b_sq_rest) <= (tol * abs(ref.b_sq_rest)), groups
 
 
-def _read_groups(ap_2d, norb, n_ap_file, gap, pm_path, kin_idx_per_ap,
-                 idx_ap_reset, hist_bins, rng):
+def _read_groups(ap_2d, norb, n_ap_file, gap, pm_path, kin_idx_per_ap, idx_ap_reset, hist_bins, rng):
     """Read the pm file in aperture groups, mirroring read_orbit_base's
     ap_group path; returns the concatenated group hists (norb,nv0,nv1,n_ap).
     Pins that the S1 read-side change scatters each group into group-sized
@@ -155,8 +149,8 @@ def _read_groups(ap_2d, norb, n_ap_file, gap, pm_path, kin_idx_per_ap,
         keep = (local >= g0) & (local < g1)
         grp = np.zeros((norb, nv0, nv1, g1 - g0))
         lib._read_pm_hist_vectorised(
-            pm_path, norb, ap_2d, kin_idx_per_ap, idx_ap_reset, hist_bins,
-            [grp], chunk=1000, keep=keep, ap_off=g0)
+            pm_path, norb, ap_2d, kin_idx_per_ap, idx_ap_reset, hist_bins, [grp], chunk=1000, keep=keep, ap_off=g0
+        )
         out[..., g0:g1] = grp
     return out
 
@@ -173,17 +167,14 @@ def test_read_side_grouped_parser_equals_full():
     with tempfile.TemporaryDirectory() as td:
         pm = os.path.join(td, "pm.dat")
         losvd = os.path.join(td, "losvd.dat")
-        truth, kipa, reset, bins, dims = hbr.build(kin_specs, norb, rng,
-                                                   losvd, pm)
+        _truth, kipa, reset, bins, dims = hbr.build(kin_specs, norb, rng, losvd, pm)
         # full read (no ap_off) as the reference
         full = np.zeros((norb, bins[0][0], bins[0][1], 6))
-        hbr.bulk(losvd, pm, norb, kipa, reset, bins, dims,
-                 [full], chunk=1000)
+        hbr.bulk(losvd, pm, norb, kipa, reset, bins, dims, [full], chunk=1000)
         ap_all = np.arange(len(kipa))
         ap_2d = ap_all[np.asarray(dims)[kipa] == 2]
         for gap in (1, 2, 4):
-            grouped = _read_groups(ap_2d, norb, 6, gap, pm, kipa, reset,
-                                   bins, rng)
+            grouped = _read_groups(ap_2d, norb, 6, gap, pm, kipa, reset, bins, rng)
             np.testing.assert_array_equal(grouped, full)
 
 
@@ -204,13 +195,11 @@ def test_projected_mass_reduction_is_aperture_separable():
     # relative). Irrelevant downstream (masses feed econ at ~1e-2), but it
     # caps S1's bitwise aspiration for the MASS rows -- the kinematic rows
     # are unaffected since rebin is exactly per-aperture.
-    np.testing.assert_allclose(
-        np.concatenate(parts, axis=1), full, rtol=1e-12, atol=0.0
-    )
+    np.testing.assert_allclose(np.concatenate(parts, axis=1), full, rtol=1e-12, atol=0.0)
 
 
 if __name__ == "__main__":
-    test_aperture_groups_bound_the_prepare()
+    test_aperture_groups_bound_the_prepare()  # ty: ignore[missing-argument]
     print("aperture groups bound the prepare OK")
     test_grouped_gram_agrees_with_full_set(np.float64)
     test_grouped_gram_agrees_with_full_set(np.float32)
