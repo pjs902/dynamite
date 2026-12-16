@@ -123,6 +123,7 @@ OURS_FUNCS: dict[str, tuple[str, ...]] = {
     ),
     "dynamite/weight_solvers.py": (
         "laplace_reexpand_mix",
+        "_admm_info",
         "_feed_kin_chunks",
         "NormalEquationAccumulator.__init__",
         "NormalEquationAccumulator._get_g_sub",

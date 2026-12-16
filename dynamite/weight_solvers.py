@@ -776,6 +776,17 @@ def _kkt_gap_bounds(
     return gap_sc, gap_lin
 
 
+def _admm_info(solver: Any) -> dict[str, Any]:
+    """ADMM outcome for the weight file's meta, so convergence is on record even with logging off."""
+    return {
+        "admm_status": str(solver.status),
+        "admm_converged": bool(solver.success),
+        "admm_iterations": int(solver.iterations),
+        "admm_r_pri": float(solver.r_pri),
+        "admm_r_dual": float(solver.r_dual),
+    }
+
+
 def _lap_rowspace_kappa(solver: Any) -> float | None:
     """``pm_laplace_rowspace_kappa`` (None = off, the default): row-space Laplace
     rows for ProperMotions sets, eigen-directions of V'FV + delta I below
@@ -3784,6 +3795,8 @@ class NNLS(WeightSolver):
                 log_every=self.cvxopt_log_every,
                 **eq,
             )
+        if self.nnls_solver == "admm":
+            self.solver_info = _admm_info(solver)  # multi-pass: the last pass's
         if not solver.success:
             self.logger.warning(f"{self.nnls_solver} QP did NOT converge (status '{solver.status}').")
         return solver.beta * prob["b_max"] / prob["col"], solver
@@ -4649,6 +4662,7 @@ class NNLS(WeightSolver):
 
         """
         self.logger.info(f"Using WeightSolver: {__class__.__name__}/{self.nnls_solver}")
+        self.solver_info = {}  # ADMM outcome, written to the weight file's meta
         if (not ignore_existing_weights) and self.weight_file_exists():
             results = ascii.read(self.weight_file, format="ecsv")
             self.logger.info("NNLS solution read from existing output")
@@ -4677,7 +4691,8 @@ class NNLS(WeightSolver):
                 results.meta = {"chi2_tot": chi2_tot, "chi2_kin": chi2_kin,
                                 "chi2_kinmap": chi2_kinmap,
                                 **{f"pm_{k}": v for k, v in
-                                   self.pm_recentre_info.items()}}
+                                   self.pm_recentre_info.items()},
+                                **self.solver_info}
                 results.write(self.weight_file, format="ascii.ecsv",
                               overwrite=True)
             self.config.copy_config_file(self.direc_with_ml)
@@ -4700,7 +4715,8 @@ class NNLS(WeightSolver):
                 results["weights"] = weights
                 results.meta = {"chi2_tot": chi2_tot, "chi2_kin": chi2_kin,
                                 "chi2_kinmap": chi2_kinmap,
-                                "pm_laplace_reexpand": self.laplace_info["reexpand"]}
+                                "pm_laplace_reexpand": self.laplace_info["reexpand"],
+                                **self.solver_info}
                 results.write(self.weight_file, format="ascii.ecsv",
                               overwrite=True)
             self.config.copy_config_file(self.direc_with_ml)
@@ -4953,6 +4969,7 @@ class NNLS(WeightSolver):
                         f"elapsed={solver.elapsed:.2f}s, "
                         f"sum(w)={weights.sum():.10f} (target {self.total_mass:.10f})"
                     )
+                    self.solver_info = _admm_info(solver)
                     if not solver.success:
                         self.logger.warning(
                             f"ADMM QP did NOT converge (status '{solver.status}' "
@@ -5059,6 +5076,7 @@ class NNLS(WeightSolver):
                     "chi2_tot": chi2_tot,
                     "chi2_kin": chi2_kin,
                     "chi2_kinmap": chi2_kinmap,
+                    **self.solver_info,
                 }
                 results.write(self.weight_file, format="ascii.ecsv", overwrite=True)
                 self.logger.info("NNLS problem solved and chi2 calculated.")
