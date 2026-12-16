@@ -24,6 +24,9 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 
 from dynamite import _fast_orblib
+from collections.abc import Sequence
+
+ChunkWeights = str | Sequence[float] | np.ndarray | None
 
 # number of Fortran records making up each file's header.
 #
@@ -454,7 +457,35 @@ BOX_MILD_GRADED_PROFILE = (
 )
 
 
-def _resolve_orbit_weights(n_orbits, weights, nE=None):
+def _named_profile_weights(weights: str, n_orbits: int, nE: int | None) -> np.ndarray:
+    """:func:`_resolve_orbit_weights` for a named profile (``weights`` a str)."""
+    key = weights.strip().lower()
+    if key in ("energy_graded", "imbh_box"):
+        profile = BOX_ENERGY_GRADED_PROFILE
+    elif key in ("mild_graded", "cubic_box"):
+        profile = BOX_MILD_GRADED_PROFILE
+    else:
+        raise ValueError(
+            f"Unknown chunk weight profile {weights!r}; expected "
+            "'energy_graded', 'imbh_box', 'mild_graded', or a sequence of positive floats."
+        )
+    # assign each energy shell (or orbit when nE is unknown) its weight
+    n_bins = int(nE) if (nE and n_orbits % int(nE) == 0) else n_orbits
+    shell_w = np.empty(n_bins, dtype=np.float64)
+    for s in range(n_bins):
+        u = (s + 0.5) / n_bins
+        for u_hi, val in profile:
+            if u <= u_hi:
+                shell_w[s] = val
+                break
+        else:
+            shell_w[s] = profile[-1][1]
+    if n_bins == n_orbits:
+        return shell_w
+    return np.repeat(shell_w, n_orbits // n_bins)
+
+
+def _resolve_orbit_weights(n_orbits: int, weights: ChunkWeights, nE: int | None = None) -> np.ndarray:
     """Return a positive float64 weight array of length ``n_orbits``.
 
     Parameters
@@ -481,37 +512,11 @@ def _resolve_orbit_weights(n_orbits, weights, nE=None):
         return np.ones(n_orbits, dtype=np.float64)
 
     if isinstance(weights, str):
-        key = weights.strip().lower()
-        if key in ('energy_graded', 'imbh_box'):
-            profile = BOX_ENERGY_GRADED_PROFILE
-        elif key in ('mild_graded', 'cubic_box'):
-            profile = BOX_MILD_GRADED_PROFILE
-        else:
-            raise ValueError(
-                f"Unknown chunk weight profile {weights!r}; expected "
-                "'energy_graded', 'imbh_box', 'mild_graded', or a sequence of positive floats."
-            )
-        # assign each energy shell (or orbit when nE is unknown) its weight
-        n_bins = int(nE) if (nE and n_orbits % int(nE) == 0) else n_orbits
-        shell_w = np.empty(n_bins, dtype=np.float64)
-        for s in range(n_bins):
-            u = (s + 0.5) / n_bins
-            for u_hi, val in profile:
-                if u <= u_hi:
-                    shell_w[s] = val
-                    break
-            else:
-                shell_w[s] = profile[-1][1]
-        if n_bins == n_orbits:
-            return shell_w
-        return np.repeat(shell_w, n_orbits // n_bins)
+        return _named_profile_weights(weights, n_orbits, nE)
 
     arr = np.asarray(weights, dtype=np.float64)
     if arr.ndim != 1 or arr.size == 0 or not np.all(np.isfinite(arr)) or np.any(arr <= 0):
-        raise ValueError(
-            "Chunk weights must be a non-empty 1-D sequence of finite "
-            f"positive numbers, got {weights!r}."
-        )
+        raise ValueError(f"Chunk weights must be a non-empty 1-D sequence of finite positive numbers, got {weights!r}.")
     if arr.size == n_orbits:
         return arr.copy()
     if nE and arr.size == int(nE) and n_orbits % int(nE) == 0:
@@ -521,7 +526,9 @@ def _resolve_orbit_weights(n_orbits, weights, nE=None):
     return arr[idx]
 
 
-def weighted_chunk_bounds(n_orbits, n_chunks, weights=None, nE=None, tag_prefix=''):
+def weighted_chunk_bounds(
+    n_orbits: int, n_chunks: int, weights: ChunkWeights = None, nE: int | None = None, tag_prefix: str = ""
+) -> list[tuple[int, int, str]]:
     """Partition ``1..n_orbits`` into ``n_chunks`` contiguous slices.
 
     When ``weights is None``, slices have equal orbit counts (differing by at
@@ -556,21 +563,21 @@ def weighted_chunk_bounds(n_orbits, n_chunks, weights=None, nE=None, tag_prefix=
         bounds, start = [], 1
         for k in range(n_chunks):
             number = base + (1 if k < rem else 0)
-            bounds.append((start, number, f'{tag_prefix}_c{k}'))
+            bounds.append((start, number, f"{tag_prefix}_c{k}"))
             start += number
         return bounds
 
     w = _resolve_orbit_weights(n_orbits, weights, nE=nE)
     cum = np.cumsum(w)
     total = float(cum[-1])
-    bounds = []
+    bounds: list[tuple[int, int, str]] = []
     prev_end = 0  # 0-based exclusive end of previous chunk
     for k in range(n_chunks):
         if k == n_chunks - 1:
             end = n_orbits
         else:
             target = total * (k + 1) / n_chunks
-            cand = int(np.searchsorted(cum, target, side='left')) + 1
+            cand = int(np.searchsorted(cum, target, side="left")) + 1
             # pick whichever of cand-1 or cand lands closer to target
             if cand > prev_end + 1 and abs(cum[cand - 2] - target) < abs(cum[min(cand - 1, n_orbits - 1)] - target):
                 cand -= 1
@@ -578,12 +585,14 @@ def weighted_chunk_bounds(n_orbits, n_chunks, weights=None, nE=None, tag_prefix=
             lo = prev_end + 1
             hi = n_orbits - (n_chunks - 1 - k)
             end = max(lo, min(cand, hi))
-        bounds.append((prev_end + 1, end - prev_end, f'{tag_prefix}_c{k}'))
+        bounds.append((prev_end + 1, end - prev_end, f"{tag_prefix}_c{k}"))
         prev_end = end
     return bounds
 
 
-def chunk_costs(bounds, n_orbits, weights=None, nE=None):
+def chunk_costs(
+    bounds: Sequence[tuple[int, int, str]], n_orbits: int, weights: ChunkWeights = None, nE: int | None = None
+) -> list[float]:
     """Estimate relative CPU cost for each chunk in ``bounds``.
 
     Used by pooled schedulers to dispatch costliest chunks first (LPT).
@@ -591,34 +600,31 @@ def chunk_costs(bounds, n_orbits, weights=None, nE=None):
     w = _resolve_orbit_weights(n_orbits, weights, nE=nE)
     costs = []
     for start, number, _ in bounds:
-        costs.append(float(np.sum(w[start - 1:start - 1 + number])))
+        costs.append(float(np.sum(w[start - 1 : start - 1 + number])))
     return costs
 
 
-def _check_interpolgrid_file(path, magic, rec2_total, ghost_pad=0):
+def _check_interpolgrid_file(path: str, magic: int, rec2_total: int, ghost_pad: int = 0) -> bool:
     try:
         sz = os.path.getsize(path)
         if sz < 24 + rec2_total + 8:
             return False
-        with open(path, 'rb') as f:
-            r1_len, hdr_magic, d1, d2, d3, r1_end = struct.unpack(
-                '<iiiiii', f.read(24)
-            )
-            if (r1_len != 16 or r1_end != 16 or hdr_magic != magic
-                    or d1 <= 0 or d2 <= 0 or d3 <= 0):
+        with open(path, "rb") as f:
+            r1_len, hdr_magic, d1, d2, d3, r1_end = struct.unpack("<iiiiii", f.read(24))
+            if r1_len != 16 or r1_end != 16 or hdr_magic != magic or d1 <= 0 or d2 <= 0 or d3 <= 0:  # noqa: PLR2004  # 16-byte Fortran record 1
                 return False
             rec3_bytes = 3 * (d1 + ghost_pad) * (d2 + ghost_pad) * (d3 + ghost_pad) * 8
             expected_sz = 24 + rec2_total + 8 + rec3_bytes
             if sz != expected_sz:
                 return False
             f.seek(-4, os.SEEK_END)
-            trail = struct.unpack('<i', f.read(4))[0]
+            trail = struct.unpack("<i", f.read(4))[0]
             return trail == rec3_bytes
     except (OSError, struct.error):
         return False
 
 
-def interpolgrid_ready(mod_dir):
+def interpolgrid_ready(mod_dir: str) -> bool:
     """Return True iff ``<mod_dir>/interpolgrid_v3`` or ``<mod_dir>/interpolgrid``
     is complete on disk.
 
@@ -628,7 +634,6 @@ def interpolgrid_ready(mod_dir):
       - legacy format (``interpolgrid``): magic 3, rec2 = 60 B (4+6*8+8),
         rec3 = ``3 * nphi * ntheta * nrad * 8`` B
     """
-    return (
-        _check_interpolgrid_file(os.path.join(mod_dir, 'interpolgrid_v3'), 315, 68, ghost_pad=2)
-        or _check_interpolgrid_file(os.path.join(mod_dir, 'interpolgrid'), 3, 60, ghost_pad=0)
-    )
+    return _check_interpolgrid_file(
+        os.path.join(mod_dir, "interpolgrid_v3"), 315, 68, ghost_pad=2
+    ) or _check_interpolgrid_file(os.path.join(mod_dir, "interpolgrid"), 3, 60, ghost_pad=0)

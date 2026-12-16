@@ -4,8 +4,8 @@ python-version = "3.10"
 extra-paths = ["dev_tests"]
 
 [analysis]
-# optional dependency (initial_conditions: actions), not pip-installable in the lint env
-allowed-unresolved-imports = ["agama"]
+# optional dependencies, imported under try/except or only when enabled
+allowed-unresolved-imports = ["agama", "threadpoolctl"]
 
 [rules]
 # Strictest gate: every diagnostic is an error.

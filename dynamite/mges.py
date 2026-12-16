@@ -8,6 +8,7 @@ from astropy import table
 from pathos.multiprocessing import Pool
 from dynamite import data
 from dynamite import constants
+from dynamite._array_types import Float
 from dynamite.physical_system import TriaxialVisibleComponent as vis_comp
 
 class MGE(data.Data):
@@ -882,8 +883,17 @@ class MGE(data.Data):
         return answ * 8
 
     @staticmethod
-    def _intrin_spher_gl(lr, lth, lph, pintr, qintr, sigintr_km, dens,
-                         total_mass, n_gl=16):
+    def _intrin_spher_gl(  # noqa: PLR0913, PLR0915  # shortcut: numerical kernel, refactor after regression harness exists
+        lr: Float[np.ndarray, " r1"],
+        lth: Float[np.ndarray, " t1"],
+        lph: Float[np.ndarray, " p1"],
+        pintr: Float[np.ndarray, " g"],
+        qintr: Float[np.ndarray, " g"],
+        sigintr_km: Float[np.ndarray, " g"],
+        dens: Float[np.ndarray, " g"],
+        total_mass: float,
+        n_gl: int = 16,
+    ) -> Float[np.ndarray, "p t r"]:
         """Vectorized 2D Gauss-Legendre integration of triaxial MGE masses.
 
         Exact to ~2e-11 relative (~1e-18 absolute) against scipy.integrate.nquad
@@ -920,10 +930,7 @@ class MGE(data.Data):
             sig = sigintr_km[g]
             rho0 = dens[g]
             ang_ph = cph * cph + (sph / P) ** 2
-            denom = np.sqrt(
-                ang_ph[:, :, None, None] * sth2[None, None, :, :]
-                + ((cth / Q) ** 2)[None, None, :, :]
-            )
+            denom = np.sqrt(ang_ph[:, :, None, None] * sth2[None, None, :, :] + ((cth / Q) ** 2)[None, None, :, :])
             c_val = (sqrt2 * sig) / denom
             w_ang = (4.0 * rho0) * (c_val * c_val) * sth_wth[None, None, :, :] * w_ph[:, :, None, None]
             c_flat = c_val.transpose(0, 2, 1, 3).reshape(nph_b, nth_b, -1)

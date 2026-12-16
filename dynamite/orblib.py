@@ -26,9 +26,11 @@ from dynamite import orblib_chunks
 from dynamite import _fast_orblib
 from dynamite import start_grid
 from dynamite.constants import PARSEC_KM
+from typing import Any
+from collections.abc import Generator
 
 
-def _bzip2_cmd(decompress=False):
+def _bzip2_cmd(decompress: bool = False) -> str:  # noqa: FBT001, FBT002  # positional callers (tests); signature frozen
     """Shell command that (de)compresses stdin/file arguments to stdout.
 
     Uses ``lbzip2`` (parallel, output readable by plain ``bunzip2``) when it is
@@ -37,21 +39,20 @@ def _bzip2_cmd(decompress=False):
     is shared; tube and box builds and decompressions can overlap) and can be
     set with the environment variable ``DYNAMITE_BZIP2_THREADS``.
     """
-    lbzip2 = shutil.which("lbzip2", path=os.environ.get("PATH", "") + os.pathsep
-                          + os.path.dirname(sys.executable))
+    lbzip2 = shutil.which("lbzip2", path=os.environ.get("PATH", "") + os.pathsep + os.path.dirname(sys.executable))
     if lbzip2 is None:
         return "bunzip2 -c" if decompress else "bzip2 -c"
     n = int(os.environ.get("DYNAMITE_BZIP2_THREADS", "8"))
     return f"{shlex.quote(lbzip2)} {'-d ' if decompress else ''}-c -n {n}"
 
 
-def _pid_tmp(path):
+def _pid_tmp(path: str) -> str:
     """Process-unique name for a decompressed temporary ``datfil/*_{ml}.dat``,
     so concurrent readers of one library cannot clash."""
     return f"{path[:-4]}_p{os.getpid()}.dat"
 
 
-def _atomic_savez(path, compressed=False, **arrays):
+def _atomic_savez(path: str, compressed: bool = False, **arrays: Any) -> None:  # noqa: FBT001, FBT002  # positional callers (tests); signature frozen
     """np.savez to a process-unique temp name, then rename onto ``path``, so a
     concurrent reader sees the old file or the new one, never a partial one."""
     tmp = f"{path}.{os.getpid()}.tmp.npz"
@@ -63,7 +64,20 @@ def _atomic_savez(path, compressed=False, **arrays):
             os.remove(tmp)
 
 
-def _walk_cache_path(fname):
+def _concat_chunk_logs(datfil: str, family_bounds: dict[str, list[tuple[int, int, str]]]) -> None:
+    """Concatenate per-chunk logs into the standard family log files (and remove them)."""
+    for fileroot in ("orblib", "orblibbox"):
+        log_out = os.path.join(datfil, f"{fileroot}.log")
+        with open(log_out, "ab") as out_f:
+            for _, _, tag in family_bounds[fileroot]:
+                ch_log = os.path.join(datfil, f"{fileroot}{tag}.log")
+                if os.path.isfile(ch_log):
+                    with open(ch_log, "rb") as in_f:
+                        shutil.copyfileobj(in_f, out_f)
+                    os.remove(ch_log)
+
+
+def _walk_cache_path(fname: str) -> str:
     """Walk-index cache file of a decompressed pm file. Shared by all
     processes, so it is named without the ``_p<pid>`` of :func:`_pid_tmp`."""
     return re.sub(r"_p\d+\.dat$", ".dat", fname) + ".walk.npz"
@@ -330,7 +344,7 @@ class LegacyOrbitLibrary(OrbitLibrary):
                 # never appear
                 self.release_orblib_build_claim()
 
-    def compress_deferred_files(self):
+    def compress_deferred_files(self) -> None:
         """Compress any uncompressed merged ``datfil/{fileroot}_{kind}.dat``
         archives into ``.dat.bz2`` and remove the plain ``.dat`` files.
 
@@ -346,10 +360,8 @@ class LegacyOrbitLibrary(OrbitLibrary):
                 bz2 = plain + ".bz2"
                 if os.path.isfile(plain):
                     if os.path.isfile(bz2):
-                        try:
+                        with contextlib.suppress(FileNotFoundError):
                             os.remove(plain)
-                        except FileNotFoundError:
-                            pass
                     else:
                         to_compress.append((plain, bz2))
         if not to_compress:
@@ -362,16 +374,14 @@ class LegacyOrbitLibrary(OrbitLibrary):
                 f"mv -f {shlex.quote(tmp)} {shlex.quote(bz2)} && "
                 f"rm -f {shlex.quote(plain)}"
             )
-            p = subprocess.run(cmd, shell=True, stderr=subprocess.PIPE)
+            p = subprocess.run(cmd, shell=True, stderr=subprocess.PIPE, check=False)  # noqa: S602  # paths shlex-quoted
             if p.returncode != 0:
                 self.logger.warning(
                     f"{self.mod_dir}: deferred compression of {plain} failed "
                     f"(exit {p.returncode}): {p.stderr.decode('utf-8', 'replace').strip()}"
                 )
-                try:
+                with contextlib.suppress(FileNotFoundError):
                     os.remove(tmp)
-                except FileNotFoundError:
-                    pass
 
     def _orblib_parset_hash(self):
         """md5 over the orbit-library-relevant parameters of this model.
@@ -1001,13 +1011,15 @@ class LegacyOrbitLibrary(OrbitLibrary):
             f.write('"datfil/mass_aper.dat"')
             f.close()
 
-    def get_orbit_ics_start_grid(self):
+    def get_orbit_ics_start_grid(self) -> None:
         """Write the orbit ICs for ``initial_conditions: actions`` (see ``start_grid.py``) instead of ``orbitstart``"""
         if self.system.is_bar_disk_system():
             text = "orblib_settings: initial_conditions: actions is not available for bar/disk systems."
             self.logger.error(text)
             raise NotImplementedError(text)
-        self.logger.info(f"Calculating initial conditions for {self.mod_dir} in action space (initial_conditions: actions).")
+        self.logger.info(
+            f"Calculating initial conditions for {self.mod_dir} in action space (initial_conditions: actions)."
+        )
         start_grid.write_start_files(self.settings, self.mod_dir)
         self.logger.info("...done.")
 
@@ -1156,7 +1168,7 @@ class LegacyOrbitLibrary(OrbitLibrary):
             f"{self.mod_dir}datfil/orblibbox.log."
         )
 
-    def prepare_chunked_build(self, tag_prefix=None):
+    def prepare_chunked_build(self, tag_prefix: str | None = None) -> dict[str, Any]:
         """Prepare inputs, ICs, and chunk .in files for pooled integration.
 
         Claims the orbit-library build lock, writes Fortran input files and
@@ -1183,9 +1195,7 @@ class LegacyOrbitLibrary(OrbitLibrary):
             return {"status": "claimed_elsewhere"}
         try:
             family_bounds = self.family_chunk_bounds(tag_prefix=tag_prefix)
-            self.create_fortran_input_orblib(
-                self.mod_dir + "infil/", family_bounds=family_bounds
-            )
+            self.create_fortran_input_orblib(self.mod_dir + "infil/", family_bounds=family_bounds)
             stars = self.stars
             pops = [p for p in stars.population_data if p.kin_aper is None]
             for data_set in stars.kinematic_data + pops:
@@ -1197,45 +1207,30 @@ class LegacyOrbitLibrary(OrbitLibrary):
                     self.in_dir + data_set.binfile,
                     self.mod_dir + f"infil/{data_set.binfile}",
                 )
-            file1 = "begin.dat"
-            file2 = "beginbox.dat"
-            check1 = os.path.isfile(self.mod_dir + f"datfil/{file1}")
-            check2 = os.path.isfile(self.mod_dir + f"datfil/{file2}")
-            if check1 and check2 and not self.ics_match_settings():
-                os.remove(self.mod_dir + f"datfil/{file1}")
-                os.remove(self.mod_dir + f"datfil/{file2}")
-                check1 = check2 = False
-            if check1 + check2 != 2:
-                if check1:
-                    os.remove(self.mod_dir + f"datfil/{file1}")
-                if check2:
-                    os.remove(self.mod_dir + f"datfil/{file2}")
-                if start_grid.enabled(self.settings):
-                    self.get_orbit_ics_start_grid()
-                else:
-                    self.get_orbit_ics()
+            self._ensure_chunked_start_files()
             for marker in ("tube_done", "box_done", "tube_box_done"):
                 mp_file = os.path.join(self.mod_dir, "datfil", marker)
                 if os.path.isfile(mp_file):
                     os.remove(mp_file)
-            orb_prgrm = (
-                "orblib_bar"
-                if self.system.is_bar_disk_system()
-                else "orblib_new_mirror"
-            )
+            orb_prgrm = "orblib_bar" if self.system.is_bar_disk_system() else "orblib_new_mirror"
             exe = os.path.join(self.legacy_directory, orb_prgrm)
             if not os.path.isfile(exe):
-                raise FileNotFoundError(
+                raise FileNotFoundError(  # noqa: TRY301  # the except below must release the claim
                     f"File {exe} not found. Check DYNAMITE legacy_fortran executables."
                 )
             n_orbits = self.n_orbit_starting_points()
             nE = self.settings.get("nE")
             box_costs = orblib_chunks.chunk_costs(
-                family_bounds["orblibbox"], n_orbits,
-                weights=self.box_chunk_weights, nE=nE,
+                family_bounds["orblibbox"],
+                n_orbits,
+                weights=self.box_chunk_weights,
+                nE=nE,
             )
             tube_costs = orblib_chunks.chunk_costs(
-                family_bounds["orblib"], n_orbits, weights=None, nE=nE,
+                family_bounds["orblib"],
+                n_orbits,
+                weights=None,
+                nE=nE,
             )
             return {
                 "status": "ready",
@@ -1250,7 +1245,28 @@ class LegacyOrbitLibrary(OrbitLibrary):
             self.release_orblib_build_claim()
             raise
 
-    def finalize_chunked_build(self, family_bounds):
+    def _ensure_chunked_start_files(self) -> None:
+        """The orbit start files of :meth:`prepare_chunked_build`: kept when both exist and match the settings,
+        otherwise removed and regenerated (start grid or orbitstart)."""
+        file1 = "begin.dat"
+        file2 = "beginbox.dat"
+        check1 = os.path.isfile(self.mod_dir + f"datfil/{file1}")
+        check2 = os.path.isfile(self.mod_dir + f"datfil/{file2}")
+        if check1 and check2 and not self.ics_match_settings():
+            os.remove(self.mod_dir + f"datfil/{file1}")
+            os.remove(self.mod_dir + f"datfil/{file2}")
+            check1 = check2 = False
+        if check1 + check2 != 2:  # noqa: PLR2004  # both start files
+            if check1:
+                os.remove(self.mod_dir + f"datfil/{file1}")
+            if check2:
+                os.remove(self.mod_dir + f"datfil/{file2}")
+            if start_grid.enabled(self.settings):
+                self.get_orbit_ics_start_grid()
+            else:
+                self.get_orbit_ics()
+
+    def finalize_chunked_build(self, family_bounds: dict[str, list[tuple[int, int, str]]]) -> None:
         """Merge chunk outputs, compress, compute MGE masses, and mark done.
 
         Uses explicit paths without ``os.chdir``, so it is safe to run in a
@@ -1261,24 +1277,14 @@ class LegacyOrbitLibrary(OrbitLibrary):
         n_orbits = self.n_orbit_starting_points()
         kinds = self.chunk_kinds()
         try:
-            # concatenate per-chunk logs into the standard family log files
-            for fileroot in ("orblib", "orblibbox"):
-                log_out = os.path.join(datfil, f"{fileroot}.log")
-                with open(log_out, "ab") as out_f:
-                    for _, _, tag in family_bounds[fileroot]:
-                        ch_log = os.path.join(datfil, f"{fileroot}{tag}.log")
-                        if os.path.isfile(ch_log):
-                            with open(ch_log, "rb") as in_f:
-                                shutil.copyfileobj(in_f, out_f)
-                            os.remove(ch_log)
+            _concat_chunk_logs(datfil, family_bounds)
             mp_set = self.config.settings.multiprocessing_settings
             defer_compress = bool(
-                mp_set.get("defer_orblib_compress", False)
-                or self.settings.get("defer_orblib_compress", False)
+                mp_set.get("defer_orblib_compress", False) or self.settings.get("defer_orblib_compress", False)
             )
             out_tag = f".p{os.getpid()}"
 
-            def _merge_family(fileroot):
+            def _merge_family(fileroot: str) -> list[str]:
                 tags = [tag for _, _, tag in family_bounds[fileroot]]
                 done_ready = all(
                     os.path.isfile(os.path.join(datfil, f"{fileroot}_{kind}.dat.bz2"))
@@ -1289,46 +1295,22 @@ class LegacyOrbitLibrary(OrbitLibrary):
                     orblib_chunks.remove_chunks(datfil, fileroot, tags, kinds)
                     return []
                 merged_files = orblib_chunks.merge_chunks(
-                    datfil, fileroot, tags, n_orbits, kinds=kinds,
-                    out_tag=out_tag, dithering=self.settings["dithering"],
+                    datfil,
+                    fileroot,
+                    tags,
+                    n_orbits,
+                    kinds=kinds,
+                    out_tag=out_tag,
+                    dithering=self.settings["dithering"],
                 )
-                self.logger.debug(
-                    f"{self.mod_dir}: merged {len(tags)} {fileroot} chunks."
-                )
+                self.logger.debug(f"{self.mod_dir}: merged {len(tags)} {fileroot} chunks.")
                 return merged_files
 
             with ThreadPoolExecutor(max_workers=2) as fam_ex:
                 fam_results = list(fam_ex.map(_merge_family, ("orblib", "orblibbox")))
             all_merged = [f for sub in fam_results for f in sub]
 
-            if defer_compress:
-                # Install uncompressed .dat atomically; NNLS symlinks straight to it
-                # (zero lbzip2 compress->decompress roundtrip on the critical path).
-                for f_name in all_merged:
-                    plain = f_name[: -len(out_tag)]
-                    os.replace(f_name, plain)
-            else:
-                compressions = []
-                for f_name in all_merged:
-                    final = f_name[: -len(out_tag)] + ".bz2"
-                    compressions.append((
-                        f_name,
-                        subprocess.Popen(
-                            f"{_bzip2_cmd()} {shlex.quote(f_name)} > "
-                            f"{shlex.quote(f_name + '.bz2')} && "
-                            f"mv {shlex.quote(f_name + '.bz2')} {shlex.quote(final)} && "
-                            f"rm -f {shlex.quote(f_name)}",
-                            shell=True,
-                        ),
-                    ))
-                for f_name, proc in compressions:
-                    if proc.wait() != 0:
-                        text = (
-                            f"{self.mod_dir}: compressing {f_name} failed "
-                            f"with exit code {proc.returncode}."
-                        )
-                        self.logger.error(text)
-                        raise RuntimeError(text)
+            self._install_merged_chunks(all_merged, out_tag, defer_compress=defer_compress)
             pathlib.Path(os.path.join(datfil, "tube_done")).touch()
             pathlib.Path(os.path.join(datfil, "box_done")).touch()
             if not self.LegacyWeightSolver:
@@ -1337,22 +1319,48 @@ class LegacyOrbitLibrary(OrbitLibrary):
                 if self.system.is_bar_disk_system():
                     mge = stars.mge_lum_tot
                     len_mge_bulge = len(stars.mge_lum.data)
-                    _ = mge.get_intrinsic_masses(
-                        model, len_mge_bulge=len_mge_bulge, parallel=False
-                    )
+                    _ = mge.get_intrinsic_masses(model, len_mge_bulge=len_mge_bulge, parallel=False)
                 else:
                     mge = stars.mge_lum
                     _ = mge.get_intrinsic_masses(model, parallel=False)
             pathlib.Path(os.path.join(datfil, "tube_box_done")).touch()
             with open(os.path.join(datfil, "orblib_parset.md5"), "w") as f:
                 f.write(self._orblib_parset_hash())
-            self.logger.info(
-                f"...done - pooled chunked orblib finalized for {self.mod_dir}."
-            )
+            self.logger.info(f"...done - pooled chunked orblib finalized for {self.mod_dir}.")
         finally:
             self.release_orblib_build_claim()
 
-    def abort_chunked_build(self, family_bounds):
+    def _install_merged_chunks(self, all_merged: list[str], out_tag: str, *, defer_compress: bool) -> None:
+        """Move the merged files of :meth:`finalize_chunked_build` into place, compressed unless deferred."""
+        if defer_compress:
+            # Install uncompressed .dat atomically; NNLS symlinks straight to it
+            # (zero lbzip2 compress->decompress roundtrip on the critical path).
+            for f_name in all_merged:
+                plain = f_name[: -len(out_tag)]
+                os.replace(f_name, plain)
+        else:
+            compressions = []
+            for f_name in all_merged:
+                final = f_name[: -len(out_tag)] + ".bz2"
+                compressions.append(
+                    (
+                        f_name,
+                        subprocess.Popen(  # noqa: S602  # paths shlex-quoted
+                            f"{_bzip2_cmd()} {shlex.quote(f_name)} > "
+                            f"{shlex.quote(f_name + '.bz2')} && "
+                            f"mv {shlex.quote(f_name + '.bz2')} {shlex.quote(final)} && "
+                            f"rm -f {shlex.quote(f_name)}",
+                            shell=True,
+                        ),
+                    )
+                )
+            for f_name, proc in compressions:
+                if proc.wait() != 0:
+                    text = f"{self.mod_dir}: compressing {f_name} failed with exit code {proc.returncode}."
+                    self.logger.error(text)
+                    raise RuntimeError(text)
+
+    def abort_chunked_build(self, family_bounds: dict[str, list[tuple[int, int, str]]] | None) -> None:
         """Remove partial chunk files and release the build claim on failure."""
         datfil = os.path.join(self.mod_dir, "datfil")
         kinds = self.chunk_kinds()
@@ -1559,12 +1567,9 @@ class LegacyOrbitLibrary(OrbitLibrary):
             )
         return not has_pops and full and not self.LegacyWeightSolver
 
-    def is_chunked(self):
+    def is_chunked(self) -> bool:
         """Whether this library should be integrated in chunks."""
-        return (
-            (self.n_chunks > 1 or self.n_box_chunks > 1 or self.n_tube_chunks > 1)
-            and self.can_chunk_orbits()
-        )
+        return (self.n_chunks > 1 or self.n_box_chunks > 1 or self.n_tube_chunks > 1) and self.can_chunk_orbits()
 
     def orbit_chunk_bounds(self, n_chunks, weights=None, tag_prefix=None):
         """Divide the orbit starting points into consecutive chunks.
@@ -1602,12 +1607,10 @@ class LegacyOrbitLibrary(OrbitLibrary):
             tag_prefix=tag_prefix,
         )
 
-    def family_chunk_bounds(self, tag_prefix=None):
+    def family_chunk_bounds(self, tag_prefix: str | None = None) -> dict[str, list[tuple[int, int, str]]]:
         """Return ``{'orblib': tube_bounds, 'orblibbox': box_bounds}``."""
         return {
-            "orblib": self.orbit_chunk_bounds(
-                self.n_tube_chunks, weights=None, tag_prefix=tag_prefix
-            ),
+            "orblib": self.orbit_chunk_bounds(self.n_tube_chunks, weights=None, tag_prefix=tag_prefix),
             "orblibbox": self.orbit_chunk_bounds(
                 self.n_box_chunks,
                 weights=self.box_chunk_weights,
@@ -1917,7 +1920,7 @@ class LegacyOrbitLibrary(OrbitLibrary):
             self.logger.error(err_msg)
             raise RuntimeError(err_msg)
 
-    def _decompress_held(self, src, dest):
+    def _decompress_held(self, src: str, dest: str) -> None:
         """:meth:`_decompress`, reusing the file inside :meth:`hold_decompressed`.
 
         Outside it this is plain ``_decompress``. Inside, the first call
@@ -1934,12 +1937,12 @@ class LegacyOrbitLibrary(OrbitLibrary):
             self._decompressed.remove(os.path.abspath(dest))
             self._held[key] = key[1]
 
-    def _remove_unless_held(self, fname):
+    def _remove_unless_held(self, fname: str) -> None:
         if self._held is None or os.path.abspath(fname) not in self._held.values():
             os.remove(fname)
 
     @contextlib.contextmanager
-    def hold_decompressed(self):
+    def hold_decompressed(self) -> Generator[None, None, None]:
         """Keep decompressed ``*_pm_hist`` / ``*_losvd_hist`` files until exit.
 
         A streamed solve reads the same multi-GB archives once per aperture
@@ -1958,10 +1961,8 @@ class LegacyOrbitLibrary(OrbitLibrary):
             held, self._held = self._held, None
             self._held_walks = None
             for f_name in held.values():
-                try:
+                with contextlib.suppress(FileNotFoundError):
                     os.remove(f_name)
-                except FileNotFoundError:
-                    pass
 
     def _walk_losvd_records(self, buf, n_pairs):
         """Locate every losvd histogram payload in a raw file buffer.

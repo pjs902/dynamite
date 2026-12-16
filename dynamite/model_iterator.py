@@ -18,6 +18,7 @@ from dynamite import constants as dyn_constants
 from dynamite import plotter
 from dynamite import orblib as dyn_orblib
 from dynamite import orblib_chunks
+from typing import Any
 
 
 class _TaskWatch(object):
@@ -987,21 +988,23 @@ class SplitModelIterator(ModelInnerIterator):
         return super().run_iteration(split_orblib_weights=True)
 
 
-def _init_weight_worker(n_threads):
+def _init_weight_worker(n_threads: int) -> None:
     """Configure MKL + OpenMP thread counts inside a forked NNLS worker."""
     n = max(1, int(n_threads))
     os.environ["MKL_NUM_THREADS"] = str(n)
     os.environ["OMP_NUM_THREADS"] = str(n)
     try:
-        from threadpoolctl import threadpool_limits
+        from threadpoolctl import threadpool_limits  # noqa: PLC0415  # lazy import, as written
+
         threadpool_limits(limits=n, user_api="blas")
         threadpool_limits(limits=n, user_api="openmp")
-    except Exception:
+    except Exception:  # noqa: BLE001, S110  # any task failure must not stop the pool; best-effort cleanup
         pass
     try:
-        from dynamite import _fast_orblib
+        from dynamite import _fast_orblib  # noqa: PLC0415  # lazy import, as written
+
         _fast_orblib.set_omp_threads(n)
-    except Exception:
+    except Exception:  # noqa: BLE001, S110  # any task failure must not stop the pool; best-effort cleanup
         pass
 
 
@@ -1028,18 +1031,15 @@ class PooledModelIterator(ModelInnerIterator):
     5. Saves ``all_models`` as each model finishes.
     """
 
-    def __init__(self, **kwargs):
+    def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
-        self.logger = logging.getLogger(f'{__name__}.{__class__.__name__}')
+        self.logger = logging.getLogger(f"{__name__}.{__class__.__name__}")
 
-    def _solve_weights_only(self, args):
+    def _solve_weights_only(self, args: tuple[int, int]) -> tuple[Any, ...]:
         """Worker target for weight solving after an orblib is already done."""
         idx, row = args
         mod = self.all_models.get_model_from_row(row)
-        self.logger.info(
-            f'... running get_weights for model {idx + 1} out of '
-            f'{self.n_to_do}: {mod.directory}.'
-        )
+        self.logger.info(f"... running get_weights for model {idx + 1} out of {self.n_to_do}: {mod.directory}.")
         orb_done = False
         wts_done = False
         cwd = os.getcwd()
@@ -1058,54 +1058,51 @@ class PooledModelIterator(ModelInnerIterator):
             if self.has_chi2_ext:
                 mod.chi2_ext = np.nan
             self.logger.warning(
-                f'Model {idx + 1} (row {row}, directory {mod.directory}): '
-                'get_weights failed. all chi2 values set to nan!'
+                f"Model {idx + 1} (row {row}, directory {mod.directory}): "
+                "get_weights failed. all chi2 values set to nan!"
             )
         all_done = orb_done and wts_done
-        now = str(np.datetime64('now', 'ms'))
+        now = str(np.datetime64("now", "ms"))
         if self.has_chi2_ext:
-            return (orb_done, wts_done, mod.chi2, mod.kinchi2, mod.kinmapchi2,
-                    mod.chi2_ext, all_done, now)
-        return (orb_done, wts_done, mod.chi2, mod.kinchi2, mod.kinmapchi2,
-                all_done, now)
+            return (orb_done, wts_done, mod.chi2, mod.kinchi2, mod.kinmapchi2, mod.chi2_ext, all_done, now)
+        return (orb_done, wts_done, mod.chi2, mod.kinchi2, mod.kinmapchi2, all_done, now)
 
-    def _prepare_ics_only(self, args):
+    def _prepare_ics_only(self, args: tuple[str, Any]) -> str:
         mod_dir, parset = args
-        orblib = dyn_orblib.LegacyOrbitLibrary(
-            config=self.config, mod_dir=mod_dir, parset=parset
-        )
+        orblib = dyn_orblib.LegacyOrbitLibrary(config=self.config, mod_dir=mod_dir, parset=parset)
         orblib.create_fortran_input_orblib(mod_dir + "infil/")
-        from dynamite import start_grid
+        from dynamite import start_grid  # noqa: PLC0415  # lazy import, as written
+
         if start_grid.enabled(orblib.settings):
             orblib.get_orbit_ics_start_grid()
         else:
             orblib.get_orbit_ics()
         return mod_dir
 
-    def _spawn_chunk(self, state, chunk):
+    def _spawn_chunk(self, state: dict[str, Any], chunk: tuple[str, str, float]) -> tuple[subprocess.Popen[bytes], str]:
         """Start one Fortran integration chunk as a non-blocking subprocess."""
         fileroot, tag, _cost = chunk
-        mod_dir = state['mod_dir']
-        datfil = os.path.join(mod_dir, 'datfil')
-        in_file = os.path.join(mod_dir, 'infil', f'{fileroot}{tag}.in')
-        log_file = os.path.join(datfil, f'{fileroot}{tag}.log')
+        mod_dir = state["mod_dir"]
+        datfil = os.path.join(mod_dir, "datfil")
+        in_file = os.path.join(mod_dir, "infil", f"{fileroot}{tag}.in")
+        log_file = os.path.join(datfil, f"{fileroot}{tag}.log")
         # Fortran output_setup opens streams with status="new": clear any stale
         # chunk files from a previous interrupted attempt.
-        for kind in state['kinds']:
-            for suffix in ('', '.tmp'):
-                p = os.path.join(datfil, f'{fileroot}{tag}_{kind}.dat{suffix}')
+        for kind in state["kinds"]:
+            for suffix in ("", ".tmp"):
+                p = os.path.join(datfil, f"{fileroot}{tag}_{kind}.dat{suffix}")
                 if os.path.isfile(p):
                     os.remove(p)
-        oc = os.path.join(datfil, f'{fileroot}{tag}.dat_orbclass.out')
+        oc = os.path.join(datfil, f"{fileroot}{tag}.dat_orbclass.out")
         if os.path.isfile(oc):
             os.remove(oc)
         env = None
-        if self.config.settings.multiprocessing_settings.get('qgrid_light_only', False):
+        if self.config.settings.multiprocessing_settings.get("qgrid_light_only", False):
             env = os.environ.copy()
-            env['DYNAMITE_QGRID_LIGHT_ONLY'] = '1'
-        with open(in_file, 'rb') as fin, open(log_file, 'wb') as fout:
-            proc = subprocess.Popen(
-                [state['exe']],
+            env["DYNAMITE_QGRID_LIGHT_ONLY"] = "1"
+        with open(in_file, "rb") as fin, open(log_file, "wb") as fout:
+            proc = subprocess.Popen(  # noqa: S603  # executable path from the config
+                [state["exe"]],
                 stdin=fin,
                 stdout=fout,
                 stderr=subprocess.STDOUT,
@@ -1114,39 +1111,37 @@ class PooledModelIterator(ModelInnerIterator):
             )
         return proc, log_file
 
-    def _make_failed_output(self, orb_done=False):
-        now = str(np.datetime64('now', 'ms'))
+    def _make_failed_output(self, orb_done: bool = False) -> tuple[Any, ...]:  # noqa: FBT001, FBT002  # signature frozen
+        now = str(np.datetime64("now", "ms"))
         if self.has_chi2_ext:
             return (orb_done, False, np.nan, np.nan, np.nan, np.nan, False, now)
         return (orb_done, False, np.nan, np.nan, np.nan, False, now)
 
-    def run_iteration(self):
+    def run_iteration(self) -> Any:  # noqa: C901, PLR0912, PLR0915  # shortcut: orchestration loop, refactor after regression harness exists
         """Execute one iteration using the shared chunk pool + pipelined NNLS."""
         if self.do_dummy_run:
             return super().run_iteration(split_orblib_weights=True)
 
         self.par_generator.generate(current_models=self.all_models)
         self.all_models.save()
-        if self.par_generator.status['stop']:
+        if self.par_generator.status["stop"]:
             return self.par_generator.status
 
         n_resurrected = 0
         for i in range(len(self.all_models.table)):
             if _is_stranded_row(self.all_models.table, i):
-                self.all_models.table[i]['directory'] = ''
+                self.all_models.table[i]["directory"] = ""
                 n_resurrected += 1
         if n_resurrected:
-            self.logger.info(
-                f'Resurrecting {n_resurrected} stranded model(s) for rebuild.'
-            )
+            self.logger.info(f"Resurrecting {n_resurrected} stranded model(s) for rebuild.")
             self.all_models.save()
 
-        rows_to_do = np.where(self.all_models.table['directory'] == '')[0]
-        self.logger.debug(f'rows_to_do: {rows_to_do}.')
+        rows_to_do = np.where(self.all_models.table["directory"] == "")[0]
+        self.logger.debug(f"rows_to_do: {rows_to_do}.")
         self.n_to_do = len(rows_to_do)
         if self.n_to_do == 0:
             self.all_models.save()
-            self.logger.info('Iteration done, 0 model(s) calculated.')
+            self.logger.info("Iteration done, 0 model(s) calculated.")
             return self.par_generator.status
 
         rows_to_do_orblib = [i for i in rows_to_do if self.is_new_orblib(i)]
@@ -1168,21 +1163,16 @@ class PooledModelIterator(ModelInnerIterator):
             )
             if not probe_orb.can_chunk_orbits():
                 self.logger.warning(
-                    'PooledModelIterator: orbit library cannot be chunked; '
-                    'falling back to SplitModelIterator for this iteration.'
+                    "PooledModelIterator: orbit library cannot be chunked; "
+                    "falling back to SplitModelIterator for this iteration."
                 )
-                return self._run_split_after_assign(
-                    rows_to_do, rows_to_do_orblib, rows_to_do_ml
-                )
+                return self._run_split_after_assign(rows_to_do, rows_to_do_orblib, rows_to_do_ml)
 
         mp_set = self.config.settings.multiprocessing_settings
-        total_cores = int(mp_set['total_cores'])
-        orblib_workers = int(mp_set.get('orblib_workers') or total_cores)
-        mkl_threads = int(
-            mp_set.get('orblib_mkl_threads')
-            or os.environ.get('MKL_NUM_THREADS', '1')
-        )
-        bzip2_threads = int(os.environ.get('DYNAMITE_BZIP2_THREADS', '8'))
+        total_cores = int(mp_set["total_cores"])
+        orblib_workers = int(mp_set.get("orblib_workers") or total_cores)
+        mkl_threads = int(mp_set.get("orblib_mkl_threads") or os.environ.get("MKL_NUM_THREADS", "1"))
+        bzip2_threads = int(os.environ.get("DYNAMITE_BZIP2_THREADS", "8"))
 
         # Map each unique orblib directory -> model state and dependent rows
         row_order = list(rows_to_do_orblib) + list(rows_to_do_ml)
@@ -1190,18 +1180,18 @@ class PooledModelIterator(ModelInnerIterator):
 
         t_iter0 = time.monotonic()
         row_timings = {}
-        model_states = []        # ordered list of dicts for models needing integration
+        model_states = []  # ordered list of dicts for models needing integration
         dir_to_state = {}
-        solve_queue = []         # rows ready for NNLS immediately
-        claimed_orblibs = []     # states holding build claims for cleanup on abort
+        solve_queue = []  # rows ready for NNLS immediately
+        claimed_orblibs = []  # states holding build claims for cleanup on abort
 
         defer_compress = bool(
-            mp_set.get('defer_orblib_compress', False)
-            or self.config.settings.orblib_settings.get('defer_orblib_compress', False)
+            mp_set.get("defer_orblib_compress", False)
+            or self.config.settings.orblib_settings.get("defer_orblib_compress", False)
         )
         keep_uncompressed = bool(
-            mp_set.get('keep_uncompressed_orblib', False)
-            or self.config.settings.orblib_settings.get('keep_uncompressed_orblib', False)
+            mp_set.get("keep_uncompressed_orblib", False)
+            or self.config.settings.orblib_settings.get("keep_uncompressed_orblib", False)
         )
         if keep_uncompressed:
             defer_compress = True
@@ -1217,95 +1207,84 @@ class PooledModelIterator(ModelInnerIterator):
             if mod_dir in seen_dirs:
                 continue
             seen_dirs.add(mod_dir)
-            if os.path.isfile(os.path.join(mod_dir, 'datfil/tube_box_done')):
+            if os.path.isfile(os.path.join(mod_dir, "datfil/tube_box_done")):
                 continue
-            b1 = os.path.join(mod_dir, 'datfil/begin.dat')
-            b2 = os.path.join(mod_dir, 'datfil/beginbox.dat')
+            b1 = os.path.join(mod_dir, "datfil/begin.dat")
+            b2 = os.path.join(mod_dir, "datfil/beginbox.dat")
             if not (os.path.isfile(b1) and os.path.isfile(b2)):
                 ics_jobs.append((mod_dir, mod.parset))
-        if len(ics_jobs) > 1 and mp_set.get('parallel_start_grid', True):
+        if len(ics_jobs) > 1 and mp_set.get("parallel_start_grid", True):
             n_ic_workers = min(len(ics_jobs), max(1, total_cores // 4), 8)
             ic_threads = max(1, min(8, total_cores // n_ic_workers))
             self.logger.info(
-                f'PooledModelIterator: computing ICs for {len(ics_jobs)} model(s) '
-                f'across {n_ic_workers} worker(s) ({ic_threads} OMP threads each).'
+                f"PooledModelIterator: computing ICs for {len(ics_jobs)} model(s) "
+                f"across {n_ic_workers} worker(s) ({ic_threads} OMP threads each)."
             )
-            old_omp = os.environ.get('OMP_NUM_THREADS')
-            os.environ['OMP_NUM_THREADS'] = str(ic_threads)
+            old_omp = os.environ.get("OMP_NUM_THREADS")
+            os.environ["OMP_NUM_THREADS"] = str(ic_threads)
             try:
                 with Pool(n_ic_workers) as ic_pool:
                     ic_pool.map(self._prepare_ics_only, ics_jobs)
             finally:
                 if old_omp is None:
-                    os.environ.pop('OMP_NUM_THREADS', None)
+                    os.environ.pop("OMP_NUM_THREADS", None)
                 else:
-                    os.environ['OMP_NUM_THREADS'] = old_omp
+                    os.environ["OMP_NUM_THREADS"] = old_omp
 
         # Phase 1b (single-threaded): claim locks and write chunk .in files (fast!)
-        tag_prefix = f'_p{os.getpid()}'
+        tag_prefix = f"_p{os.getpid()}"
         for row in rows_to_do_orblib:
             mod = self.all_models.get_model_from_row(row)
             mod.setup_directories()
             mod_dir = mod.directory_noml
             if mod_dir in dir_to_state:
-                dir_to_state[mod_dir]['rows'].append(row)
+                dir_to_state[mod_dir]["rows"].append(row)
                 continue
-            orblib = dyn_orblib.LegacyOrbitLibrary(
-                config=self.config, mod_dir=mod_dir, parset=mod.parset
-            )
+            orblib = dyn_orblib.LegacyOrbitLibrary(config=self.config, mod_dir=mod_dir, parset=mod.parset)
             try:
                 plan = orblib.prepare_chunked_build(tag_prefix=tag_prefix)
-            except Exception as exc:
-                self.logger.error(
-                    f'PooledModelIterator: prepare failed for {mod_dir}: {exc}'
-                )
-                self.write_output_to_all_models_table(
-                    [row], [self._make_failed_output(orb_done=False)]
-                )
+            except Exception as exc:  # noqa: BLE001  # any task failure must not stop the pool
+                self.logger.error(f"PooledModelIterator: prepare failed for {mod_dir}: {exc}")  # noqa: TRY400  # log format unchanged
+                self.write_output_to_all_models_table([row], [self._make_failed_output(orb_done=False)])
                 self.all_models.save()
                 continue
-            if plan['status'] == 'reuse':
-                self.logger.info(
-                    f'PooledModelIterator: reusing completed library {mod_dir}.'
-                )
+            if plan["status"] == "reuse":
+                self.logger.info(f"PooledModelIterator: reusing completed library {mod_dir}.")
                 solve_queue.append(row)
                 continue
-            if plan['status'] == 'claimed_elsewhere':
+            if plan["status"] == "claimed_elsewhere":
                 orblib.wait_for_orblib_build()
                 solve_queue.append(row)
                 continue
 
             # Build per-model chunk queue: box chunks (LPT) then tube chunks (LPT)
             pending = []
-            for fileroot in ('orblibbox', 'orblib'):
-                b_list = plan['family_bounds'][fileroot]
-                c_list = plan['costs'][fileroot]
-                items = [
-                    (fileroot, tag, cost)
-                    for (_, _, tag), cost in zip(b_list, c_list)
-                ]
+            for fileroot in ("orblibbox", "orblib"):
+                b_list = plan["family_bounds"][fileroot]
+                c_list = plan["costs"][fileroot]
+                items = [(fileroot, tag, cost) for (_, _, tag), cost in zip(b_list, c_list, strict=False)]
                 items.sort(key=lambda x: -x[2])
                 pending.extend(items)
 
-            state = {
-                'mod_dir': mod_dir,
-                'orblib': orblib,
-                'exe': plan['exe'],
-                'family_bounds': plan['family_bounds'],
-                'kinds': plan['kinds'],
-                'rows': [row],
-                'pending': pending,
-                'total_chunks': len(pending),
-                'running_chunks': 0,
-                'done_chunks': 0,
-                'ig_ready': orblib_chunks.interpolgrid_ready(mod_dir),
-                'failed': False,
-                'finalized': False,
-                'ic_end_s': time.monotonic() - t_iter0,
-                'int_start_s': None,
-                'int_end_s': None,
-                'merge_end_s': None,
-                'chunk_wall_sum_s': 0.0,
+            state: dict[str, Any] = {
+                "mod_dir": mod_dir,
+                "orblib": orblib,
+                "exe": plan["exe"],
+                "family_bounds": plan["family_bounds"],
+                "kinds": plan["kinds"],
+                "rows": [row],
+                "pending": pending,
+                "total_chunks": len(pending),
+                "running_chunks": 0,
+                "done_chunks": 0,
+                "ig_ready": orblib_chunks.interpolgrid_ready(mod_dir),
+                "failed": False,
+                "finalized": False,
+                "ic_end_s": time.monotonic() - t_iter0,
+                "int_start_s": None,
+                "int_end_s": None,
+                "merge_end_s": None,
+                "chunk_wall_sum_s": 0.0,
             }
             model_states.append(state)
             dir_to_state[mod_dir] = state
@@ -1317,28 +1296,28 @@ class PooledModelIterator(ModelInnerIterator):
             mod.setup_directories()
             mod_dir = mod.directory_noml
             if mod_dir in dir_to_state:
-                dir_to_state[mod_dir]['rows'].append(row)
+                dir_to_state[mod_dir]["rows"].append(row)
             else:
                 solve_queue.append(row)
 
         self.logger.info(
-            f'PooledModelIterator: {len(model_states)} library(ies) to '
-            f'integrate ({sum(s["total_chunks"] for s in model_states)} '
-            f'chunks), {len(solve_queue)} row(s) ready to solve immediately; '
-            f'budget total_cores={total_cores}, orblib_workers={orblib_workers}, '
-            f'ncpus_weights={self.ncpus_weights} x {mkl_threads} MKL threads.'
+            f"PooledModelIterator: {len(model_states)} library(ies) to "
+            f"integrate ({sum(s['total_chunks'] for s in model_states)} "
+            f"chunks), {len(solve_queue)} row(s) ready to solve immediately; "
+            f"budget total_cores={total_cores}, orblib_workers={orblib_workers}, "
+            f"ncpus_weights={self.ncpus_weights} x {mkl_threads} MKL threads."
         )
 
         # Phase 2: create the NNLS Pool BEFORE any threads exist (fork-safe!)
-        active_chunks = {}    # Popen -> (state, chunk, log_file, t0)
-        active_finalizes = {} # Future -> state
-        active_solves = {}    # AsyncResult -> row
+        active_chunks = {}  # Popen -> (state, chunk, log_file, t0)
+        active_finalizes = {}  # Future -> state
+        active_solves = {}  # AsyncResult -> row
         poll_dt = 0.5
 
         row_to_state = {}
         for state in model_states:
-            state['remaining_rows'] = set(state['rows'])
-            for r in state['rows']:
+            state["remaining_rows"] = set(state["rows"])
+            for r in state["rows"]:
                 row_to_state[r] = state
 
         weight_pool = Pool(
@@ -1348,18 +1327,11 @@ class PooledModelIterator(ModelInnerIterator):
             maxtasksperchild=self.ncpus_weights_maxtasksperchild,
         )
         finalize_exec = ThreadPoolExecutor(max_workers=1)
-        compress_exec = (
-            ThreadPoolExecutor(max_workers=2)
-            if (defer_compress and not keep_uncompressed)
-            else None
-        )
+        compress_exec = ThreadPoolExecutor(max_workers=2) if (defer_compress and not keep_uncompressed) else None
         active_compress = []
         try:
             while (
-                any(
-                    not s['failed'] and not s['finalized']
-                    for s in model_states
-                )
+                any(not s["failed"] and not s["finalized"] for s in model_states)
                 or active_chunks
                 or active_finalizes
                 or solve_queue
@@ -1369,49 +1341,36 @@ class PooledModelIterator(ModelInnerIterator):
                 for ares in list(active_solves):
                     if ares.ready():
                         row = active_solves.pop(ares)
-                        row_timings.setdefault(row, {})['nnls_end_s'] = time.monotonic() - t_iter0
+                        row_timings.setdefault(row, {})["nnls_end_s"] = time.monotonic() - t_iter0
                         try:
                             out = ares.get()
-                        except Exception as exc:
-                            self.logger.error(
-                                f'PooledModelIterator: weight solve raised '
-                                f'for row {row}: {exc}'
-                            )
+                        except Exception as exc:  # noqa: BLE001  # any task failure must not stop the pool
+                            self.logger.error(f"PooledModelIterator: weight solve raised for row {row}: {exc}")  # noqa: TRY400  # log format unchanged
                             out = self._make_failed_output(orb_done=True)
                         self.write_output_to_all_models_table([row], [out])
                         self.all_models.save()
                         st = row_to_state.get(row)
                         if st is not None:
-                            st['remaining_rows'].discard(row)
-                            if (
-                                not st['remaining_rows']
-                                and compress_exec is not None
-                            ):
-                                active_compress.append(
-                                    compress_exec.submit(
-                                        st['orblib'].compress_deferred_files
-                                    )
-                                )
+                            st["remaining_rows"].discard(row)
+                            if not st["remaining_rows"] and compress_exec is not None:
+                                active_compress.append(compress_exec.submit(st["orblib"].compress_deferred_files))
 
                 # 2. Harvest finished finalize tasks (merge + compress + MGE)
                 for fut in list(active_finalizes):
                     if fut.done():
                         state = active_finalizes.pop(fut)
-                        state['finalized'] = True
-                        state['merge_end_s'] = time.monotonic() - t_iter0
+                        state["finalized"] = True
+                        state["merge_end_s"] = time.monotonic() - t_iter0
                         try:
                             fut.result()
-                            for row in state['rows']:
-                                self.all_models.table['orblib_done'][row] = True
+                            for row in state["rows"]:
+                                self.all_models.table["orblib_done"][row] = True
                                 solve_queue.append(row)
                             self.all_models.save()
-                        except Exception as exc:
-                            state['failed'] = True
-                            self.logger.error(
-                                f'PooledModelIterator: finalize failed for '
-                                f'{state["mod_dir"]}: {exc}'
-                            )
-                            for row in state['rows']:
+                        except Exception as exc:  # noqa: BLE001  # any task failure must not stop the pool
+                            state["failed"] = True
+                            self.logger.error(f"PooledModelIterator: finalize failed for {state['mod_dir']}: {exc}")  # noqa: TRY400  # log format unchanged
+                            for row in state["rows"]:
                                 self.write_output_to_all_models_table(
                                     [row],
                                     [self._make_failed_output(orb_done=False)],
@@ -1424,89 +1383,87 @@ class PooledModelIterator(ModelInnerIterator):
                     if rc is None:
                         continue
                     state, chunk, log_file, t0 = active_chunks.pop(proc)
-                    state['running_chunks'] -= 1
+                    state["running_chunks"] -= 1
                     fileroot, tag, _ = chunk
                     if rc != 0:
-                        if not state['failed']:
-                            state['failed'] = True
-                            state['pending'].clear()
-                            tail = ''
+                        if not state["failed"]:
+                            state["failed"] = True
+                            state["pending"].clear()
+                            tail = ""
                             try:
-                                with open(log_file, 'r', errors='replace') as lf:
+                                with open(log_file, errors="replace") as lf:
                                     tail = lf.read()[-800:]
                             except OSError:
                                 pass
                             self.logger.error(
-                                f'PooledModelIterator: chunk {fileroot}{tag} '
-                                f'in {state["mod_dir"]} failed (rc={rc}).\n{tail}'
+                                f"PooledModelIterator: chunk {fileroot}{tag} "
+                                f"in {state['mod_dir']} failed (rc={rc}).\n{tail}"
                             )
                             # terminate sibling chunks of this failed model
                             for other_p, (other_s, _, _, _) in list(active_chunks.items()):
                                 if other_s is state:
-                                    try:
+                                    try:  # noqa: SIM105  # best-effort cleanup, as written
                                         other_p.terminate()
                                     except OSError:
                                         pass
                     else:
-                        state['done_chunks'] += 1
-                        state['chunk_wall_sum_s'] += time.monotonic() - t0
+                        state["done_chunks"] += 1
+                        state["chunk_wall_sum_s"] += time.monotonic() - t0
                         # Once any chunk finishes cleanly, unlock remaining
                         # chunks even for potentials that do not write interpolgrid.
-                        state['ig_ready'] = True
+                        state["ig_ready"] = True
                         self.logger.debug(
-                            f'{state["mod_dir"]}: {fileroot}{tag} done in '
-                            f'{time.monotonic() - t0:.1f}s '
-                            f'({state["done_chunks"]}/{state["total_chunks"]}).'
+                            f"{state['mod_dir']}: {fileroot}{tag} done in "
+                            f"{time.monotonic() - t0:.1f}s "
+                            f"({state['done_chunks']}/{state['total_chunks']})."
                         )
 
                     # Clean up failed model once its running chunks have exited
-                    if state['failed'] and state['running_chunks'] == 0 and not state['finalized']:
-                        state['finalized'] = True
-                        state['orblib'].abort_chunked_build(state['family_bounds'])
-                        for row in state['rows']:
+                    if state["failed"] and state["running_chunks"] == 0 and not state["finalized"]:
+                        state["finalized"] = True
+                        state["orblib"].abort_chunked_build(state["family_bounds"])
+                        for row in state["rows"]:
                             self.write_output_to_all_models_table(
                                 [row],
                                 [self._make_failed_output(orb_done=False)],
                             )
                         self.all_models.save()
                     elif (
-                        not state['failed']
-                        and state['done_chunks'] == state['total_chunks']
-                        and state['running_chunks'] == 0
-                        and not state['finalized']
+                        not state["failed"]
+                        and state["done_chunks"] == state["total_chunks"]
+                        and state["running_chunks"] == 0
+                        and not state["finalized"]
                         and state not in active_finalizes.values()
                     ):
-                        state['int_end_s'] = time.monotonic() - t_iter0
+                        state["int_end_s"] = time.monotonic() - t_iter0
                         fut = finalize_exec.submit(
-                            state['orblib'].finalize_chunked_build,
-                            state['family_bounds'],
+                            state["orblib"].finalize_chunked_build,
+                            state["family_bounds"],
                         )
                         active_finalizes[fut] = state
 
                 # 4. Refresh interpolgrid readiness for gated models
                 for state in model_states:
                     if (
-                        not state['failed']
-                        and not state['ig_ready']
-                        and state['running_chunks'] > 0
-                        and orblib_chunks.interpolgrid_ready(state['mod_dir'])
+                        not state["failed"]
+                        and not state["ig_ready"]
+                        and state["running_chunks"] > 0
+                        and orblib_chunks.interpolgrid_ready(state["mod_dir"])
                     ):
-                        state['ig_ready'] = True
+                        state["ig_ready"] = True
                         self.logger.info(
-                            f'PooledModelIterator: interpolgrid ready for '
-                            f'{state["mod_dir"]}; unlocking remaining '
-                            f'{len(state["pending"])} chunk(s).'
+                            f"PooledModelIterator: interpolgrid ready for "
+                            f"{state['mod_dir']}; unlocking remaining "
+                            f"{len(state['pending'])} chunk(s)."
                         )
 
                 # 5. Launch ready NNLS solves up to ncpus_weights
                 while solve_queue and len(active_solves) < self.ncpus_weights:
                     row = solve_queue.pop(0)
                     idx = row_to_idx[row]
-                    ares = weight_pool.apply_async(
-                        self._solve_weights_only, ((idx, row),)
-                    )
+                    ares = weight_pool.apply_async(self._solve_weights_only, ((idx, row),))
                     active_solves[ares] = row
-                    row_timings.setdefault(row, {})['nnls_start_s'] = time.monotonic() - t_iter0
+                    row_timings.setdefault(row, {})["nnls_start_s"] = time.monotonic() - t_iter0
 
                 # 6. Launch integration chunks within core budget (model-grouped LPT)
                 used_solves = len(active_solves) * mkl_threads
@@ -1524,45 +1481,39 @@ class PooledModelIterator(ModelInnerIterator):
                 while launched and len(active_chunks) < avail_slots:
                     launched = False
                     for state in model_states:
-                        if state['failed'] or not state['pending']:
+                        if state["failed"] or not state["pending"]:
                             continue
-                        if not state['ig_ready'] and state['running_chunks'] >= 1:
+                        if not state["ig_ready"] and state["running_chunks"] >= 1:
                             # wait for this model's 1st chunk to finish interpolgrid
                             continue
-                        chunk = state['pending'].pop(0)
+                        chunk = state["pending"].pop(0)
                         proc, log_file = self._spawn_chunk(state, chunk)
-                        if state['int_start_s'] is None:
-                            state['int_start_s'] = time.monotonic() - t_iter0
-                        state['running_chunks'] += 1
-                        active_chunks[proc] = (
-                            state, chunk, log_file, time.monotonic()
-                        )
+                        if state["int_start_s"] is None:
+                            state["int_start_s"] = time.monotonic() - t_iter0
+                        state["running_chunks"] += 1
+                        active_chunks[proc] = (state, chunk, log_file, time.monotonic())
                         launched = True
                         break  # restart at model_states[0] for strict model-grouping
 
-                if (
-                    active_chunks
-                    or active_finalizes
-                    or active_solves
-                ):
+                if active_chunks or active_finalizes or active_solves:
                     time.sleep(poll_dt)
         finally:
             for proc in list(active_chunks):
-                try:
+                try:  # noqa: SIM105  # best-effort cleanup, as written
                     proc.terminate()
-                except OSError:
+                except OSError:  # noqa: PERF203  # per-item cleanup
                     pass
             for proc in list(active_chunks):
                 try:
                     proc.wait(timeout=10)
-                except Exception:
-                    try:
+                except Exception:  # noqa: BLE001, PERF203  # any task failure must not stop the pool; per-item cleanup
+                    try:  # noqa: SIM105  # best-effort cleanup, as written
                         proc.kill()
                     except OSError:
                         pass
             for state in claimed_orblibs:
-                if not state['finalized']:
-                    state['orblib'].release_orblib_build_claim()
+                if not state["finalized"]:
+                    state["orblib"].release_orblib_build_claim()
             finalize_exec.shutdown(wait=True)
             weight_pool.close()
             weight_pool.join()
@@ -1570,100 +1521,84 @@ class PooledModelIterator(ModelInnerIterator):
                 for fut in active_compress:
                     try:
                         fut.result()
-                    except Exception as exc:
-                        self.logger.warning(f'Deferred compression error: {exc}')
+                    except Exception as exc:  # noqa: BLE001, PERF203  # any task failure must not stop the pool; per-item cleanup
+                        self.logger.warning(f"Deferred compression error: {exc}")
                 compress_exec.shutdown(wait=True)
 
         # Persist measured per-model timing telemetry for accurate diagnostics
         try:
-            out_dir = self.config.settings.io_settings['output_directory']
-            it_id = int(self.all_models.table['which_iter'][rows_to_do[0]]) if len(rows_to_do) else 0
+            out_dir = self.config.settings.io_settings["output_directory"]
+            it_id = int(self.all_models.table["which_iter"][rows_to_do[0]]) if len(rows_to_do) else 0
             records = []
             for row in rows_to_do:
                 st = row_to_state.get(row)
                 rt = row_timings.get(row, {})
-                records.append({
-                    'row': int(row),
-                    'mod_dir': st['mod_dir'] if st is not None else '',
-                    'ic_end_s': st['ic_end_s'] if st is not None else None,
-                    'int_start_s': st['int_start_s'] if st is not None else None,
-                    'int_end_s': st['int_end_s'] if st is not None else None,
-                    'merge_end_s': st['merge_end_s'] if st is not None else None,
-                    'nnls_start_s': rt.get('nnls_start_s'),
-                    'nnls_end_s': rt.get('nnls_end_s'),
-                    'chunk_wall_sum_s': st['chunk_wall_sum_s'] if st is not None else None,
-                    'n_chunks': st['total_chunks'] if st is not None else 0,
-                    'failed': bool(st['failed']) if st is not None else False,
-                })
-            tpath = os.path.join(out_dir, f'pool_timings_iter{it_id}.json')
-            with open(tpath, 'w') as tf:
-                json.dump({
-                    'iteration': it_id,
-                    'total_wall_s': time.monotonic() - t_iter0,
-                    'models': records,
-                }, tf, indent=2)
-        except Exception as exc:
-            self.logger.warning(f'Failed to write pool_timings json: {exc}')
+                records.append(
+                    {
+                        "row": int(row),
+                        "mod_dir": st["mod_dir"] if st is not None else "",
+                        "ic_end_s": st["ic_end_s"] if st is not None else None,
+                        "int_start_s": st["int_start_s"] if st is not None else None,
+                        "int_end_s": st["int_end_s"] if st is not None else None,
+                        "merge_end_s": st["merge_end_s"] if st is not None else None,
+                        "nnls_start_s": rt.get("nnls_start_s"),
+                        "nnls_end_s": rt.get("nnls_end_s"),
+                        "chunk_wall_sum_s": st["chunk_wall_sum_s"] if st is not None else None,
+                        "n_chunks": st["total_chunks"] if st is not None else 0,
+                        "failed": bool(st["failed"]) if st is not None else False,
+                    }
+                )
+            tpath = os.path.join(out_dir, f"pool_timings_iter{it_id}.json")
+            with open(tpath, "w") as tf:
+                json.dump(
+                    {
+                        "iteration": it_id,
+                        "total_wall_s": time.monotonic() - t_iter0,
+                        "models": records,
+                    },
+                    tf,
+                    indent=2,
+                )
+        except Exception as exc:  # noqa: BLE001  # any task failure must not stop the pool
+            self.logger.warning(f"Failed to write pool_timings json: {exc}")
 
         # Phase 3: optional external chi2
         if self.has_chi2_ext:
             do_orblib, do_weights, do_chi2_ext = False, False, True
-            input_list = [
-                i + (do_orblib, do_weights, do_chi2_ext)
-                for i in enumerate(rows_to_do)
-            ]
+            input_list = [(*i, do_orblib, do_weights, do_chi2_ext) for i in enumerate(rows_to_do)]
             with Pool(self.ncpus_ext) as p:
-                output = pool_map(
-                    p, self.create_and_run_model, input_list,
-                    logger=self.logger, phase='chi2_ext'
-                )
+                output = pool_map(p, self.create_and_run_model, input_list, logger=self.logger, phase="chi2_ext")
             self.write_output_to_all_models_table(rows_to_do, output)
 
         self.all_models.save()
-        self.logger.info(f'Iteration done, {self.n_to_do} model(s) calculated.')
+        self.logger.info(f"Iteration done, {self.n_to_do} model(s) calculated.")
         return self.par_generator.status
 
-    def _run_split_after_assign(self, rows_to_do, rows_to_do_orblib, rows_to_do_ml):
+    def _run_split_after_assign(
+        self, rows_to_do: list[int], rows_to_do_orblib: list[int], rows_to_do_ml: list[int]
+    ) -> Any:
         """Fallback path when chunking is disabled (e.g. LegacyWeightSolver)."""
         if rows_to_do_orblib:
-            input_orblib = [
-                i + (True, False, False) for i in enumerate(rows_to_do_orblib)
-            ]
+            input_orblib = [(*i, True, False, False) for i in enumerate(rows_to_do_orblib)]
             with Pool(self.ncpus) as p:
-                output = pool_map(
-                    p, self.create_and_run_model, input_orblib,
-                    logger=self.logger, phase='orblib'
-                )
+                output = pool_map(p, self.create_and_run_model, input_orblib, logger=self.logger, phase="orblib")
             self.write_output_to_all_models_table(rows_to_do_orblib, output)
             self.all_models.save()
         if rows_to_do_orblib or rows_to_do_ml:
-            input_ml = [
-                i + (False, True, False)
-                for i in enumerate(rows_to_do_orblib + rows_to_do_ml)
-            ]
+            input_ml = [(*i, False, True, False) for i in enumerate(rows_to_do_orblib + rows_to_do_ml)]
             with Pool(
                 self.ncpus_weights,
                 maxtasksperchild=self.ncpus_weights_maxtasksperchild,
             ) as p:
-                output = pool_map(
-                    p, self.create_and_run_model, input_ml,
-                    logger=self.logger, phase='weights'
-                )
-            self.write_output_to_all_models_table(
-                rows_to_do_orblib + rows_to_do_ml, output
-            )
+                output = pool_map(p, self.create_and_run_model, input_ml, logger=self.logger, phase="weights")
+            self.write_output_to_all_models_table(rows_to_do_orblib + rows_to_do_ml, output)
         if self.has_chi2_ext:
-            input_ext = [
-                i + (False, False, True) for i in enumerate(rows_to_do)
-            ]
+            input_ext = [(*i, False, False, True) for i in enumerate(rows_to_do)]
             with Pool(self.ncpus_ext) as p:
-                output = pool_map(
-                    p, self.create_and_run_model, input_ext,
-                    logger=self.logger, phase='chi2_ext'
-                )
+                output = pool_map(p, self.create_and_run_model, input_ext, logger=self.logger, phase="chi2_ext")
             self.write_output_to_all_models_table(rows_to_do, output)
         self.all_models.save()
-        self.logger.info(f'Iteration done, {self.n_to_do} model(s) calculated.')
+        self.logger.info(f"Iteration done, {self.n_to_do} model(s) calculated.")
         return self.par_generator.status
 
 # end

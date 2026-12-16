@@ -16,6 +16,9 @@ pytest.importorskip("beartype")
 from beartype import BeartypeConf, beartype  # noqa: E402
 
 from dynamite import _fast_orblib, fitstat_pm, vp_polish  # noqa: E402
+from dynamite import kinematics as dyn_kin  # noqa: E402
+from dynamite import weight_solvers as ws  # noqa: E402
+from dynamite.mges import MGE  # noqa: E402
 
 _CHECK = beartype(conf=BeartypeConf(is_pep484_tower=True))  # an int is a valid float, as in the callers
 
@@ -70,3 +73,42 @@ def test_fast_orblib_contracts():
     checked(_fast_orblib.scatter_add_upper)(G, sub, np.array([1, 3], dtype=np.int64))
     with pytest.raises(jaxtyping.TypeCheckError):
         checked(_fast_orblib.gather_rows_c_f64)(A, rows.astype(float))  # row indices are integers
+
+
+def test_weight_solver_contracts():
+    rng = np.random.default_rng(3)
+    n_orbs, rows = 6, 9
+    acc = ws.NormalEquationAccumulator(n_orbs)
+    A = np.asfortranarray(rng.random((rows, n_orbs)))
+    checked(ws.NormalEquationAccumulator.add)(acc, A, rng.random(rows))
+    checked(ws.NormalEquationAccumulator.add_linear)(acc, rng.random(n_orbs))
+    checked(ws.NormalEquationAccumulator.add_b_only)(acc, rng.random(2))
+    h = rng.random((3, 5))
+    checked(ws.laplace_reexpand_mix)(h)
+    g, w, col = rng.normal(size=n_orbs), rng.random(n_orbs), rng.random(n_orbs) + 0.5
+    checked(ws._kkt_gap_bounds)(g, w, col, 0.1, float(w.sum()))
+    with pytest.raises(jaxtyping.TypeCheckError):
+        checked(ws.NormalEquationAccumulator.add)(acc, A, rng.random(rows + 1))  # b has one row per A row
+
+
+def test_kinematics_contracts():
+    edg = np.linspace(-2, 2, 6)
+    S = checked(dyn_kin.pm_shift_matrix)(edg, 0.3)
+    assert S.shape == (5, 5)
+    rng = np.random.default_rng(4)
+    hist = rng.random((2, 5, 5))
+    vc = 0.5 * (edg[1:] + edg[:-1])
+    checked(dyn_kin.pm_shift_basis)(hist, vc, vc)
+    m = np.array([[0.1, -0.2], [0.0, 0.3]])
+    checked(dyn_kin.ProperMotions.shift_histograms)(hist, (edg, edg), m)
+    with pytest.raises(jaxtyping.TypeCheckError):
+        checked(dyn_kin.ProperMotions.shift_histograms)(hist, (edg, edg), m[:, :1])  # shifts are (a, 2)
+
+
+def test_mge_gauss_legendre_contract():
+    lr = np.array([0.0, 1.0, 2.0])
+    lth = np.linspace(0, np.pi / 2, 3)
+    lph = np.linspace(0, np.pi / 2, 4)
+    one = np.array([1.0])
+    out = checked(MGE._intrin_spher_gl)(lr, lth, lph, one * 0.9, one * 0.8, one, one, 1.0, n_gl=4)
+    assert out.shape == (3, 2, 2)

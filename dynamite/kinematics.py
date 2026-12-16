@@ -9,6 +9,9 @@ import copy
 import h5py
 
 from dynamite import data
+from collections.abc import Mapping, Sequence
+from typing import Any
+from dynamite._array_types import Float
 
 def cdf_regrid_matrix(src_edges, dst_edges, kind='spline'):
     """Matrix that moves histogram bin masses from one velocity grid to another
@@ -68,7 +71,7 @@ def cdf_regrid_matrix(src_edges, dst_edges, kind='spline'):
     return np.diff(interp @ cum, axis=0)
 
 
-def pm_shift_matrix(edg, m):
+def pm_shift_matrix(edg: Float[np.ndarray, " e"], m: float) -> Float[np.ndarray, "n n"]:
     """``S`` (n, n) with ``S @ masses`` = the bin masses on ``edg`` of the
     distribution shifted by -m along one axis (cdf regrid, each column
     renormalised to 1 so mass pushed out of the window stays in the edge
@@ -78,7 +81,9 @@ def pm_shift_matrix(edg, m):
     return np.divide(r, col, out=r, where=col > 0)
 
 
-def pm_shift_basis(hist, vx, vy):
+def pm_shift_basis(
+    hist: Float[np.ndarray, "a x y"], vx: Float[np.ndarray, " x"], vy: Float[np.ndarray, " y"]
+) -> Float[np.ndarray, "a x y 2"]:
     """Smooth shift derivatives of 2D velocity histograms, per aperture
 
     Returns ``G`` with ``G[..., 0] = d hist / d vx`` and
@@ -107,15 +112,15 @@ def pm_shift_basis(hist, vx, vy):
 
     """
     h = np.clip(np.asarray(hist, dtype=float), 0, None)
-    v = np.stack(np.meshgrid(vx, vy, indexing='ij'), axis=-1)  # (x, y, 2)
+    v = np.stack(np.meshgrid(vx, vy, indexing="ij"), axis=-1)  # (x, y, 2)
     mass = h.sum(axis=(1, 2))
     norm = np.where(mass > 0, mass, 1.0)
-    mu = np.einsum('axy,xyk->ak', h, v) / norm[:, None]
-    dv = v[None] - mu[:, None, None, :]                      # (a, x, y, 2)
-    cov = np.einsum('axy,axyk,axyl->akl', h, dv, dv) / norm[:, None, None]
+    mu = np.einsum("axy,xyk->ak", h, v) / norm[:, None]
+    dv = v[None] - mu[:, None, None, :]  # (a, x, y, 2)
+    cov = np.einsum("axy,axyk,axyl->akl", h, dv, dv) / norm[:, None, None]
     icov = np.linalg.pinv(cov)  # pinv: one-cell / degenerate apertures
-    idv = np.einsum('akl,axyl->axyk', icov, dv)
-    gauss = np.exp(-0.5 * np.einsum('axyk,axyk->axy', dv, idv))
+    idv = np.einsum("akl,axyl->axyk", icov, dv)
+    gauss = np.exp(-0.5 * np.einsum("axyk,axyk->axy", dv, idv))
     gsum = gauss.sum(axis=(1, 2))
     scale = np.where((mass > 0) & (gsum > 0), mass / np.where(gsum > 0, gsum, 1.0), 0.0)
     return -(scale[:, None, None] * gauss)[..., None] * idv
@@ -326,77 +331,91 @@ class LaplaceStatistic:
     aperture summing to 1) and optionally ``star_sharpened``: ``PM_`` in a
     ProperMotions npz, ``LOS_`` in a BayesLOSVD sidecar.
     """
-    LAP_KEYS = ('star_indptr', 'star_cell', 'star_mass', 'star_aperture',
-                'lap_h0')
 
-    def _set_statistic(self, statistic):
-        if statistic not in ('diag', 'laplace'):
+    LAP_KEYS = ("star_indptr", "star_cell", "star_mass", "star_aperture", "lap_h0")
+    LAP_H0_MIN_CORR = 0.9  # median data-h0 correlation below which the export frame is suspect
+    LAP_H0_FLIP_GAIN = 1e-3  # a flipped/transposed h0 fitting this much better means a frame flip
+    PM_HIST_NDIM = 3  # (aperture, vx, vy)
+
+    # provided by the Kinematics class this is mixed into
+    name: str
+    logger: logging.Logger
+    n_spatial_bins: int
+
+    def _set_statistic(self, statistic: str) -> None:
+        if statistic not in ("diag", "laplace"):
             txt = f"statistic must be 'diag' or 'laplace', not {statistic!r}."
             logging.getLogger(__name__).error(txt)
             raise ValueError(txt)
         self.statistic = statistic
 
-    def _laplace_setup(self, store, prefix, hist):
+    def _laplace_setup(self, store: Mapping[str, Any], prefix: str, hist: np.ndarray) -> None:
         """Check ``store``'s per-star keys against the data ``hist``
         (n_apertures, *cells); index each aperture's star rows."""
-        missing = [f'{prefix}_{k}' for k in self.LAP_KEYS
-                   if f'{prefix}_{k}' not in store]
+        missing = [f"{prefix}_{k}" for k in self.LAP_KEYS if f"{prefix}_{k}" not in store]
         if missing:
             txt = f"{self.name}: statistic 'laplace' needs keys {missing}."
             self.logger.error(txt)
             raise ValueError(txt)
-        lap = {k: np.asarray(store[f'{prefix}_{k}']) for k in self.LAP_KEYS}
-        h0, hist = lap['lap_h0'], np.asarray(hist, dtype=float)
-        ap = lap['star_aperture']
+        lap = {k: np.asarray(store[f"{prefix}_{k}"]) for k in self.LAP_KEYS}
+        h0, hist = lap["lap_h0"], np.asarray(hist, dtype=float)
+        ap = lap["star_aperture"]
         n_cells = int(np.prod(hist.shape[1:]))
-        if (h0.shape != hist.shape or not np.allclose(
-                h0.sum(axis=tuple(range(1, h0.ndim))), 1.0)
-                or ap.size != lap['star_indptr'].size - 1
-                or ap.min(initial=0) < 0
-                or ap.max(initial=0) >= self.n_spatial_bins
-                or lap['star_cell'].max(initial=0) >= n_cells):
+        if (
+            h0.shape != hist.shape
+            or not np.allclose(h0.sum(axis=tuple(range(1, h0.ndim))), 1.0)
+            or ap.size != lap["star_indptr"].size - 1
+            or ap.min(initial=0) < 0
+            or ap.max(initial=0) >= self.n_spatial_bins
+            or lap["star_cell"].max(initial=0) >= n_cells
+        ):
             txt = f"{self.name}: inconsistent per-star / {prefix}_lap_h0 arrays."
             self.logger.error(txt)
             raise ValueError(txt)
+
         # h0 and the data histogram come from the same veldist fit: a frame
         # flip or transpose between them (or between them and the star rows,
         # which share h0's export) must not pass silently.
-        corr = lambda x: np.array([np.corrcoef(u.ravel(), v.ravel())[0, 1]
-                                   for u, v in zip(x, hist)])
+        def corr(x: np.ndarray) -> np.ndarray:
+            return np.array([np.corrcoef(u.ravel(), v.ravel())[0, 1] for u, v in zip(x, hist, strict=False)])
+
         c0 = corr(h0)
         alt = [corr(np.flip(h0, axis=ax)) for ax in range(1, h0.ndim)]
-        if h0.ndim == 3 and h0.shape[1] == h0.shape[2]:
+        if h0.ndim == self.PM_HIST_NDIM and h0.shape[1] == h0.shape[2]:
             alt.append(corr(np.swapaxes(h0, 1, 2)))
         gain = np.median(np.max(alt, axis=0) - c0)
-        if np.median(c0) < 0.9 or gain > 1e-3:
-            txt = (f"{self.name}: {prefix}_lap_h0 does not match the data "
-                   f"histograms (median correlation {np.median(c0):.3f}; a "
-                   f"flipped/transposed h0 does {gain:+.3f} better). Check the "
-                   "export frame.")
+        if np.median(c0) < self.LAP_H0_MIN_CORR or gain > self.LAP_H0_FLIP_GAIN:
+            txt = (
+                f"{self.name}: {prefix}_lap_h0 does not match the data "
+                f"histograms (median correlation {np.median(c0):.3f}; a "
+                f"flipped/transposed h0 does {gain:+.3f} better). Check the "
+                "export frame."
+            )
             self.logger.error(txt)
             raise ValueError(txt)
-        order = np.argsort(ap, kind='stable')
+        order = np.argsort(ap, kind="stable")
         cuts = np.searchsorted(ap[order], np.arange(self.n_spatial_bins + 1))
         self._lap = lap
         self._lap_cells = n_cells
-        self._lap_rows = [order[cuts[a]:cuts[a + 1]]
-                          for a in range(self.n_spatial_bins)]
-        if not bool(store.get(f'{prefix}_star_sharpened', False)):
+        self._lap_rows = [order[cuts[a] : cuts[a + 1]] for a in range(self.n_spatial_bins)]
+        if not bool(store.get(f"{prefix}_star_sharpened", False)):
             self.logger.warning(
                 f"{self.name}: star rows are not sharpened (veldist sharpen="
-                "True); the fitted dispersion runs ~h^2/(12 sigma) low.")
+                "True); the fitted dispersion runs ~h^2/(12 sigma) low."
+            )
 
-    def laplace_design(self, a):
+    def laplace_design(self, a: int) -> Float[np.ndarray, "s k"]:
         """Aperture ``a``'s star rows as a dense (n_stars, n_cells) matrix."""
-        ptr, cell, mass = (self._lap[k] for k in
-                           ('star_indptr', 'star_cell', 'star_mass'))
+        ptr, cell, mass = (self._lap[k] for k in ("star_indptr", "star_cell", "star_mass"))
         rows = self._lap_rows[a]
         M = np.zeros((len(rows), self._lap_cells))
         for j, r in enumerate(rows):
-            M[j, cell[ptr[r]:ptr[r + 1]]] = mass[ptr[r]:ptr[r + 1]]
+            M[j, cell[ptr[r] : ptr[r + 1]]] = mass[ptr[r] : ptr[r + 1]]
         return M
 
-    def laplace_terms(self, a, mass, h0=None):
+    def laplace_terms(
+        self, a: int, mass: float, h0: np.ndarray | None = None
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """``(Lt, g, h0)`` of aperture ``a`` (:mod:`dynamite.fitstat_pm`).
 
         ``mass``: the aperture's MGE projected mass (the data's scale in the
@@ -404,24 +423,27 @@ class LaplaceStatistic:
         ``lap_h0[a] * mass``. An ``h0`` given (re-expansion about a model)
         is used as is and returned unchanged.
         """
-        from dynamite import fitstat_pm
+        from dynamite import fitstat_pm  # noqa: PLC0415  # kept lazy, as written
+
         if h0 is None:
-            h0 = self._lap['lap_h0'][a].ravel() * mass
+            h0 = self._lap["lap_h0"][a].ravel() * mass
         M = self.laplace_design(a)
         F, g = fitstat_pm.laplace_terms(M, h0, len(M), mass)
         Lt = fitstat_pm.laplace_lt(F, fitstat_pm.default_delta(len(M), mass))
         return Lt, g, h0
 
-    def laplace_rowspace_basis(self, a):
+    def laplace_rowspace_basis(self, a: int) -> Float[np.ndarray, "k r"]:
         """Orthonormal basis V (K2, r) of aperture ``a``'s star row space
         (singular values > 1e-8 of the largest); range(F) for every h0. Cached."""
-        cache = self.__dict__.setdefault('_lap_V', {})
+        cache = self.__dict__.setdefault("_lap_V", {})
         if a not in cache:
             _, sv, Vt = np.linalg.svd(self.laplace_design(a), full_matrices=False)
             cache[a] = np.ascontiguousarray(Vt[sv > 1e-8 * sv[0]].T)
         return cache[a]
 
-    def laplace_rowspace_terms(self, a, mass, kappa, h0=None):
+    def laplace_rowspace_terms(
+        self, a: int, mass: float, kappa: float, h0: np.ndarray | None = None
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]:
         """Row-space Laplace rows of aperture ``a``: ``(R, g, h0, Vd, mu_d, delta)``.
 
         ``R' R = V U_k mu_k U_k' V'`` keeps the eigenpairs of
@@ -429,9 +451,10 @@ class LaplaceStatistic:
         ``F + delta I`` differs by ``delta (I - V V') + Vd diag(mu_d) Vd'``
         (``Vd = V U_dropped``). ``g`` and ``h0`` as :meth:`laplace_terms`.
         """
-        from dynamite import fitstat_pm
+        from dynamite import fitstat_pm  # noqa: PLC0415  # kept lazy, as written
+
         if h0 is None:
-            h0 = self._lap['lap_h0'][a].ravel() * mass
+            h0 = self._lap["lap_h0"][a].ravel() * mass
         M = self.laplace_design(a)
         F, g = fitstat_pm.laplace_terms(M, h0, len(M), mass)
         delta = fitstat_pm.default_delta(len(M), mass)
@@ -2065,8 +2088,8 @@ class ProperMotions(LaplaceStatistic, Kinematics, data.Integrated):
             if self.statistic == 'laplace':
                 self._init_laplace()
 
-    def _init_laplace(self):
-        self._laplace_setup(self.data, 'PM', self.data['PM_2dhist'])
+    def _init_laplace(self) -> None:
+        self._laplace_setup(self.data, "PM", self.data["PM_2dhist"])
 
     def update_data(self, weight_solver_settings):
         """Update proper motions errors according to `PM_sys_err_factor`.
@@ -2263,7 +2286,9 @@ class ProperMotions(LaplaceStatistic, Kinematics, data.Integrated):
         return observed_values, uncertainties
 
     @staticmethod
-    def shift_histograms(hist, xedg, m):
+    def shift_histograms(
+        hist: Float[np.ndarray, "a x y"], xedg: Sequence[np.ndarray], m: Float[np.ndarray, "a 2"]
+    ) -> Float[np.ndarray, "a x y"]:
         """Shift 2D histograms by -m per aperture, by exact cdf regrid
 
         Each aperture's distribution of v becomes that of v - m: the bin
@@ -2286,11 +2311,10 @@ class ProperMotions(LaplaceStatistic, Kinematics, data.Integrated):
         """
         out = np.empty(hist.shape, dtype=float)
         for a, (mx, my) in enumerate(m):
-            out[a] = pm_shift_matrix(xedg[0], mx) @ hist[a] \
-                     @ pm_shift_matrix(xedg[1], my).T
+            out[a] = pm_shift_matrix(xedg[0], mx) @ hist[a] @ pm_shift_matrix(xedg[1], my).T
         return out
 
-    def shift_data(self, m_ref):
+    def shift_data(self, m_ref: np.ndarray) -> None:
         """Shift the data histograms and their errors by -m_ref per aperture
 
         Always shifts from the data as first shifted (kept in
@@ -2307,22 +2331,25 @@ class ProperMotions(LaplaceStatistic, Kinematics, data.Integrated):
         """
         m_ref = np.asarray(m_ref, dtype=float)
         if m_ref.shape != (self.n_spatial_bins, 2):
-            txt = f'{self.name}: m_ref must have shape ' \
-                  f'({self.n_spatial_bins}, 2), not {m_ref.shape}.'
+            txt = f"{self.name}: m_ref must have shape ({self.n_spatial_bins}, 2), not {m_ref.shape}."
             self.logger.error(txt)
             raise ValueError(txt)
         if self.data_unshifted is None:
-            self.data_unshifted = {k: self.data[k].copy()
-                                   for k in ('PM_2dhist', 'PM_2dhist_sigma')}
-        hist = self.data_unshifted['PM_2dhist']
-        sigma = self.data_unshifted['PM_2dhist_sigma']
-        new_hist, new_sigma = self.shifted_data(
-            hist, sigma, self.as_histogram2d().xedg, m_ref)
-        self.data['PM_2dhist'] = new_hist.astype(hist.dtype, copy=False)
-        self.data['PM_2dhist_sigma'] = new_sigma.astype(sigma.dtype, copy=False)
+            self.data_unshifted = {k: self.data[k].copy() for k in ("PM_2dhist", "PM_2dhist_sigma")}
+        hist = self.data_unshifted["PM_2dhist"]
+        sigma = self.data_unshifted["PM_2dhist_sigma"]
+        new_hist, new_sigma = self.shifted_data(hist, sigma, self.as_histogram2d().xedg, m_ref)
+        self.data["PM_2dhist"] = new_hist.astype(hist.dtype, copy=False)
+        self.data["PM_2dhist_sigma"] = new_sigma.astype(sigma.dtype, copy=False)
 
     @classmethod
-    def shifted_data(cls, hist, sigma, xedg, m_ref):
+    def shifted_data(
+        cls,
+        hist: Float[np.ndarray, "a x y"],
+        sigma: Float[np.ndarray, "a x y"],
+        xedg: Sequence[np.ndarray],
+        m_ref: Float[np.ndarray, "a 2"],
+    ) -> tuple[Float[np.ndarray, "a x y"], Float[np.ndarray, "a x y"]]:
         """(hist, sigma) shifted by -m_ref as :meth:`shift_data` does it:
         histogram mass conserved per aperture, errors floored at the
         aperture's smallest error. Linear in hist, so it commutes with the
@@ -2330,10 +2357,8 @@ class ProperMotions(LaplaceStatistic, Kinematics, data.Integrated):
         new_hist = cls.shift_histograms(hist, xedg, m_ref)
         # a column wholly outside the window still loses its mass; put it back
         old_mass, new_mass = hist.sum(axis=(1, 2)), new_hist.sum(axis=(1, 2))
-        new_hist *= np.divide(old_mass, new_mass, out=np.ones_like(old_mass),
-                              where=new_mass > 0)[:, None, None]
-        new_sigma = np.maximum(cls.shift_histograms(sigma, xedg, m_ref),
-                               sigma.min(axis=(1, 2), keepdims=True))
+        new_hist *= np.divide(old_mass, new_mass, out=np.ones_like(old_mass), where=new_mass > 0)[:, None, None]
+        new_sigma = np.maximum(cls.shift_histograms(sigma, xedg, m_ref), sigma.min(axis=(1, 2), keepdims=True))
         return new_hist, new_sigma
 
     def rebin_orblib_to_observations(self, vel_hist):
@@ -2457,82 +2482,85 @@ class RotationRows:
     solver's reported ``rot_<set>`` chi2 includes it.
 
     """
-    def __init__(self, datafile, weightfile, input_directory='',
-                 normalisation='pass0', weight=1.0):
-        self.logger = logging.getLogger(f'{__name__}.{__class__.__name__}')
+
+    def __init__(
+        self,
+        datafile: str,
+        weightfile: str,
+        input_directory: str = "",
+        normalisation: str = "pass0",
+        weight: float = 1.0,
+    ) -> None:
+        self.logger = logging.getLogger(f"{__name__}.{__class__.__name__}")
         self.normalisation = normalisation
         self.weight = float(weight)
-        rows = table.Table.read(input_directory + datafile,
-                                format='ascii.ecsv')
-        memb = table.Table.read(input_directory + weightfile,
-                                format='ascii.ecsv')
-        comp = np.asarray(rows['component']).astype(str)
-        self.superbin = np.asarray(rows['superbin'], dtype=int)
-        self.mu = np.asarray(rows['mu'], dtype=float)
-        self.dmu = np.asarray(rows['dmu'], dtype=float)
-        self.comp = (comp == 'pm2').astype(int)
-        self.memb_superbin = np.asarray(memb['superbin'], dtype=int)
-        self.memb_aperture = np.asarray(memb['aperture'], dtype=int)
-        self.memb_c = np.asarray(memb['c'], dtype=float)
+        rows = table.Table.read(input_directory + datafile, format="ascii.ecsv")
+        memb = table.Table.read(input_directory + weightfile, format="ascii.ecsv")
+        comp = np.asarray(rows["component"]).astype(str)
+        self.superbin = np.asarray(rows["superbin"], dtype=int)
+        self.mu = np.asarray(rows["mu"], dtype=float)
+        self.dmu = np.asarray(rows["dmu"], dtype=float)
+        self.comp = (comp == "pm2").astype(int)
+        self.memb_superbin = np.asarray(memb["superbin"], dtype=int)
+        self.memb_aperture = np.asarray(memb["aperture"], dtype=int)
+        self.memb_c = np.asarray(memb["c"], dtype=float)
         # (n_memb, 2) per-axis weights, or None: c on the row's own component
         self.memb_c12 = None
-        if 'c_pm1' in memb.colnames and 'c_pm2' in memb.colnames:
-            self.memb_c12 = np.stack([np.asarray(memb['c_pm1'], dtype=float),
-                                      np.asarray(memb['c_pm2'], dtype=float)],
-                                     axis=1)
+        if "c_pm1" in memb.colnames and "c_pm2" in memb.colnames:
+            self.memb_c12 = np.stack(
+                [np.asarray(memb["c_pm1"], dtype=float), np.asarray(memb["c_pm2"], dtype=float)], axis=1
+            )
         bad = []
-        if normalisation not in ('pass0', 'mge'):
+        if normalisation not in ("pass0", "mge"):
             bad.append("normalisation must be 'pass0' or 'mge'")
-        if self.memb_c12 is None and not np.isin(comp, ('pm1', 'pm2')).all():
-            bad.append("component must be 'pm1' or 'pm2' (or the weight file "
-                       "needs c_pm1 and c_pm2 columns)")
-        if self.memb_c12 is not None and not np.all(np.isfinite(
-                self.memb_c12)):
-            bad.append('c_pm1, c_pm2 must be finite')
+        if self.memb_c12 is None and not np.isin(comp, ("pm1", "pm2")).all():
+            bad.append("component must be 'pm1' or 'pm2' (or the weight file needs c_pm1 and c_pm2 columns)")
+        if self.memb_c12 is not None and not np.all(np.isfinite(self.memb_c12)):
+            bad.append("c_pm1, c_pm2 must be finite")
         if not self.weight > 0:
-            bad.append('weight must be > 0')
+            bad.append("weight must be > 0")
         if not (np.all(np.isfinite(self.mu)) and np.all(self.dmu > 0)):
-            bad.append('mu must be finite and dmu > 0')
+            bad.append("mu must be finite and dmu > 0")
         if not np.isin(self.superbin, self.memb_superbin).all():
-            bad.append(f'{weightfile} lacks members for some super-bins')
+            bad.append(f"{weightfile} lacks members for some super-bins")
         if np.any(self.memb_aperture < 0):
-            bad.append('aperture indices must be >= 0')
+            bad.append("aperture indices must be >= 0")
         if bad:
-            txt = f'RotationRows {datafile}: ' + '; '.join(bad)
+            txt = f"RotationRows {datafile}: " + "; ".join(bad)
             self.logger.error(txt)
             raise ValueError(txt)
 
-    def __len__(self):
+    def __len__(self) -> int:
         return len(self.mu)
 
-    def coefficients(self, n_ap):
+    def coefficients(self, n_ap: int) -> Float[np.ndarray, "r a 2"]:
         """``C`` (n_rows, n_ap, 2): C[r, a, j] multiplies mu_oa[j] in row r"""
         if self.memb_aperture.max(initial=-1) >= n_ap:
-            txt = f'RotationRows: aperture index >= {n_ap} apertures'
+            txt = f"RotationRows: aperture index >= {n_ap} apertures"
             self.logger.error(txt)
             raise ValueError(txt)
         C = np.zeros((len(self.mu), n_ap, 2))
         for r, k in enumerate(self.superbin):
             sel = self.memb_superbin == k
             if self.memb_c12 is None:
-                np.add.at(C[r, :, self.comp[r]], self.memb_aperture[sel],
-                          self.memb_c[sel])
+                np.add.at(C[r, :, self.comp[r]], self.memb_aperture[sel], self.memb_c[sel])
             else:
                 np.add.at(C[r], self.memb_aperture[sel], self.memb_c12[sel])
         return C
 
-    def rows(self, mu, prj_mass):
+    def rows(
+        self, mu: Float[np.ndarray, "o a 2"], prj_mass: Float[np.ndarray, " a"]
+    ) -> tuple[Float[np.ndarray, "r o"], Float[np.ndarray, " r"]]:
         """Whitened rows ``(A, b)``: A (n_rows, n_orbs), b (n_rows,)
 
         mu : (n_orbs, n_ap, 2) orbit first moments; prj_mass : (n_ap,)
         """
         C = self.coefficients(mu.shape[1])
         if np.any(prj_mass[np.any(C != 0, axis=(0, 2))] <= 0):
-            txt = 'RotationRows: zero aperture mass in a row member'
+            txt = "RotationRows: zero aperture mass in a row member"
             self.logger.error(txt)
             raise ValueError(txt)
-        C = np.divide(C, prj_mass[:, None], out=np.zeros_like(C),
-                      where=C != 0)
+        C = np.divide(C, prj_mass[:, None], out=np.zeros_like(C), where=C != 0)
         A = C[:, :, 0] @ mu[:, :, 0].T + C[:, :, 1] @ mu[:, :, 1].T
         dmu = self.dmu / np.sqrt(self.weight)
         return A / dmu[:, None], self.mu / dmu

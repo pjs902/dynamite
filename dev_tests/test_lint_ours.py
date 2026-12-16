@@ -28,6 +28,7 @@ import os
 import shutil
 import subprocess
 import sys
+import warnings
 from pathlib import Path
 
 import pytest
@@ -38,6 +39,7 @@ TY = ("uvx", "ty@1.2.0")
 VULTURE = ("uvx", "vulture@2.16")
 RUFF_CFG = "lint/ruff_ours.toml"
 TY_CFG = "lint/ty_ours.toml"
+TY_BASELINE = "lint/ty_baseline_ours.json"
 
 CLEAN: tuple[str, ...] = (
     "dev_tests/test_admm_mixed_precision.py",
@@ -66,7 +68,90 @@ CLEAN: tuple[str, ...] = (
     "dynamite/vp_polish.py",
 )
 
-OURS_FUNCS: dict[str, tuple[str, ...]] = {}
+OURS_FUNCS: dict[str, tuple[str, ...]] = {
+    "dynamite/kinematics.py": (
+        "pm_shift_matrix",
+        "pm_shift_basis",
+        "LaplaceStatistic",
+        "ProperMotions._init_laplace",
+        "ProperMotions.shift_histograms",
+        "ProperMotions.shift_data",
+        "ProperMotions.shifted_data",
+        "RotationRows",
+    ),
+    "dynamite/mges.py": ("MGE._intrin_spher_gl",),
+    "dynamite/model.py": ("AllModels.get_orblib_parameters",),
+    "dynamite/model_iterator.py": (
+        "_init_weight_worker",
+        "PooledModelIterator",
+    ),
+    "dynamite/orblib.py": (
+        "_bzip2_cmd",
+        "_pid_tmp",
+        "_atomic_savez",
+        "_walk_cache_path",
+        "LegacyOrbitLibrary.compress_deferred_files",
+        "LegacyOrbitLibrary.get_orbit_ics_start_grid",
+        "LegacyOrbitLibrary.prepare_chunked_build",
+        "LegacyOrbitLibrary.finalize_chunked_build",
+        "LegacyOrbitLibrary.abort_chunked_build",
+        "LegacyOrbitLibrary.is_chunked",
+        "LegacyOrbitLibrary.family_chunk_bounds",
+        "LegacyOrbitLibrary._decompress_held",
+        "LegacyOrbitLibrary._remove_unless_held",
+        "LegacyOrbitLibrary.hold_decompressed",
+        "_concat_chunk_logs",
+        "LegacyOrbitLibrary._ensure_chunked_start_files",
+        "LegacyOrbitLibrary._install_merged_chunks",
+    ),
+    "dynamite/orblib_chunks.py": (
+        "_named_profile_weights",
+        "_resolve_orbit_weights",
+        "weighted_chunk_bounds",
+        "chunk_costs",
+        "_check_interpolgrid_file",
+        "interpolgrid_ready",
+    ),
+    "dynamite/physical_system.py": (
+        "StellarBlackHolesMGE.validate_parset",
+        "StellarBlackHolesMGE.scaled_mge",
+    ),
+    "dynamite/weight_solvers.py": (
+        "laplace_reexpand_mix",
+        "_feed_kin_chunks",
+        "NormalEquationAccumulator.__init__",
+        "NormalEquationAccumulator._get_g_sub",
+        "NormalEquationAccumulator.add",
+        "NormalEquationAccumulator.add_b_only",
+        "NormalEquationAccumulator.add_diag_carry",
+        "NormalEquationAccumulator.add_linear",
+        "_aperture_major",
+        "_row_feeder",
+        "_select_rows_cols",
+        "_kkt_gap_bounds",
+        "_lap_rowspace_kappa",
+        "NNLS._laplace_pm_block",
+        "NNLS._solve_laplace",
+        "NNLS._lap_working_set",
+        "NNLS._relative_pm_block",
+        "NNLS._rotation_blocks",
+        "NNLS._rotation_mass",
+        "NNLS._pm_model_mean",
+        "NNLS._pm_dsq_over_sigsq",
+        "NNLS._vp_fit_centres",
+        "NNLS._solve_relative_vp",
+        "NNLS._solve_relative_vp_laplace",
+        "NNLS._vp_polish_problem",
+        "NNLS._pm_fit_shift",
+        "NNLS._pm_shift_factor",
+        "NNLS._relative_rank_update",
+        "NNLS._relative_build",
+        "NNLS._relative_chi2_total",
+        "NNLS._relative_qp",
+        "NNLS._relative_chi2",
+        "NNLS._solve_relative",
+    ),
+}
 
 
 def _run(cmd: tuple[str, ...], *args: str) -> subprocess.CompletedProcess[str]:
@@ -87,7 +172,10 @@ def _ranges(path: str) -> dict[str, tuple[int, int]]:
                 found[q] = (start, ch.end_lineno or ch.lineno)
                 walk(ch, q + ".")
 
-    walk(ast.parse((ROOT / path).read_text()), "")
+    with warnings.catch_warnings():  # upstream docstrings with invalid escapes
+        warnings.simplefilter("ignore", SyntaxWarning)
+        tree = ast.parse((ROOT / path).read_text())
+    walk(tree, "")
     want = OURS_FUNCS[path]
     missing = [q for q in want if q not in found]
     assert not missing, f"{path}: OURS_FUNCS names not found (renamed?): {missing}"
@@ -124,18 +212,49 @@ def test_ruff_format() -> None:
             assert res.returncode == 0, f"{path}::{q}\n" + res.stdout + res.stderr
 
 
-def test_ty_check() -> None:
+def _owner(path: str, row: int, cache: dict[str, dict[str, tuple[int, int]]]) -> str | None:
+    """The OURS_FUNCS qualname whose range holds row (None: not ours)."""
+    rng = cache.setdefault(path, _ranges(path))
+    return next((q for q, (a, b) in rng.items() if a <= row <= b), None)
+
+
+def _ty_counts() -> tuple[list[str], dict[str, int]]:
+    """(diagnostics in CLEAN files, {path::qualname::rule: count} inside OURS_FUNCS)."""
     python = os.environ.get("DYNAMITE_LINT_PYTHON", sys.executable)
     files = [*CLEAN, *OURS_FUNCS]
     res = _run(TY, "check", "--config-file", TY_CFG, "--python", python, "--output-format", "concise", *files)
+    assert "error:" not in res.stderr.lower(), res.stderr
     cache: dict[str, dict[str, tuple[int, int]]] = {}
-    bad = []
+    clean_bad: list[str] = []
+    counts: dict[str, int] = {}
     for line in res.stdout.splitlines():
-        parts = line.split(":", 2)
-        if len(parts) == 3 and parts[1].isdigit() and _in_ours(parts[0], int(parts[1]), cache):
-            bad.append(line)
-    assert not bad, "\n".join(bad)
-    assert "error" not in res.stderr.lower(), res.stderr
+        parts = line.split(":", 3)
+        if len(parts) < 4 or not parts[1].isdigit():
+            continue
+        path, row = parts[0], int(parts[1])
+        if path in CLEAN:
+            clean_bad.append(line)
+        elif path in OURS_FUNCS and (q := _owner(path, row, cache)) is not None:
+            rule = parts[3].split("[", 1)[1].split("]", 1)[0]
+            key = f"{path}::{q}::{rule}"
+            counts[key] = counts.get(key, 0) + 1
+    return clean_bad, counts
+
+
+def test_ty_check() -> None:
+    """CLEAN files: zero diagnostics. OURS_FUNCS: at most the committed baseline per
+    function and rule (lint/ty_baseline_ours.json). Those diagnostics come from the
+    untyped upstream classes our methods live in (attributes initialised to None,
+    dicts of mixed values) and would need upstream edits to clear; the baseline
+    only ever goes down. DYNAMITE_LINT_UPDATE_BASELINE=1 rewrites it after a fix."""
+    clean_bad, counts = _ty_counts()
+    assert not clean_bad, "\n".join(clean_bad)
+    baseline_path = ROOT / TY_BASELINE
+    if os.environ.get("DYNAMITE_LINT_UPDATE_BASELINE", ""):
+        baseline_path.write_text(json.dumps(dict(sorted(counts.items())), indent=1) + "\n")
+    baseline = json.loads(baseline_path.read_text())
+    worse = [f"{k}: {n} > {baseline.get(k, 0)}" for k, n in sorted(counts.items()) if n > baseline.get(k, 0)]
+    assert not worse, "new ty diagnostics in our functions:\n" + "\n".join(worse)
 
 
 def test_vulture() -> None:

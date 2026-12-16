@@ -619,7 +619,7 @@ class AllModels(object):
             raise ValueError(text)
         return row_id
 
-    def get_orblib_parameters(self):
+    def get_orblib_parameters(self) -> list[str]:
         """Names of the parameters that identify an orbit library
 
         All parameters except ``ml``, whose libraries are shared and rescaled
@@ -638,13 +638,11 @@ class AllModels(object):
 
         """
         orblib_parameters = self.config.parspace.par_names[:]
-        if self.config.settings.parameter_space_settings.get(
-                'reuse_orblib_across_ml', True):
+        if self.config.settings.parameter_space_settings.get("reuse_orblib_across_ml", True):
             try:
-                orblib_parameters.remove('ml')
+                orblib_parameters.remove("ml")
             except ValueError:
-                self.logger.error("Parameter 'ml' not found - check "
-                                  "implementation")
+                self.logger.error("Parameter 'ml' not found - check implementation")  # noqa: TRY400  # log format unchanged
                 raise
         return orblib_parameters
 

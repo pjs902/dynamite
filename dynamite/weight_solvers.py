@@ -53,6 +53,10 @@ from dynamite import constants
 from dynamite import analysis
 from dynamite import fitstat_pm
 from dynamite import kinematics as dyn_kin
+from collections.abc import Callable
+from typing import Any
+from numpy.typing import DTypeLike
+from dynamite._array_types import Float, Int
 
 
 class AdelieProblem(NamedTuple):
@@ -109,7 +113,9 @@ class GramProblem(NamedTuple):
 LAPLACE_REEXPAND_FLOOR = 1e-3
 
 
-def laplace_reexpand_mix(h, floor=LAPLACE_REEXPAND_FLOOR):
+def laplace_reexpand_mix(
+    h: Float[np.ndarray, "a k"], floor: float = LAPLACE_REEXPAND_FLOOR
+) -> Float[np.ndarray, "a k"]:
     """Rows of ``h`` normalised to unit sum and mixed with a uniform ``floor`` (fraction of the mass)."""
     h = np.asarray(h, dtype=float)
     return (1.0 - floor) * h / h.sum(axis=1, keepdims=True) + floor / h.shape[1]
@@ -310,8 +316,16 @@ class GramProfiler:
 
 
 
-def _feed_kin_chunks(ws, acc, src, econ_kin_i, b_kin_i, row_lo,
-                     prof=None, si=None):
+def _feed_kin_chunks(  # noqa: PLR0913  # signature frozen (behaviour-preserving lint pass)
+    ws: Any,
+    acc: "NormalEquationAccumulator",
+    src: Float[np.ndarray, "o r"],
+    econ_kin_i: Float[np.ndarray, " r"],
+    b_kin_i: Float[np.ndarray, " r"],
+    row_lo: int,
+    prof: Any = None,
+    si: Any = None,
+) -> None:
     """Feed one kinematic set (or aperture group) ``src`` of shape
     ``(n_orbs, n_set_rows)`` to ``acc`` in ``gram_chunk_rows`` slices."""
     n_orbs, n_set_rows = src.shape
@@ -324,9 +338,7 @@ def _feed_kin_chunks(ws, acc, src, econ_kin_i, b_kin_i, row_lo,
         and not np.any(econ_kin_i == 0)
     )
     pack_fn = (
-        _fast_orblib.pack_kin_block_and_nnz_f32
-        if src.dtype == np.float32
-        else _fast_orblib.pack_kin_block_and_nnz_f64
+        _fast_orblib.pack_kin_block_and_nnz_f32 if src.dtype == np.float32 else _fast_orblib.pack_kin_block_and_nnz_f64
     )
     block_bufs = {}
     for r0 in range(0, n_set_rows, step):
@@ -335,7 +347,8 @@ def _feed_kin_chunks(ws, acc, src, econ_kin_i, b_kin_i, row_lo,
         kin_block = block_bufs.get(m)
         if kin_block is None:
             kin_block = block_bufs[m] = np.empty(
-                (m, n_orbs), dtype=np.float64,
+                (m, n_orbs),
+                dtype=np.float64,
                 order="C" if use_c_pack else "F",
             )
         if use_c_pack:
@@ -346,9 +359,7 @@ def _feed_kin_chunks(ws, acc, src, econ_kin_i, b_kin_i, row_lo,
             with _maybe_phase(prof, f"set{si}/kin_block_astype" if si is not None else "kin_block_astype"):
                 np.copyto(kin_block, src[:, r0:r1].T)
             with _maybe_phase(prof, f"set{si}/kin_econ_divide" if si is not None else "kin_econ_divide"):
-                ws._econ_divide_block(
-                    kin_block, econ_kin_i[r0:r1], row_offset=row_lo + r0
-                )
+                ws._econ_divide_block(kin_block, econ_kin_i[r0:r1], row_offset=row_lo + r0)  # noqa: SLF001  # NNLS-private helper, as written
             acc.add(kin_block, b_kin_i[r0:r1])
     block_bufs.clear()
 
@@ -401,9 +412,17 @@ class NormalEquationAccumulator:
     # temporary to n_orbs * _MIRROR_BLOCK elements
     _MIRROR_BLOCK = 4096
 
-    def __init__(self, n_orbs, dtype=np.float64, profiler=None,
-                 rhs_only=False, chi2_w=None, cols=None,
-                 active_cols=True, syrk_dtype=np.float64):
+    def __init__(  # noqa: PLR0913  # signature frozen (behaviour-preserving lint pass)
+        self,
+        n_orbs: int,
+        dtype: DTypeLike = np.float64,
+        profiler: Any = None,
+        rhs_only: bool = False,  # noqa: FBT001, FBT002  # signature frozen
+        chi2_w: np.ndarray | None = None,
+        cols: np.ndarray | None = None,
+        active_cols: bool = True,  # noqa: FBT001, FBT002  # signature frozen
+        syrk_dtype: DTypeLike = np.float64,
+    ) -> None:
         self.n_orbs = n_orbs
         self.dtype = dtype
         # set by construct_gram_and_rhs_blockwise so the dsyrk and the
@@ -448,7 +467,7 @@ class NormalEquationAccumulator:
         self.b_max = 0.0
         self._g_sub_buf = None
 
-    def _get_g_sub(self, k, dtype):
+    def _get_g_sub(self, k: int, dtype: DTypeLike) -> np.ndarray:
         need = int(k) * int(k)
         buf = self._g_sub_buf
         if buf is None or buf.dtype != dtype or buf.size < need:
@@ -456,7 +475,9 @@ class NormalEquationAccumulator:
             self._g_sub_buf = buf
         return buf[:need].reshape((k, k), order="F")
 
-    def add(self, A_block, b_block, row_nnz=None):
+    def add(  # noqa: C901, PLR0912, PLR0915  # shortcut: numerical kernel, refactor after regression harness exists
+        self, A_block: Float[np.ndarray, "r o"], b_block: Float[np.ndarray, " r"], row_nnz: np.ndarray | None = None
+    ) -> None:
         """``A_block``: ``(rows, n_orbs)``, already divided by its own econ
         rows. ``b_block``: ``(rows,)``, likewise."""
         A_block = np.asarray(A_block, dtype=self.dtype)
@@ -504,15 +525,23 @@ class NormalEquationAccumulator:
                     and _fast_orblib.available()
                     and self.G.dtype == np.float64
                     and self.G.flags["F_CONTIGUOUS"]
-                    and n_g >= 512
+                    and n_g >= 512  # noqa: PLR2004  # tuned dense/sparse switch
                 )
                 if use_hybrid:
-                    rnnz = row_nnz if (row_nnz is not None and rows is None and self.cols is None) else _fast_orblib.count_row_nnz(A_g)
+                    rnnz = (
+                        row_nnz
+                        if (row_nnz is not None and rows is None and self.cols is None)
+                        else _fast_orblib.count_row_nnz(A_g)
+                    )
                 else:
                     rnnz = None
                 if rnnz is not None:
-                    sp_thresh = min(3500, max(256, n_g // 12)) if A_g.shape[0] >= 512 else 0
-                    sp_rows = np.flatnonzero((rnnz > 0) & (rnnz <= sp_thresh)) if sp_thresh > 0 else np.empty(0, dtype=np.intp)
+                    sp_thresh = min(3500, max(256, n_g // 12)) if A_g.shape[0] >= 512 else 0  # noqa: PLR2004  # tuned dense/sparse switch
+                    sp_rows = (
+                        np.flatnonzero((rnnz > 0) & (rnnz <= sp_thresh))
+                        if sp_thresh > 0
+                        else np.empty(0, dtype=np.intp)
+                    )
                     dn_rows = np.flatnonzero(rnnz > sp_thresh)
                     c_fast = A_g.flags["C_CONTIGUOUS"]
                     if sp_rows.size > 0:
@@ -530,26 +559,19 @@ class NormalEquationAccumulator:
                                     ssyrk(1.0, A_sub.T, beta=0.0, c=G_sub, trans=0, lower=0, overwrite_c=1)
                                     _fast_orblib.scatter_add_upper(self.G, G_sub, nz_c)
                                     del A_sub
-                            else:
-                                if nz_c.size > 0 and nz_c.size < int(0.60 * n_g):
-                                    A_sub = _fast_orblib.gather_rows_cols_c_to_c(A_g, dn_rows, nz_c, dtype=np.float64)
-                                    G_sub = self._get_g_sub(nz_c.size, np.float64)
-                                    dsyrk(1.0, A_sub.T, beta=0.0, c=G_sub, trans=0, lower=0, overwrite_c=1)
-                                    _fast_orblib.scatter_add_upper(self.G, G_sub, nz_c)
-                                    del A_sub
-                                elif nz_c.size > 0:
-                                    if dn_rows.size == A_g.shape[0]:
-                                        self.G = dsyrk(
-                                            1.0, A_g.T, beta=1.0, c=self.G, trans=0, lower=0,
-                                            overwrite_c=1
-                                        )
-                                    else:
-                                        A_dn_c = _fast_orblib.gather_rows_c_f64(A_g, dn_rows)
-                                        self.G = dsyrk(
-                                            1.0, A_dn_c.T, beta=1.0, c=self.G, trans=0, lower=0,
-                                            overwrite_c=1
-                                        )
-                                        del A_dn_c
+                            elif nz_c.size > 0 and nz_c.size < int(0.60 * n_g):
+                                A_sub = _fast_orblib.gather_rows_cols_c_to_c(A_g, dn_rows, nz_c, dtype=np.float64)
+                                G_sub = self._get_g_sub(nz_c.size, np.float64)
+                                dsyrk(1.0, A_sub.T, beta=0.0, c=G_sub, trans=0, lower=0, overwrite_c=1)
+                                _fast_orblib.scatter_add_upper(self.G, G_sub, nz_c)
+                                del A_sub
+                            elif nz_c.size > 0:
+                                if dn_rows.size == A_g.shape[0]:
+                                    self.G = dsyrk(1.0, A_g.T, beta=1.0, c=self.G, trans=0, lower=0, overwrite_c=1)
+                                else:
+                                    A_dn_c = _fast_orblib.gather_rows_c_f64(A_g, dn_rows)
+                                    self.G = dsyrk(1.0, A_dn_c.T, beta=1.0, c=self.G, trans=0, lower=0, overwrite_c=1)
+                                    del A_dn_c
                         else:
                             A_dn = A_g[dn_rows, :]
                             nz_c = np.flatnonzero(A_dn.any(axis=0))
@@ -559,34 +581,27 @@ class NormalEquationAccumulator:
                                     G_sub = ssyrk(1.0, A_sub, trans=1, lower=0)
                                     _fast_orblib.scatter_add_upper(self.G, G_sub, nz_c)
                                     del A_sub, G_sub
-                            else:
-                                if nz_c.size > 0 and nz_c.size < int(0.60 * n_g):
-                                    A_sub = np.asfortranarray(A_dn[:, nz_c], dtype=np.float64)
-                                    G_sub = self._get_g_sub(nz_c.size, np.float64)
-                                    dsyrk(1.0, A_sub, beta=0.0, c=G_sub, trans=1, lower=0, overwrite_c=1)
-                                    _fast_orblib.scatter_add_upper(self.G, G_sub, nz_c)
-                                    del A_sub
-                                elif nz_c.size > 0:
-                                    A_dn_f = np.asfortranarray(A_dn, dtype=np.float64)
-                                    self.G = dsyrk(
-                                        1.0, A_dn_f, beta=1.0, c=self.G, trans=1, lower=0,
-                                        overwrite_c=1
-                                    )
-                                    del A_dn_f
+                            elif nz_c.size > 0 and nz_c.size < int(0.60 * n_g):
+                                A_sub = np.asfortranarray(A_dn[:, nz_c], dtype=np.float64)
+                                G_sub = self._get_g_sub(nz_c.size, np.float64)
+                                dsyrk(1.0, A_sub, beta=0.0, c=G_sub, trans=1, lower=0, overwrite_c=1)
+                                _fast_orblib.scatter_add_upper(self.G, G_sub, nz_c)
+                                del A_sub
+                            elif nz_c.size > 0:
+                                A_dn_f = np.asfortranarray(A_dn, dtype=np.float64)
+                                self.G = dsyrk(1.0, A_dn_f, beta=1.0, c=self.G, trans=1, lower=0, overwrite_c=1)
+                                del A_dn_f
                 else:
                     if not A_g.flags["F_CONTIGUOUS"]:
                         A_g = np.asfortranarray(A_g, dtype=self.G.dtype)
-                    self.G = dsyrk(
-                        1.0, A_g, beta=1.0, c=self.G, trans=1, lower=0,
-                        overwrite_c=1
-                    )
+                    self.G = dsyrk(1.0, A_g, beta=1.0, c=self.G, trans=1, lower=0, overwrite_c=1)
         b_block = np.asarray(b_block, dtype=np.float64)
         with _maybe_phase(prof, f"{self.tag}cross_matvec"):
             self.v += A_block.T @ b_block
         self.b_sq_sum += float(np.dot(b_block, b_block))
         self.b_max = max(self.b_max, float(np.abs(b_block).max(initial=0.0)))
 
-    def add_b_only(self, b):
+    def add_b_only(self, b: Float[np.ndarray, " r"]) -> None:
         """Rows whose orbit part is zero (``A w - b = -b``): only ``|b|^2``, ``b_max`` and the
         chi2 / line residuals; nothing for G, v or the gradient. As :meth:`add` on zero rows."""
         b = np.asarray(b, dtype=np.float64)
@@ -598,12 +613,12 @@ class NormalEquationAccumulator:
         if self.line is not None:
             self.line_q[0] += bb
 
-    def add_diag_carry(self, c):
+    def add_diag_carry(self, c: Float[np.ndarray, " o"]) -> None:
         """Add ``c`` (n_orbs,) to the diagonal used for the column scaling only."""
         c = np.asarray(c, dtype=np.float64)
         self.diag_carry = c.copy() if self.diag_carry is None else self.diag_carry + c
 
-    def add_linear(self, c):
+    def add_linear(self, c: Float[np.ndarray, " o"]) -> None:
         """Add ``2 c'w`` to the objective (``c``: ``(n_orbs,)``, raw scale).
 
         ``|A w - b|^2 + 2 c'w = w'Gw - 2 (v - c)'w + |b|^2``, so only ``v``
@@ -673,7 +688,7 @@ class NormalEquationAccumulator:
         return P, q, col, b_max
 
 
-def _aperture_major(orb, chunk=64):
+def _aperture_major(orb: np.ndarray, chunk: int = 64) -> np.ndarray:
     """``(n_ap, n_orbs, *cells)`` with ``out[a] == orb[:, a]`` contiguous; ``orb`` is ``(n_orbs, n_ap, *cells)``.
 
     The PM reader's layout is (orbit, vx, vy, aperture), so ``orb[:, a]`` is a stride-n_ap
@@ -685,11 +700,13 @@ def _aperture_major(orb, chunk=64):
         return out
     slab = np.empty(out.shape, dtype=orb.dtype)
     for s in range(0, orb.shape[0], chunk):
-        slab[:, s:s + chunk] = out[:, s:s + chunk]
+        slab[:, s : s + chunk] = out[:, s : s + chunk]
     return slab
 
 
-def _row_feeder(acc, n_orbs, step):
+def _row_feeder(
+    acc: "NormalEquationAccumulator", n_orbs: int, step: int
+) -> tuple[Callable[[np.ndarray, np.ndarray], None], Callable[[], None]]:
     """``(put, flush)``: ``put(rows_T (n_orbs, r), b (r,))`` appends rows to a reused Fortran
     float64 buffer of ``step`` rows, handed to ``acc.add`` whenever it fills; ``flush()``
     hands over the rest."""
@@ -697,26 +714,27 @@ def _row_feeder(acc, n_orbs, step):
     bbuf = np.empty(step)
     fill = [0]
 
-    def flush():
+    def flush() -> None:
         k = fill[0]
         if k:
             acc.add(buf if k == step else np.asfortranarray(buf[:k]), bbuf[:k])
             fill[0] = 0
 
-    def put(rows_T, b):
+    def put(rows_T: Float[np.ndarray, "o r"], b: Float[np.ndarray, " r"]) -> None:
         i, r = 0, rows_T.shape[1]
         while i < r:
             k = min(r - i, step - fill[0])
-            buf[fill[0]:fill[0] + k] = rows_T[:, i:i + k].T
-            bbuf[fill[0]:fill[0] + k] = b[i:i + k]
+            buf[fill[0] : fill[0] + k] = rows_T[:, i : i + k].T
+            bbuf[fill[0] : fill[0] + k] = b[i : i + k]
             fill[0] += k
             i += k
             if fill[0] == step:
                 flush()
+
     return put, flush
 
 
-def _select_rows_cols(A, rows, cols):
+def _select_rows_cols(A: np.ndarray, rows: np.ndarray | None, cols: np.ndarray | None) -> np.ndarray:
     """``A[rows][:, cols]`` (None = all) as a Fortran array, in one copy for a Fortran ``A``.
 
     ``A.T`` is then C-ordered, so the orbit subset is a gather of contiguous rows and
@@ -737,7 +755,9 @@ def _select_rows_cols(A, rows, cols):
     return AT[np.ix_(cols, rows)].T
 
 
-def _kkt_gap_bounds(g, w, col, shift, M):
+def _kkt_gap_bounds(
+    g: Float[np.ndarray, " o"], w: Float[np.ndarray, " o"], col: Float[np.ndarray, " o"], shift: float, M: float
+) -> tuple[float, float]:
     """Bounds on f(w) - f* for ``min f = |A w - b|^2 + 2c'w + shift sum (col_j w_j)^2, w >= 0, sum w = M``.
 
     ``g``: half-gradient without the ridge, ``g + shift w col^2`` with it; nu = its median over the support,
@@ -747,16 +767,16 @@ def _kkt_gap_bounds(g, w, col, shift, M):
       constraints; valid for any nu). inf without a ridge.
     - gap_lin: 2 M max(-gamma)_+ over the zero orbits (first order; loose, the whole mass on one orbit).
     """
-    gr = g + shift * w * col ** 2
+    gr = g + shift * w * col**2
     act = w > 0
     gam = gr - float(np.median(gr[act]))
     gap_lin = 2.0 * M * max(0.0, -float(gam[~act].min(initial=0.0)))
     r = np.where(act, gam, np.minimum(gam, 0.0))
-    gap_sc = float(np.sum(r ** 2 / col ** 2) / shift) if shift > 0 else np.inf
+    gap_sc = float(np.sum(r**2 / col**2) / shift) if shift > 0 else np.inf
     return gap_sc, gap_lin
 
 
-def _lap_rowspace_kappa(solver):
+def _lap_rowspace_kappa(solver: Any) -> float | None:
     """``pm_laplace_rowspace_kappa`` (None = off, the default): row-space Laplace
     rows for ProperMotions sets, eigen-directions of V'FV + delta I below
     kappa * delta dropped (veldist docs/laplace-solve-speedup-analysis.md, A)."""
@@ -2701,7 +2721,9 @@ class NNLS(WeightSolver):
                 kins, obs_kins, orb_kins, prj_mass_i, ap0)
         return np.ravel(obs_kins), np.ravel(obs_kins_err), orb_kins
 
-    def _laplace_pm_block(self, kins, obs, orb, prj_mass_i, ap0):
+    def _laplace_pm_block(  # noqa: C901, PLR0912, PLR0915  # shortcut: numerical kernel, refactor after regression harness exists
+        self, kins: Any, obs: np.ndarray, orb: np.ndarray, prj_mass_i: np.ndarray, ap0: int
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
         """Rows of a ``statistic: laplace`` set (:mod:`dynamite.fitstat_pm`).
 
         Per aperture a (MGE projected mass M_a): model rows ``H_a Lt_a'``
@@ -2718,7 +2740,8 @@ class NNLS(WeightSolver):
         if acc is None:
             raise ValueError(
                 f"{kins.name}: statistic 'laplace' needs weight_solver_settings "
-                "gram_blockwise: True (its linear term lives in the Gram path).")
+                "gram_blockwise: True (its linear term lives in the Gram path)."
+            )
         n_orbs, n_ap = orb.shape[:2]
         h0_set = (getattr(self, "_lap_h0", None) or {}).get(kins.name)
         obs_out = np.empty((n_ap, int(np.prod(orb.shape[2:]))))
@@ -2731,8 +2754,11 @@ class NNLS(WeightSolver):
         # cell-space chi2 read only when no gradient / line term needs the rows;
         # _lap_grad (NNLS._lap_working_set): the gradient of the pass about its own h0
         lg = getattr(self, "_lap_grad", None)
-        cell = (chi2_w is not None and getattr(acc, "line", None) is None
-                and (getattr(acc, "grad_w", None) is None or lg is not None))
+        cell = (
+            chi2_w is not None
+            and getattr(acc, "line", None) is None
+            and (getattr(acc, "grad_w", None) is None or lg is not None)
+        )
         gvec = np.zeros(n_orbs) if cell and lg is not None else None
         # direct: the rows go to the accumulator from here, compact (row space: the r_a kept
         # rows per aperture; cell read: no rows, only the residual) and the caller gets
@@ -2755,15 +2781,12 @@ class NNLS(WeightSolver):
             mass = float(prj_mass_i[a])
             H = np.asarray(slabs[a], dtype=np.float64).reshape(n_orbs, -1)
             if cap is not None:  # _solve_laplace: the model histogram at cap["w"]
-                cap["h"].setdefault(kins.name, np.zeros(
-                    (kins.n_spatial_bins, H.shape[1])))[ap0 + a] = cap["w"] @ H
+                cap["h"].setdefault(kins.name, np.zeros((kins.n_spatial_bins, H.shape[1])))[ap0 + a] = cap["w"] @ H
             if rx is not None and h0_set is None:  # expand about mix(w_prev @ H_a) M_a
                 h0 = laplace_reexpand_mix((rx["w"] @ H)[None], rx["floor"])[0] * mass
-                rx["h0"].setdefault(kins.name, np.zeros(
-                    (kins.n_spatial_bins, H.shape[1])))[ap0 + a] = h0
+                rx["h0"].setdefault(kins.name, np.zeros((kins.n_spatial_bins, H.shape[1])))[ap0 + a] = h0
             if reduce and chi2_w is None:
-                R, g, h0, Vd, mu_d, delta = kins.laplace_rowspace_terms(
-                    ap0 + a, mass, kappa, h0=h0)
+                R, g, h0, Vd, mu_d, delta = kins.laplace_rowspace_terms(ap0 + a, mass, kappa, h0=h0)
                 HV = H @ kins.laplace_rowspace_basis(ap0 + a)
                 # rounded to the library dtype as the padded block stored them
                 put((H @ R.T).astype(orb.dtype, copy=False), R @ h0)
@@ -2806,10 +2829,9 @@ class NNLS(WeightSolver):
             acc.g += gvec - lin
         if direct:  # rows already fed: con 0, econ 1 for the set's (unused) cell rows
             return np.zeros(np.shape(obs)), np.ones(np.size(obs)), None
-        return (np.reshape(obs_out, np.shape(obs)), np.ones(np.size(obs)),
-                orb_out)
+        return (np.reshape(obs_out, np.shape(obs)), np.ones(np.size(obs)), orb_out)
 
-    def _solve_laplace(self, orblib):
+    def _solve_laplace(self, orblib: Any) -> tuple[np.ndarray, float, float, list[tuple[str, float, int]]]:
         """Driver for ``statistic: laplace`` sets (blockwise Gram path).
 
         Pass 1 expands each set's per-star likelihood about the veldist
@@ -2833,8 +2855,7 @@ class NNLS(WeightSolver):
         """
         n_re = int(self.settings.get("pm_laplace_reexpand", 1))
         floor = float(self.settings.get("pm_laplace_reexpand_floor", LAPLACE_REEXPAND_FLOOR))
-        consume = self.nnls_solver == "admm" and getattr(
-            self, "admm_precision", "float64") == "float64"
+        consume = self.nnls_solver == "admm" and getattr(self, "admm_precision", "float64") == "float64"
         frac = self.settings.get("pm_laplace_working_set")  # None: off
         self._lap_h0 = self._lap_capture = self._lap_reexpand = None
         w_pass, h0_pass, chi2, ws_rounds = [], [], None, None
@@ -2843,39 +2864,45 @@ class NNLS(WeightSolver):
         hold = contextlib.ExitStack()
         hold.enter_context(getattr(orblib, "hold_decompressed", contextlib.nullcontext)())
         try:
-            prob = self._relative_build(orblib, True)
+            prob = self._relative_build(orblib, gram=True)
             w, solver = self._relative_qp(prob, consume_p=consume)
             w_pass.append(w)
             for k in range(n_re):
                 # keep only the warm start: the solver's factor is p x p
-                warm = (SimpleNamespace(z_exit=solver.z_exit, u_exit=solver.u_exit)
-                        if hasattr(solver, "z_exit") else None)
+                warm = (
+                    SimpleNamespace(z_exit=solver.z_exit, u_exit=solver.u_exit) if hasattr(solver, "z_exit") else None
+                )
                 solver = None
                 # the build computes each aperture's expansion point from the H_a it
                 # holds (_laplace_pm_block), so no separate capture read
-                self._lap_reexpand = dict(w=w, floor=floor, h0={})
+                self._lap_reexpand = {"w": w, "floor": floor, "h0": {}}
                 if frac is not None and k == n_re - 1:
-                    w, chi2, h0, ws_rounds = self._lap_working_set(
-                        orblib, w, warm, float(frac), consume)
+                    w, chi2, h0, ws_rounds = self._lap_working_set(orblib, w, warm, float(frac), consume)
                     h0_pass.append(h0)
                     w_pass.append(w)
                     break
-                prob = self._relative_build(orblib, True)
+                prob = self._relative_build(orblib, gram=True)
                 h0_pass.append(self._lap_reexpand["h0"])
                 self._lap_reexpand = None
                 w, solver = self._relative_qp(prob, warm=warm, consume_p=consume)
                 w_pass.append(w)
             if chi2 is None:
-                chi2 = self._relative_chi2(orblib, prob, True, w)  # about the data h0
+                chi2 = self._relative_chi2(orblib, prob, gram=True, w=w)  # about the data h0
         finally:
             self._lap_h0 = self._lap_capture = self._lap_reexpand = None
             hold.close()
-        self.laplace_info = dict(reexpand=n_re, w_pass=w_pass, h0_pass=h0_pass,
-                                 working_set=ws_rounds)
+        self.laplace_info = {"reexpand": n_re, "w_pass": w_pass, "h0_pass": h0_pass, "working_set": ws_rounds}
         chi2_tot = sum(c[1] for c in chi2)
         return w, chi2_tot, chi2_tot - chi2[0][1], chi2
 
-    def _lap_working_set(self, orblib, w_prev, warm, frac, consume):
+    def _lap_working_set(  # noqa: PLR0915  # shortcut: numerical kernel, refactor after regression harness exists
+        self,
+        orblib: Any,
+        w_prev: Float[np.ndarray, " o"],
+        warm: Any,
+        frac: float,
+        consume: bool,  # noqa: FBT001  # signature frozen
+    ) -> tuple[np.ndarray, list[tuple[str, float, int]], Any, int]:
         """The last re-expansion pass on a working set of orbits (``pm_laplace_working_set``).
 
         S = the previous pass's support plus the zero orbits nearest activation (largest
@@ -2904,28 +2931,27 @@ class NNLS(WeightSolver):
         for _ in range(4):
             self._gram_cols, self._lap_h0 = S, h0
             try:
-                prob = self._relative_build(orblib, True)
+                prob = self._relative_build(orblib, gram=True)
             finally:
                 self._gram_cols = self._lap_h0 = None
             if h0 is None:
                 h0, self._lap_reexpand = self._lap_reexpand["h0"], None
             col = prob["col"]
             ws_warm = None if z is None else SimpleNamespace(z_exit=z[S], u_exit=u[S])
-            wS, solver = self._relative_qp(dict(prob, q=prob["q"][S], col=col[S]),
-                                           warm=ws_warm, consume_p=consume)
+            wS, solver = self._relative_qp(dict(prob, q=prob["q"][S], col=col[S]), warm=ws_warm, consume_p=consume)
             w = np.zeros(n)
             w[S] = wS
             if hasattr(solver, "z_exit"):
                 z, u = np.zeros(n), np.zeros(n)
                 z[S], u[S] = solver.z_exit, solver.u_exit
             solver = prob = None
-            self._lap_grad, self._vp_grad_w = dict(h0=h0), w
+            self._lap_grad, self._vp_grad_w = {"h0": h0}, w
             try:
-                chi2 = self._relative_chi2(orblib, None, True, w)
+                chi2 = self._relative_chi2(orblib, None, gram=True, w=w)
                 g = self._vp_acc.g
             finally:
                 self._lap_grad = self._vp_grad_w = self._vp_acc = None
-            gr = g + self._ridge_shift * w * col ** 2  # half-gradient incl. the ridge
+            gr = g + self._ridge_shift * w * col**2  # half-gradient incl. the ridge
             act = w > 0
             nu = float(np.median(gr[act]))
             gam = gr - nu
@@ -2935,21 +2961,36 @@ class NNLS(WeightSolver):
             out[S] = False
             viol = np.flatnonzero(out & (gam < 0))
             p10, p90 = np.percentile(gr[act], [10, 90])
-            rounds.append(dict(m=int(S.size), gap=gap, gap_sc=gap_sc, gap_lin=gap_lin,
-                               n_viol=int(viol.size), nu=nu,
-                               viol_rank=np.sort(rank[viol])[:100].tolist(),  # capped for the log
-                               viol_gam_min=float(gam[viol].min()) if viol.size else 0.0,
-                               nu_spread=float(p90 - p10)))
+            rounds.append(
+                {
+                    "m": int(S.size),
+                    "gap": gap,
+                    "gap_sc": gap_sc,
+                    "gap_lin": gap_lin,
+                    "n_viol": int(viol.size),
+                    "nu": nu,
+                    "viol_rank": np.sort(rank[viol])[:100].tolist(),  # capped for the log
+                    "viol_gam_min": float(gam[viol].min()) if viol.size else 0.0,
+                    "nu_spread": float(p90 - p10),
+                }
+            )
             self.logger.info(f"working set: {rounds[-1]}")
             if gap <= tol or not viol.size:
                 break
             S = np.union1d(S, viol)
         if gap > tol:
-            self.logger.warning(f"working set: KKT gap {gap:.3g} > {tol:.3g} after "
-                                f"{len(rounds)} rounds")
+            self.logger.warning(f"working set: KKT gap {gap:.3g} > {tol:.3g} after {len(rounds)} rounds")
         return w, chi2, h0, rounds
 
-    def _relative_pm_block(self, kins, obs, err, orb, ap0, prj_mass=None):
+    def _relative_pm_block(  # noqa: C901, PLR0912, PLR0915  # shortcut: numerical kernel, refactor after regression harness exists
+        self,
+        kins: Any,
+        obs: np.ndarray,
+        err: np.ndarray,
+        orb: np.ndarray,
+        ap0: int,
+        prj_mass: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Project a free per-aperture mean shift out of a relative PM set.
 
         1. Stores the per-orbit, per-aperture moments of the rebinned,
@@ -3018,15 +3059,14 @@ class NNLS(WeightSolver):
         # paths must agree exactly.
         lap = kins.statistic == "laplace"
         if lap and (vp is None and not moments_only):
-            raise ValueError(
-                f"{kins.name}: statistic 'laplace' with relative: True needs "
-                "pm_recentre_mode: vp.")
+            raise ValueError(f"{kins.name}: statistic 'laplace' with relative: True needs pm_recentre_mode: vp.")
         if lap and not moments_only:
             acc = getattr(self, "_lap_acc", None)
             if acc is None:
                 raise ValueError(
                     f"{kins.name}: statistic 'laplace' needs weight_solver_settings "
-                    "gram_blockwise: True (its linear term lives in the Gram path).")
+                    "gram_blockwise: True (its linear term lives in the Gram path)."
+                )
             lin = np.zeros(n_orbs)
         for a in range(n_ap):
             h = np.ascontiguousarray(orb[:, a])  # (o, vx, vy), unshifted
@@ -3045,7 +3085,8 @@ class NNLS(WeightSolver):
                 e = err[a].ravel()
                 for key, wv in vp["capture"].items():
                     vp["H"].setdefault((kins.name, key), np.zeros((n, nvx, nvy)))[ap0 + a] = (
-                        wv @ h.reshape(n_orbs, -1)).reshape(nvx, nvy)
+                        wv @ h.reshape(n_orbs, -1)
+                    ).reshape(nvx, nvy)
                 vp["D"].setdefault(kins.name, np.zeros((n, nvx, nvy)))[ap0 + a] = obs[a]
                 vp["E"].setdefault(kins.name, np.zeros((n, nvx, nvy)))[ap0 + a] = err[a]
                 if vp.get("lib") is not None:
@@ -3053,15 +3094,21 @@ class NNLS(WeightSolver):
                     hT = h.reshape(n_orbs, -1).T
                     cell, o = np.nonzero(hT)
                     vp["lib"][(kins.name, ap0 + a)] = (
-                        hT[cell, o], o.astype(np.int32),
-                        np.bincount(cell, minlength=hT.shape[0]))
+                        hT[cell, o],
+                        o.astype(np.int32),
+                        np.bincount(cell, minlength=hT.shape[0]),
+                    )
                 cx, cy = vp["centre"][kins.name][ap0 + a]
                 Sx = dyn_kin.pm_shift_matrix(xedg[0], cx)
                 Sy = dyn_kin.pm_shift_matrix(xedg[1], cy)
                 # two plain GEMMs over all orbits (a broadcast matmul of 23x23
                 # matrices is ~10x slower at 45k orbits)
-                hs = (Sx.astype(dt) @ h.transpose(1, 0, 2).reshape(nvx, -1)).reshape(
-                    nvx, n_orbs, nvy).transpose(1, 0, 2).reshape(-1, nvy)
+                hs = (
+                    (Sx.astype(dt) @ h.transpose(1, 0, 2).reshape(nvx, -1))
+                    .reshape(nvx, n_orbs, nvy)
+                    .transpose(1, 0, 2)
+                    .reshape(-1, nvy)
+                )
                 hs = (hs @ Sy.T.astype(dt)).reshape(n_orbs, -1)
                 D = None
                 if vp.get("w_proj") is not None:
@@ -3069,9 +3116,17 @@ class NNLS(WeightSolver):
                     # model at this centre (variable projection), cells x 2
                     Ha = (vp["w_proj"] @ h.reshape(n_orbs, -1)).reshape(nvx, nvy)
                     dc = 0.01 * min(np.diff(xedg[0]).min(), np.diff(xedg[1]).min())
-                    D = np.stack([(dyn_kin.pm_shift_matrix(xedg[0], cx + dc) - dyn_kin.pm_shift_matrix(xedg[0], cx - dc)) @ Ha @ Sy.T,
-                                  Sx @ Ha @ (dyn_kin.pm_shift_matrix(xedg[1], cy + dc) - dyn_kin.pm_shift_matrix(xedg[1], cy - dc)).T],
-                                 -1).reshape(-1, 2) / (2 * dc)
+                    D = np.stack(
+                        [
+                            (dyn_kin.pm_shift_matrix(xedg[0], cx + dc) - dyn_kin.pm_shift_matrix(xedg[0], cx - dc))
+                            @ Ha
+                            @ Sy.T,
+                            Sx
+                            @ Ha
+                            @ (dyn_kin.pm_shift_matrix(xedg[1], cy + dc) - dyn_kin.pm_shift_matrix(xedg[1], cy - dc)).T,
+                        ],
+                        -1,
+                    ).reshape(-1, 2) / (2 * dc)
                 if kins.statistic == "laplace":
                     Lt, g, h0 = kins.laplace_terms(ap0 + a, float(prj_mass[a]))
                     o = Lt @ h0
@@ -3139,10 +3194,9 @@ class NNLS(WeightSolver):
             orb_out[:, a] = h
         if lap and not moments_only:
             acc.add_linear(lin)
-        return obs_out, np.ones_like(obs_out), orb_out.reshape(
-            n_orbs, n_ap, nvx, nvy)
+        return obs_out, np.ones_like(obs_out), orb_out.reshape(n_orbs, n_ap, nvx, nvy)
 
-    def _rotation_blocks(self):
+    def _rotation_blocks(self) -> list[tuple[str, np.ndarray, np.ndarray]]:
         """``[(set name, A, b)]``: whitened :class:`RotationRows` rows of the
         relative PM sets. Uses ``self.pm_moments``, so it must run after the
         sets' reads in the same build."""
@@ -3153,22 +3207,21 @@ class NNLS(WeightSolver):
             n_ap = kins.n_spatial_bins
             rot = getattr(kins, "rotation_rows", None)
             if rot is not None:
-                A, b = rot.rows(self.pm_moments[kins.name]["mu"],
-                                self._rotation_mass(kins, ap0))
+                A, b = rot.rows(self.pm_moments[kins.name]["mu"], self._rotation_mass(kins, ap0))
                 out.append((kins.name, A, b))
             ap0 += n_ap
         return out
 
-    def _rotation_mass(self, kins, ap0):
+    def _rotation_mass(self, kins: Any, ap0: int) -> np.ndarray:
         """M_a (n_ap,) normalising ``kins.rotation_rows``: the frozen pass-0
         model mass once ``_solve_relative`` has set it (normalisation
         'pass0'), else the MGE projected mass (pass 0, or 'mge')."""
         m = getattr(self, "_rot_mass", {}).get(kins.name)
         if m is None or kins.rotation_rows.normalisation == "mge":
-            m = self.projected_masses[ap0:ap0 + kins.n_spatial_bins]
+            m = self.projected_masses[ap0 : ap0 + kins.n_spatial_bins]
         return m
 
-    def _pm_model_mean(self, name, w):
+    def _pm_model_mean(self, name: str, w: Float[np.ndarray, " o"]) -> Float[np.ndarray, "a 2"]:
         """m_a(w) = w @ mu_a / w @ n_a, (n_ap, 2); 0 where w @ n_a = 0"""
         mom = self.pm_moments[name]
         num = np.einsum("o,oak->ak", w, mom["mu"])
@@ -3176,7 +3229,7 @@ class NNLS(WeightSolver):
         return np.divide(num, den, out=np.zeros_like(num), where=den > 0)
 
     @staticmethod
-    def _pm_dsq_over_sigsq(kins, delta):
+    def _pm_dsq_over_sigsq(kins: Any, delta: Float[np.ndarray, "a 2"]) -> Float[np.ndarray, " a"]:
         """delta' C^-1 delta per aperture, C = covariance of the set's
         current (shifted) data histogram; for an isotropic C, |delta|^2 /
         sigma^2. The shift's second-order bias on sigma^2 is ~delta^2."""
@@ -3191,7 +3244,14 @@ class NNLS(WeightSolver):
         return np.einsum("ak,akl,al->a", delta, np.linalg.pinv(cov), delta)
 
     @staticmethod
-    def _vp_fit_centres(xedg, H, D, E, c0, scan):
+    def _vp_fit_centres(
+        xedg: tuple[np.ndarray, np.ndarray],
+        H: Float[np.ndarray, "a x y"],
+        D: Float[np.ndarray, "a x y"],
+        E: Float[np.ndarray, "a x y"],
+        c0: Float[np.ndarray, "a 2"],
+        scan: bool,  # noqa: FBT001  # signature frozen
+    ) -> tuple[Float[np.ndarray, "a 2"], Float[np.ndarray, " a"]]:
         """Per aperture a, the centre c minimising
         f_a(c) = sum(((H_a shifted by -c) - D_a) / E_a)^2: the MODEL is shifted,
         the data D and errors E stay on their own grid. Nelder-Mead from
@@ -3206,24 +3266,33 @@ class NNLS(WeightSolver):
         for a in range(len(c0)):
             Ha, Da, inv = H[a], D[a], 1.0 / E[a]
 
-            def f(c):
-                return float((((S(ex, c[0]) @ Ha @ S(ey, c[1]).T - Da) * inv)
-                              ** 2).sum())
+            def f(c: np.ndarray) -> float:
+                return float((((S(ex, c[0]) @ Ha @ S(ey, c[1]).T - Da) * inv) ** 2).sum())  # noqa: B023  # used within this iteration
+
             starts = [np.asarray(c0[a], float)]
             if scan:
                 Sy = [S(ey, c0[a][1] + g).T for g in grid]
-                fg = np.array([[float((((SxH @ sy - Da) * inv) ** 2).sum())
-                                for sy in Sy]
-                               for SxH in (S(ex, c0[a][0] + g) @ Ha
-                                           for g in grid)])
+                fg = np.array(
+                    [
+                        [float((((SxH @ sy - Da) * inv) ** 2).sum()) for sy in Sy]
+                        for SxH in (S(ex, c0[a][0] + g) @ Ha for g in grid)
+                    ]
+                )
                 i, j = np.unravel_index(fg.argmin(), fg.shape)
                 starts.append(starts[0] + np.array([grid[i], grid[j]]))
             best = (np.inf, None)
             for s in starts:
                 d = 0.1 * dv
-                r = optimize.minimize(f, s, method="Nelder-Mead", options=dict(
-                    xatol=1e-4, fatol=1e-8, initial_simplex=np.array(
-                        [s, s + [d, 0.0], s + [0.0, d]])))
+                r = optimize.minimize(
+                    f,
+                    s,
+                    method="Nelder-Mead",
+                    options={
+                        "xatol": 1e-4,
+                        "fatol": 1e-8,
+                        "initial_simplex": np.array([s, s + [d, 0.0], s + [0.0, d]]),  # noqa: RUF005  # s is an ndarray: elementwise +
+                    },
+                )
                 fs = f(s)
                 cand = (r.fun, r.x) if r.fun < fs else (fs, s)
                 if cand[0] < best[0]:
@@ -3231,8 +3300,18 @@ class NNLS(WeightSolver):
             f_out[a], c_out[a] = best
         return c_out, f_out
 
-    def _solve_relative_vp(self, orblib, gram, prob, solver, w, c0, rel,
-                           max_rounds, chi2_tol):
+    def _solve_relative_vp(  # noqa: C901, PLR0913, PLR0915  # shortcut: numerical kernel, refactor after regression harness exists
+        self,
+        orblib: Any,
+        gram: bool,  # noqa: FBT001  # signature frozen
+        prob: dict[str, Any],
+        solver: Any,
+        w: Float[np.ndarray, " o"],
+        c0: dict[str, np.ndarray],
+        rel: list[Any],
+        max_rounds: int,
+        chi2_tol: float,
+    ) -> tuple[np.ndarray, dict[str, np.ndarray], dict[str, Any], str]:
         """``pm_recentre_mode: vp``: minimise one objective over the weights
         and every relative aperture's centre c,
         Phi(w) = min_c chi2(w, c) + ridge(w), where chi2(w, c) has the MODEL
@@ -3272,20 +3351,23 @@ class NNLS(WeightSolver):
 
         Returns (w, c {set: (n_ap, 2)}, history dict, stop reason).
         """
-        cur = dict(prob=prob)  # pass 0's problem: the base of rhs-only reads
+        cur = {"prob": prob}  # pass 0's problem: the base of rhs-only reads
         c = {k.name: np.array(c0[k.name], float) for k in rel}
         xedg = {k.name: k.as_histogram2d().xedg for k in rel}
         for k in rel:  # data back on their own grid; the model moves instead
             k.shift_data(np.zeros((k.n_spatial_bins, 2)))
-        vp = self._pm_vp = dict(centre=c, capture={}, H={}, D={}, E={})
+        vp = self._pm_vp = {"centre": c, "capture": {}, "H": {}, "D": {}, "E": {}}
 
-        def read(capture=None, grad_w=None, line=None):
+        def read(
+            capture: dict[str, np.ndarray] | None = None,
+            grad_w: np.ndarray | None = None,
+            line: tuple[np.ndarray, np.ndarray] | None = None,
+        ) -> tuple[dict[str, dict[str, Any]], np.ndarray | None, np.ndarray | None]:
             vp["capture"], vp["H"] = capture or {}, {}
             self._vp_grad_w, self._vp_line = grad_w, line
             p = self._relative_build(orblib, gram, rhs_from=cur["prob"])
             self._vp_grad_w = self._vp_line = None
-            H = {k.name: {key: vp["H"][(k.name, key)] for key in vp["capture"]}
-                 for k in rel}
+            H = {k.name: {key: vp["H"][(k.name, key)] for key in vp["capture"]} for k in rel}
             if gram:
                 acc, self._vp_acc = getattr(self, "_vp_acc", None), None
                 if acc is None:  # neither gradient nor line asked for
@@ -3299,15 +3381,18 @@ class NNLS(WeightSolver):
                 q = np.array([r @ r, r @ d, d @ d])
             return H, g, q
 
-        def fit(Hm, cs, scan):  # profiled PM chi2 at model histograms Hm
+        def fit(
+            Hm: dict[str, np.ndarray],
+            cs: dict[str, np.ndarray],
+            scan: bool,  # noqa: FBT001  # local helper, as written
+        ) -> tuple[float, dict[str, np.ndarray]]:  # profiled PM chi2 at model histograms Hm
             out, tot = {}, 0.0
-            for nm in Hm:
-                out[nm], f = self._vp_fit_centres(xedg[nm], Hm[nm], vp["D"][nm],
-                                                  vp["E"][nm], cs[nm], scan)
+            for nm in Hm:  # noqa: PLC0206  # as written
+                out[nm], f = self._vp_fit_centres(xedg[nm], Hm[nm], vp["D"][nm], vp["E"][nm], cs[nm], scan)
                 tot += float(f.sum())
             return tot, out
 
-        def ridge(wv):
+        def ridge(wv: np.ndarray) -> float:
             return lam * float(((wv * col0) ** 2).sum())
 
         vp["lib"] = {}  # the first read also keeps the orbit histograms
@@ -3315,9 +3400,8 @@ class NNLS(WeightSolver):
         Hk = {nm: h["w"] for nm, h in H.items()}
         pm, c = fit(Hk, c, scan=True)
         vp["centre"] = c
-        pol = self._vp_polish_problem(prob, gram, vp.pop("lib"), vp["D"],
-                                      vp["E"], xedg)
-        try:  # hand the read's freed heap (~5 GB at omega Cen) back to the OS
+        pol = self._vp_polish_problem(prob, gram, vp.pop("lib"), vp["D"], vp["E"], xedg)
+        try:  # hand the read's freed heap (~5 GB at omega Cen) back to the OS  # noqa: SIM105  # as written
             ctypes.CDLL(None).malloc_trim(0)
         except (OSError, AttributeError):  # not glibc
             pass
@@ -3325,10 +3409,9 @@ class NNLS(WeightSolver):
         # function whatever the start (it used to come from the curvature
         # build below, at the pass-0 weights and their fitted centres)
         if self.ridge_lambda > 0:
-            pol.lam, pol.col0 = pol.data_ridge(c0, self.ridge_lambda,
-                                               self.nnls_dtype)
+            pol.lam, pol.col0 = pol.data_ridge(c0, self.ridge_lambda, self.nnls_dtype)
         lam, col0 = pol.lam, pol.col0
-        hist = dict(phi=[], t=[], gain=[], c=[c])
+        hist = {"phi": [], "t": [], "gain": [], "c": [c]}
         stop = "max_rounds"
         if max_rounds > 0:  # P at these weights and centres: one full build
             cur["prob"] = None
@@ -3343,8 +3426,7 @@ class NNLS(WeightSolver):
             # QP = 1/2 (b - b_k)'P(b - b_k) + grad'(b - b_k), b = w col / b_max:
             # P (its own ridge included) is only the metric; grad is Phi's
             beta = w * p["col"] / p["b_max"]
-            q = ((g + lam * col0 ** 2 * w) / (p["col"] * p["b_max"])
-                 - p["P"] @ beta)
+            q = (g + lam * col0**2 * w) / (p["col"] * p["b_max"]) - p["P"] @ beta
             wn, solver = self._relative_qp(dict(p, q=q), warm=solver)
             dw = wn - w
             H, _, lq = read(capture={"dw": dw}, line=(w, dw))
@@ -3355,8 +3437,7 @@ class NNLS(WeightSolver):
             for nm in Hk:
                 ex, ey = xedg[nm]
                 for a, (cx, cy) in enumerate(c[nm]):
-                    Sx, Sy = (dyn_kin.pm_shift_matrix(ex, cx),
-                              dyn_kin.pm_shift_matrix(ey, cy))
+                    Sx, Sy = (dyn_kin.pm_shift_matrix(ex, cx), dyn_kin.pm_shift_matrix(ey, cy))
                     inv = 1.0 / vp["E"][nm][a]
                     r = (Sx @ Hk[nm][a] @ Sy.T - vp["D"][nm][a]) * inv
                     d = (Sx @ Hd[nm][a] @ Sy.T) * inv
@@ -3364,19 +3445,16 @@ class NNLS(WeightSolver):
             other = lq - pq
             cache = {}
 
-            def phi(t):
+            def phi(t: float) -> float:
                 t = float(t)
-                if t not in cache:
-                    f, cs = fit({nm: Hk[nm] + t * Hd[nm] for nm in Hk}, c,
-                                scan=False)
-                    cache[t] = (other[0] + 2 * t * other[1] + t * t * other[2]
-                                + f + ridge(w + t * dw), cs)
-                return cache[t][0]
+                if t not in cache:  # noqa: B023  # phi is only called within this iteration
+                    f, cs = fit({nm: Hk[nm] + t * Hd[nm] for nm in Hk}, c, scan=False)  # noqa: B023  # phi is only called within this iteration
+                    cache[t] = (other[0] + 2 * t * other[1] + t * t * other[2] + f + ridge(w + t * dw), cs)  # noqa: B023  # phi is only called within this iteration
+                return cache[t][0]  # noqa: B023  # phi is only called within this iteration
+
             if it == 1:
                 hist["phi"].append(phi(0.0))
-            r = optimize.minimize_scalar(phi, bounds=(0.0, 1.0),
-                                         method="bounded",
-                                         options=dict(xatol=1e-3))
+            r = optimize.minimize_scalar(phi, bounds=(0.0, 1.0), method="bounded", options={"xatol": 1e-3})
             t = min((1.0, float(r.x)), key=phi)
             if phi(t) >= hist["phi"][-1]:
                 stop = "no_descent"
@@ -3385,8 +3463,7 @@ class NNLS(WeightSolver):
             Hk = {nm: Hk[nm] + t * Hd[nm] for nm in Hk}
             pm, c = fit(Hk, cache[t][1], scan=True)
             vp["centre"] = c
-            phi_new = (other[0] + 2 * t * other[1] + t * t * other[2] + pm
-                       + ridge(w))
+            phi_new = other[0] + 2 * t * other[1] + t * t * other[2] + pm + ridge(w)
             gain = hist["phi"][-1] - phi_new
             hist["phi"].append(phi_new)
             hist["t"].append(t)
@@ -3397,8 +3474,9 @@ class NNLS(WeightSolver):
             g_prev = hist["gain"][-2] if len(hist["gain"]) > 1 else np.inf
             rho = gain / g_prev if g_prev > 0 else 0.0
             tail = gain * rho / (1 - rho) if rho < 1 else np.inf
-            self.logger.info(f"relative PM: vp step {it}: t {t:.3f}, Phi "
-                             f"{phi_new:.8g}, gain {gain:.4g}, tail ~{tail:.3g}")
+            self.logger.info(
+                f"relative PM: vp step {it}: t {t:.3f}, Phi {phi_new:.8g}, gain {gain:.4g}, tail ~{tail:.3g}"
+            )
             if gain < chi2_tol and tail < chi2_tol:
                 stop = "chi2_tol"
                 break
@@ -3406,20 +3484,32 @@ class NNLS(WeightSolver):
         if maxfun > 0:
             cur["prob"] = None  # the QP's P is not needed any more
             r = pol.phi(w, c, scan=False, grad=False)
-            self.logger.info(f"relative PM: vp polish from Phi {r['phi']:.8g} "
-                             f"(vp's {hist['phi'][-1]:.8g})")
+            self.logger.info(f"relative PM: vp polish from Phi {r['phi']:.8g} (vp's {hist['phi'][-1]:.8g})")
             w, c, ph, pstop = pol.run(
-                w, c, maxfun,
+                w,
+                c,
+                maxfun,
                 float(self.settings.get("pm_vp_polish_tol", 0.1)),
-                int(self.settings.get("pm_vp_polish_window", 20)))
+                int(self.settings.get("pm_vp_polish_window", 20)),
+            )
             vp["centre"] = c
             hist["polish_phi"] = ph["phi"]
             hist["c"].append(c)
             stop = f"polish_{pstop}"
         return w, c, hist, stop
 
-    def _solve_relative_vp_laplace(self, orblib, gram, prob, solver, w, c0, rel,
-                                   max_rounds, chi2_tol):
+    def _solve_relative_vp_laplace(  # noqa: PLR0913  # signature frozen (behaviour-preserving lint pass)
+        self,
+        orblib: Any,
+        gram: bool,  # noqa: FBT001  # signature frozen
+        prob: dict[str, Any],
+        solver: Any,
+        w: Float[np.ndarray, " o"],
+        c0: dict[str, np.ndarray],
+        rel: list[Any],
+        max_rounds: int,
+        chi2_tol: float,
+    ) -> tuple[np.ndarray, dict[str, np.ndarray], dict[str, Any], str]:
         """``pm_recentre_mode: vp`` for ``statistic: laplace`` sets.
 
         Same model-shifting frame as :meth:`_solve_relative_vp` (data and
@@ -3446,15 +3536,16 @@ class NNLS(WeightSolver):
         xedg = {k.name: k.as_histogram2d().xedg for k in rel}
         for k in rel:  # data back on their own grid; the model moves instead
             k.shift_data(np.zeros((k.n_spatial_bins, 2)))
-        vp = self._pm_vp = dict(centre=c, capture={}, H={}, D={}, E={})
-        hist = dict(phi=[], c=[c])
+        vp = self._pm_vp = {"centre": c, "capture": {}, "H": {}, "D": {}, "E": {}}
+        hist = {"phi": [], "c": [c]}
         stop = "max_rounds"
         for it in range(max_rounds + 1):
             vp["capture"], vp["H"], vp["w_proj"] = {"w": w}, {}, None
             self._relative_build(orblib, gram, rhs_from=prob)  # captures H(w)
-            c = {nm: self._vp_fit_centres(xedg[nm], vp["H"][(nm, "w")],
-                                          vp["D"][nm], vp["E"][nm], c[nm],
-                                          scan=True)[0] for nm in c}
+            c = {
+                nm: self._vp_fit_centres(xedg[nm], vp["H"][(nm, "w")], vp["D"][nm], vp["E"][nm], c[nm], scan=True)[0]
+                for nm in c
+            }
             vp["centre"] = c
             vp["capture"], vp["w_proj"] = {}, w
             p = self._relative_build(orblib, gram)
@@ -3471,12 +3562,21 @@ class NNLS(WeightSolver):
         vp["w_proj"] = None  # the final chi2 read: unprojected, at the fitted c
         return w, c, hist, stop
 
-    def _vp_polish_problem(self, prob, gram, lib, D, E, xedg):
+    def _vp_polish_problem(
+        self,
+        prob: dict[str, Any],
+        gram: bool,  # noqa: FBT001  # signature frozen
+        lib: dict[tuple[str, int], Any],
+        D: dict[str, np.ndarray],
+        E: dict[str, np.ndarray],
+        xedg: dict[str, Any],
+    ) -> Any:
         """:class:`vp_polish.VPPolish` from vp's first read (``lib``: per
         (set, aperture) the sparse unshifted orbit histograms) and pass 0's
         problem ``prob``, whose rows are all but the relative PM rows, with
         the rotation rows at the MGE mass: those are swapped for vp's."""
-        from dynamite.vp_polish import VPPolish
+        from dynamite.vp_polish import VPPolish  # noqa: PLC0415  # lazy import, as written
+
         if gram:
             gp = prob["gp"]
             G, v, b_sq = gp.G, gp.v, gp.b_sq_rest
@@ -3484,11 +3584,10 @@ class NNLS(WeightSolver):
             A, b = prob["A"][1:], prob["b"][1:]
             G, v, b_sq = A.T @ A, A.T @ b, float(b @ b)
         sets = {}
-        for nm in D:
+        for nm in D:  # noqa: PLC0206  # as written
             n_ap, nvx, nvy = D[nm].shape
             indptr = np.zeros(n_ap * nvx * nvy + 1, dtype=np.int64)
-            np.cumsum(np.concatenate([lib[(nm, a)][2] for a in range(n_ap)]),
-                      out=indptr[1:])
+            np.cumsum(np.concatenate([lib[(nm, a)][2] for a in range(n_ap)]), out=indptr[1:])
             # filled piece by piece as the pieces are freed: np.empty pages
             # only become resident when written, so there is never a second
             # full copy (no concatenate)
@@ -3502,18 +3601,18 @@ class NNLS(WeightSolver):
                 del val, o
             if indptr[-1] < np.iinfo(np.int32).max:
                 indptr = indptr.astype(np.int32)
-            L = sparse.csc_matrix((data, idx, indptr),
-                                  shape=(len(v), indptr.size - 1))
-            sets[nm] = dict(L=L, D=D[nm], E=E[nm], xedg=xedg[nm])
+            L = sparse.csc_matrix((data, idx, indptr), shape=(len(v), indptr.size - 1))
+            sets[nm] = {"L": L, "D": D[nm], "E": E[nm], "xedg": xedg[nm]}
         rot_mass, self._rot_mass = self._rot_mass, {}
         old = self._rotation_blocks()
         self._rot_mass = rot_mass
-        rot = [(A_old, A_new, b) for (_, A_old, _), (_, A_new, b)
-               in zip(old, self._rotation_blocks())]
+        rot = [(A_old, A_new, b) for (_, A_old, _), (_, A_new, b) in zip(old, self._rotation_blocks(), strict=False)]
         return VPPolish(sets, G, v, b_sq, rot, self.total_mass, self.logger)
 
     @staticmethod
-    def _pm_fit_shift(kins, H, obs, e):
+    def _pm_fit_shift(
+        kins: Any, H: Float[np.ndarray, "x y"], obs: Float[np.ndarray, "x y"], e: Float[np.ndarray, "x y"]
+    ) -> Float[np.ndarray, " 2"]:
         """s (2,) minimising sum(((H shifted by -s) - obs) / e)^2: the exact
         (not linearised) offset of model histogram ``H`` from data ``obs``,
         so data at centre c + s match H. Local search from s = 0 (the current
@@ -3526,18 +3625,22 @@ class NNLS(WeightSolver):
         ok = e > 0
         inv = np.where(ok, 1.0 / np.where(ok, e, 1.0), 0.0)
 
-        def f(s):
+        def f(s: np.ndarray) -> float:
             Hs = kins.shift_histograms(H[None], xedg, s[None])[0]
             return float((((Hs - obs) * inv) ** 2).sum())
+
         d = 0.1 * cap
-        r = optimize.minimize(f, np.zeros(2), method="Nelder-Mead", options=dict(
-            xatol=1e-5, fatol=1e-9,
-            initial_simplex=np.array([[0.0, 0.0], [d, 0.0], [0.0, d]])))
+        r = optimize.minimize(
+            f,
+            np.zeros(2),
+            method="Nelder-Mead",
+            options={"xatol": 1e-5, "fatol": 1e-9, "initial_simplex": np.array([[0.0, 0.0], [d, 0.0], [0.0, d]])},
+        )
         s = r.x if r.fun < f(np.zeros(2)) else np.zeros(2)
         n = np.hypot(*s)
         return s * (cap / n) if n > cap else s
 
-    def _pm_shift_factor(self, rel):
+    def _pm_shift_factor(self, rel: list[Any]) -> np.ndarray:
         """``U'`` (2 n_ap, n_orbs), F-order, over the relative sets ``rel``:
         U U' = sum_a ghat_a (G_a'G_a) ghat_a' = sum_a h_a' G_a G_a^+ h_a,
         the part of the unprojected (whitened) Gram that the last projecting
@@ -3545,14 +3648,12 @@ class NNLS(WeightSolver):
         parts = []
         for k in rel:
             mom = self.pm_moments[k.name]
-            lam, V = np.linalg.eigh(np.einsum("akc,akd->acd", mom["G"],
-                                              mom["G"]))
+            lam, V = np.linalg.eigh(np.einsum("akc,akd->acd", mom["G"], mom["G"]))
             R = V * np.sqrt(np.clip(lam, 0, None))[:, None, :]  # R R' = G'G
-            parts.append(np.einsum("oac,acd->ado", mom["ghat"], R).reshape(
-                -1, mom["ghat"].shape[0]))
+            parts.append(np.einsum("oac,acd->ado", mom["ghat"], R).reshape(-1, mom["ghat"].shape[0]))
         return np.asfortranarray(np.concatenate(parts))
 
-    def _relative_rank_update(self, orblib, prob, rel):
+    def _relative_rank_update(self, orblib: Any, prob: dict[str, Any], rel: list[Any]) -> dict[str, Any]:
         """Gram-path build at a new centre without a new dsyrk over the rows.
 
         With the relative sets' errors frozen (``_pm_freeze_e``), the
@@ -3576,9 +3677,14 @@ class NNLS(WeightSolver):
         P, q, col, b_max = acc.finalize()
         self._ridge_shift = _apply_diagonal_ridge(P, self.ridge_lambda)
         gp = gp._replace(P=P, q=q, col_norm=col, b_max=b_max, G=G)
-        return dict(gp=gp, P=P, q=q, col=col, b_max=b_max, U=U)
+        return {"gp": gp, "P": P, "q": q, "col": col, "b_max": b_max, "U": U}
 
-    def _relative_build(self, orblib, gram, rhs_from=None):
+    def _relative_build(
+        self,
+        orblib: Any,
+        gram: bool,  # noqa: FBT001  # signature frozen
+        rhs_from: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         """One build of the relative-PM problem (plus rotation rows).
 
         Returns a dict: ``A``/``b`` (materialized path) and/or ``P``/``q``/
@@ -3588,23 +3694,19 @@ class NNLS(WeightSolver):
         so the QP matrix is unchanged.
         """
         if gram:
-            gp = self.construct_gram_and_rhs_blockwise(
-                orblib, rhs_only=rhs_from is not None)
+            gp = self.construct_gram_and_rhs_blockwise(orblib, rhs_only=rhs_from is not None)
             if rhs_from is None:
-                self._ridge_shift = _apply_diagonal_ridge(
-                    gp.P, self.ridge_lambda, gp.p_diag_mean)
-                return dict(gp=gp, P=gp.P, q=gp.q, col=gp.col_norm,
-                            b_max=gp.b_max)
+                self._ridge_shift = _apply_diagonal_ridge(gp.P, self.ridge_lambda, gp.p_diag_mean)
+                return {"gp": gp, "P": gp.P, "q": gp.q, "col": gp.col_norm, "b_max": gp.b_max}
             col, b_max = rhs_from["col"], rhs_from["b_max"]
             q = -gp.v / (col * b_max)
-            return dict(rhs_from, q=q, gp=rhs_from["gp"]._replace(
-                q=q, v=gp.v, b_sq_rest=gp.b_sq_rest))
+            return dict(rhs_from, q=q, gp=rhs_from["gp"]._replace(q=q, v=gp.v, b_sq_rest=gp.b_sq_rest))
         A, b = self.construct_nnls_matrix_and_rhs(orblib)
         rot = self._rotation_blocks()
         if rot:
             A = np.vstack([A] + [r[1] for r in rot])
             b = np.concatenate([b] + [r[2] for r in rot])
-        prob = dict(A=A, b=b)
+        prob = {"A": A, "b": b}
         if self.nnls_solver == "scipy":
             return prob
         # QP from the materialized A, scaled as in solve()
@@ -3621,7 +3723,7 @@ class NNLS(WeightSolver):
         return dict(prob, P=P, q=q, col=col, b_max=b_max)
 
     @staticmethod
-    def _relative_chi2_total(prob, w):
+    def _relative_chi2_total(prob: dict[str, Any], w: Float[np.ndarray, " o"]) -> float:
         """Total chi2 of all rows at ``w`` for the problem's current right-hand
         side: ``||A w - b||^2``, or on the Gram path ``w'Gw - 2 w'v + ||b||^2``
         plus the total-mass row (``G``, ``v`` raw, as in :class:`GramProblem`)."""
@@ -3629,10 +3731,14 @@ class NNLS(WeightSolver):
             r = prob["A"] @ w - prob["b"]
             return float(r @ r)
         gp = prob["gp"]
-        return float(w @ (gp.G @ w) - 2 * w @ gp.v + gp.b_sq_rest
-                     + (gp.row0_vec @ w - gp.b0) ** 2)
+        return float(w @ (gp.G @ w) - 2 * w @ gp.v + gp.b_sq_rest + (gp.row0_vec @ w - gp.b0) ** 2)
 
-    def _relative_qp(self, prob, warm=None, consume_p=False):
+    def _relative_qp(
+        self,
+        prob: dict[str, Any],
+        warm: Any = None,
+        consume_p: bool = False,  # noqa: FBT001, FBT002  # signature frozen
+    ) -> tuple[np.ndarray, Any]:
         """Solve one built problem; returns ``(weights, solver or None)``.
 
         ``warm``: the solver of the previous pass. ADMM restarts from its
@@ -3648,32 +3754,47 @@ class NNLS(WeightSolver):
             b_max = np.max(np.abs(b))
             x, _ = optimize.nnls(A / A_max, b / b_max)
             return x * b_max / A_max, None
-        eq = dict(eq_coeff=prob["b_max"] / prob["col"],
-                  eq_rhs=self.total_mass, logger=self.logger)
+        eq = {"eq_coeff": prob["b_max"] / prob["col"], "eq_rhs": self.total_mass, "logger": self.logger}
         if self.nnls_solver == "admm":
             solver = AdmmNonNegSolver(
-                prob["P"], prob["q"], rho=self.admm_rho, alpha=self.admm_alpha,
-                max_iters=self.admm_max_iters, tol=self.admm_tol,
+                prob["P"],
+                prob["q"],
+                rho=self.admm_rho,
+                alpha=self.admm_alpha,
+                max_iters=self.admm_max_iters,
+                tol=self.admm_tol,
                 precision=self.admm_precision,
                 z0=None if warm is None else warm.z_exit,
                 u0=None if warm is None else warm.u_exit,
-                factor_in_place=consume_p, **eq)
+                factor_in_place=consume_p,
+                **eq,
+            )
             if consume_p:
                 prob["P"] = None
                 if "gp" in prob:
                     prob["gp"] = prob["gp"]._replace(P=None)
         else:  # cvxopt: untested here (not installed in the dev env)
             solver = CvxoptNonNegSolver(
-                prob["P"], prob["q"], tol=self.cvxopt_tol,
-                maxiters=self.cvxopt_maxiters, kktsolver=self.cvxopt_kktsolver,
+                prob["P"],
+                prob["q"],
+                tol=self.cvxopt_tol,
+                maxiters=self.cvxopt_maxiters,
+                kktsolver=self.cvxopt_kktsolver,
                 show_progress=self.cvxopt_show_progress,
-                log_every=self.cvxopt_log_every, **eq)
+                log_every=self.cvxopt_log_every,
+                **eq,
+            )
         if not solver.success:
-            self.logger.warning(f"{self.nnls_solver} QP did NOT converge "
-                                f"(status '{solver.status}').")
+            self.logger.warning(f"{self.nnls_solver} QP did NOT converge (status '{solver.status}').")
         return solver.beta * prob["b_max"] / prob["col"], solver
 
-    def _relative_chi2(self, orblib, prob, gram, w):
+    def _relative_chi2(
+        self,
+        orblib: Any,
+        prob: dict[str, Any] | None,
+        gram: bool,  # noqa: FBT001  # signature frozen
+        w: Float[np.ndarray, " o"],
+    ) -> list[tuple[str, float, int]]:
         """chi2 per dataset at ``w``: ``[(name, chi2, N)]``.
 
         Datasets are 'mass' (total, intrinsic and projected masses), each
@@ -3683,35 +3804,35 @@ class NNLS(WeightSolver):
         """
         stars = self.system.get_unique_triaxial_visible_component()
         kin = stars.kinematic_data
-        n_rows = [np.size(k.get_observed_values_and_uncertainties(
-            self.settings)[0]) for k in kin]
-        n_dof = [n - (2 * k.n_spatial_bins if getattr(k, "relative", False)
-                      else 0) for k, n in zip(kin, n_rows)]
-        rot = {f"rot_{k.name}": len(k.rotation_rows) for k in kin
-               if getattr(k, "rotation_rows", None) is not None}
+        n_rows = [np.size(k.get_observed_values_and_uncertainties(self.settings)[0]) for k in kin]
+        n_dof = [
+            n - (2 * k.n_spatial_bins if getattr(k, "relative", False) else 0)
+            for k, n in zip(kin, n_rows, strict=False)
+        ]
+        rot = {f"rot_{k.name}": len(k.rotation_rows) for k in kin if getattr(k, "rotation_rows", None) is not None}
         n_mass = self.n_mass_constraints
         if not gram:
             r2 = (prob["A"] @ w - prob["b"]) ** 2
-            edges = np.cumsum([n_mass] + n_rows + list(rot.values()))
+            edges = np.cumsum([n_mass, *n_rows, *list(rot.values())])
             parts = np.split(r2, edges[:-1])
             names = ["mass"] + [k.name for k in kin] + list(rot)
-            return [(nm, float(p.sum()), n) for nm, p, n in
-                    zip(names, parts, [n_mass] + n_dof + list(rot.values()))]
-        gp = self.construct_gram_and_rhs_blockwise(orblib, rhs_only=True,
-                                                   chi2_w=w)
+            return [
+                (nm, float(p.sum()), n)
+                for nm, p, n in zip(names, parts, [n_mass, *n_dof, *list(rot.values())], strict=False)
+            ]
+        gp = self.construct_gram_and_rhs_blockwise(orblib, rhs_only=True, chi2_w=w)
         tags = gp.chi2_by_tag
         mass_r2 = (gp.A_mass @ w - gp.b_mass) ** 2
-        out = [("mass", float((gp.row0_vec @ w - gp.b0) ** 2 + mass_r2.sum()),
-                n_mass)]
+        out = [("mass", float((gp.row0_vec @ w - gp.b0) ** 2 + mass_r2.sum()), n_mass)]
         ap0 = self.n_intrinsic
         for si, k in enumerate(kin):
-            prj = mass_r2[ap0:ap0 + k.n_spatial_bins].sum()
+            prj = mass_r2[ap0 : ap0 + k.n_spatial_bins].sum()
             out.append((k.name, tags.get(f"set{si}/", 0.0) - prj, n_dof[si]))
             ap0 += k.n_spatial_bins
         out += [(nm, tags.get(f"{nm}/", 0.0), n) for nm, n in rot.items()]
         return out
 
-    def _solve_relative(self, orblib):
+    def _solve_relative(self, orblib: Any) -> tuple[np.ndarray, float, float, list[tuple[str, float, int]]]:  # noqa: C901, PLR0912, PLR0915  # shortcut: numerical kernel, refactor after regression harness exists
         """Pass 0 / pass 1 / delta-check driver for relative PM sets.
 
         Design: docs plan 2026-10-16-relative-pm-point-symmetrize §11.2.
@@ -3791,8 +3912,7 @@ class NNLS(WeightSolver):
         ``(weights, chi2_tot, chi2_kin, chi2_by_dataset)``.
         """
         if self.nnls_solver == "adelie":
-            txt = ("relative ProperMotions sets need nnls_solver scipy, admm "
-                   "or cvxopt, not adelie")
+            txt = "relative ProperMotions sets need nnls_solver scipy, admm or cvxopt, not adelie"
             self.logger.error(txt)
             raise NotImplementedError(txt)
         stars = self.system.get_unique_triaxial_visible_component()
@@ -3804,15 +3924,12 @@ class NNLS(WeightSolver):
         step_tol = float(self.settings.get("pm_recentre_step_tol", 0.05))
         max_rounds = int(self.settings.get("pm_recentre_max_rounds", 6))
         chi2_tol = self.settings.get("pm_recentre_chi2_tol")  # profile only
-        rank = gram and bool(self.settings.get("pm_recentre_rank_update",
-                                               True))
+        rank = gram and bool(self.settings.get("pm_recentre_rank_update", True))
         if mode not in ("frozen", "rebuild", "profile", "vp"):
-            txt = (f"pm_recentre_mode must be 'frozen', 'rebuild', 'profile' "
-                   f"or 'vp', not {mode!r}")
+            txt = f"pm_recentre_mode must be 'frozen', 'rebuild', 'profile' or 'vp', not {mode!r}"
             self.logger.error(txt)
             raise ValueError(txt)
-        if mode != "vp" and any(getattr(k, "statistic", "diag") == "laplace"
-                                for k in rel):
+        if mode != "vp" and any(getattr(k, "statistic", "diag") == "laplace" for k in rel):
             txt = "relative ProperMotions sets with statistic 'laplace' need pm_recentre_mode 'vp'"
             self.logger.error(txt)
             raise ValueError(txt)
@@ -3820,11 +3937,11 @@ class NNLS(WeightSolver):
             txt = "pm_recentre_mode 'vp' needs nnls_solver admm or cvxopt"
             self.logger.error(txt)
             raise ValueError(txt)
-        if (self.nnls_solver == "admm" and getattr(self, "admm_free_p", False)
-                and mode != "vp"):  # vp consumes pass 0's P regardless
+        if (
+            self.nnls_solver == "admm" and getattr(self, "admm_free_p", False) and mode != "vp"
+        ):  # vp consumes pass 0's P regardless
             # the extra pass reuses P, so it must survive the factorization
-            self.logger.info("relative PM: admm_free_p ignored (P is kept "
-                             "for the extra pass)")
+            self.logger.info("relative PM: admm_free_p ignored (P is kept for the extra pass)")
         self.pm_moments, self._rot_mass = {}, {}
         hold = contextlib.ExitStack()
         try:
@@ -3832,20 +3949,18 @@ class NNLS(WeightSolver):
             # chi2 read, not once per pass (~11.6 GB of datfil per model; the
             # files are removed in the finally below). getattr: test fakes
             # of the orblib have no such method
-            hold.enter_context(
-                getattr(orblib, "hold_decompressed", contextlib.nullcontext)())
+            hold.enter_context(getattr(orblib, "hold_decompressed", contextlib.nullcontext)())
             self._pm_moments_only, self._pm_freeze = True, False
             self._pm_profile = mode == "profile"
             prob = self._relative_build(orblib, gram)
             self._pm_moments_only = False
             # vp never reuses pass 0's P (its reads need only G, v, col and
             # b_max): factor it in place and drop it, -16 GB at omega Cen
-            w = self._relative_qp(prob, consume_p=(
-                mode == "vp" and self.nnls_solver == "admm"
-                and self.admm_precision == "float64"))[0]  # not ``w, _``: a
+            w = self._relative_qp(
+                prob, consume_p=(mode == "vp" and self.nnls_solver == "admm" and self.admm_precision == "float64")
+            )[0]  # not ``w, _``: a
             # bound ``_`` kept the solver and its 15 GB factor alive to the end
-            m_ref = {k.name: self._pm_model_mean(k.name, w)
-                     if k.start_mean is None else k.start_mean for k in rel}
+            m_ref = {k.name: self._pm_model_mean(k.name, w) if k.start_mean is None else k.start_mean for k in rel}
             mass0 = {k.name: w @ self.pm_moments[k.name]["n"] for k in rel}
             self._rot_mass = dict(mass0)
             for k in rel:
@@ -3856,28 +3971,25 @@ class NNLS(WeightSolver):
                 prob = self._relative_build(orblib, gram)
                 w, solver = self._relative_qp(prob)
             self._pm_freeze = True
-            ratio1 = {k.name: self._pm_dsq_over_sigsq(
-                k, self._pm_model_mean(k.name, w) - m_ref[k.name]) for k in rel}
+            ratio1 = {k.name: self._pm_dsq_over_sigsq(k, self._pm_model_mean(k.name, w) - m_ref[k.name]) for k in rel}
             frac = {n: float(np.mean(r > d_tol)) for n, r in ratio1.items()}
             extra = any(f > f_tol for f in frac.values())
-            self.logger.info(f"relative PM: fraction of apertures with "
-                             f"delta^2/sigma^2 > {d_tol}: {frac}; extra pass: "
-                             f"{extra}")
+            self.logger.info(
+                f"relative PM: fraction of apertures with delta^2/sigma^2 > {d_tol}: {frac}; extra pass: {extra}"
+            )
             m_used = m_ref
 
-            def step(w):  # max over sets of rms(m(w) - centre)
-                return max(float(np.sqrt(np.mean(
-                    (self._pm_model_mean(k.name, w) - m_used[k.name]) ** 2)))
-                    for k in rel)
+            def step(w: np.ndarray) -> float:  # max over sets of rms(m(w) - centre)
+                return max(float(np.sqrt(np.mean((self._pm_model_mean(k.name, w) - m_used[k.name]) ** 2))) for k in rel)
+
             steps = [step(w)]
 
-            def fitted_step():  # max over sets of rms(fitted centre shift)
-                return max(float(np.sqrt(np.mean(
-                    self.pm_moments[k.name]["s"] ** 2))) for k in rel)
+            def fitted_step() -> float:  # max over sets of rms(fitted centre shift)
+                return max(float(np.sqrt(np.mean(self.pm_moments[k.name]["s"] ** 2))) for k in rel)
+
             if mode == "profile":
                 extra = False
-                self._pm_centre = {k.name: np.array(m_ref[k.name], float)
-                                   for k in rel}
+                self._pm_centre = {k.name: np.array(m_ref[k.name], float) for k in rel}
                 self._pm_s_prev = {}
                 steps, n_solves, s_rounds = [], 0, []
                 # total chi2 (all rows, rotation rows included) after each
@@ -3895,15 +4007,16 @@ class NNLS(WeightSolver):
                     for k in rel:
                         k.shift_data(-m_used[k.name])
                     steps.append(fitted_step())
-                    s_rounds.append({k.name: self.pm_moments[k.name]["s"].copy()
-                                     for k in rel})
+                    s_rounds.append({k.name: self.pm_moments[k.name]["s"].copy() for k in rel})
                     self._pm_s_prev = s_rounds[-1]
                     chi2_moved.append(self._relative_chi2_total(prob, w))
                     if steps[-1] < step_tol:
                         stop = "step_tol"
-                        self.logger.info(f"relative PM: profile round {r}: rms "
-                                         f"centre shift {steps[-1]:.4g}; "
-                                         f"chi2 {chi2_moved[-1]:.8g}")
+                        self.logger.info(
+                            f"relative PM: profile round {r}: rms "
+                            f"centre shift {steps[-1]:.4g}; "
+                            f"chi2 {chi2_moved[-1]:.8g}"
+                        )
                         break
                     w, solver = self._relative_qp(prob, warm=solver)
                     n_solves += 1
@@ -3913,7 +4026,8 @@ class NNLS(WeightSolver):
                         f"relative PM: profile round {r}: rms centre shift "
                         f"{steps[-1]:.4g}; chi2 {chi2_solved[-2]:.8g} -> "
                         f"{chi2_moved[-1]:.8g} (centres) -> "
-                        f"{chi2_solved[-1]:.8g} (weights), gain {gain:.4g}")
+                        f"{chi2_solved[-1]:.8g} (weights), gain {gain:.4g}"
+                    )
                     if chi2_tol is not None and gain < float(chi2_tol):
                         stop = "chi2_tol"
                         break
@@ -3923,12 +4037,14 @@ class NNLS(WeightSolver):
                     prob = self._relative_build(orblib, gram, rhs_from=prob)
             elif mode == "vp":
                 extra = False
-                solve_vp = (self._solve_relative_vp_laplace if any(
-                    getattr(k, "statistic", "diag") == "laplace" for k in rel)
-                    else self._solve_relative_vp)
+                solve_vp = (
+                    self._solve_relative_vp_laplace
+                    if any(getattr(k, "statistic", "diag") == "laplace" for k in rel)
+                    else self._solve_relative_vp
+                )
                 w, c, vp_hist, stop = solve_vp(
-                    orblib, gram, prob, solver, w, m_ref, rel, max_rounds,
-                    1.0 if chi2_tol is None else float(chi2_tol))
+                    orblib, gram, prob, solver, w, m_ref, rel, max_rounds, 1.0 if chi2_tol is None else float(chi2_tol)
+                )
                 m_used = c
                 if not gram:  # the chi2 read below uses a matrix A
                     prob = self._relative_build(orblib, gram)
@@ -3939,15 +4055,16 @@ class NNLS(WeightSolver):
                 for r in range(1, max_rounds + 1):
                     if steps[-1] < step_tol:
                         break
-                    m_used = {k.name: self._pm_model_mean(k.name, w)
-                              for k in rel}
+                    m_used = {k.name: self._pm_model_mean(k.name, w) for k in rel}
                     for k in rel:
                         k.shift_data(-m_used[k.name])
                     # keep only ADMM's (z, u): drop the old P and factor
                     # (~8 GB each at n ~ 45000) before the next build
-                    warm = (SimpleNamespace(z_exit=solver.z_exit,
-                                            u_exit=solver.u_exit)
-                            if hasattr(solver, "z_exit") else None)
+                    warm = (
+                        SimpleNamespace(z_exit=solver.z_exit, u_exit=solver.u_exit)
+                        if hasattr(solver, "z_exit")
+                        else None
+                    )
                     solver = None
                     self._pm_freeze, self._pm_freeze_e = False, True
                     if rank:
@@ -3958,8 +4075,7 @@ class NNLS(WeightSolver):
                     self._pm_freeze, self._pm_freeze_e = True, False
                     w, solver = self._relative_qp(prob, warm=warm)
                     steps.append(step(w))
-                    self.logger.info(f"relative PM: rebuilt round {r}: rms "
-                                     f"step {steps[-1]:.4g}")
+                    self.logger.info(f"relative PM: rebuilt round {r}: rms step {steps[-1]:.4g}")
             elif extra:
                 m_used = {k.name: self._pm_model_mean(k.name, w) for k in rel}
                 for k in rel:
@@ -3971,15 +4087,13 @@ class NNLS(WeightSolver):
             if mode == "profile":
                 steps.append(fitted_step())
             if mode == "vp":
-                converged = stop in ("chi2_tol", "polish_tol",
-                                     "polish_lbfgsb_0")
+                converged = stop in ("chi2_tol", "polish_tol", "polish_lbfgsb_0")
                 n_rounds = len(vp_hist["phi"]) - 1
                 n_polish = len(vp_hist.get("polish_phi", []))
             else:
                 converged = bool(steps[-1] < step_tol)
                 n_rounds = n_solves if mode == "profile" else len(steps) - 1
-            self.pm_recentre_info = dict(
-                recentre_mode=mode, converged=converged, n_rounds=n_rounds)
+            self.pm_recentre_info = {"recentre_mode": mode, "converged": converged, "n_rounds": n_rounds}
             if mode == "vp":
                 self.pm_recentre_info["stop"] = stop
                 self.pm_recentre_info["n_polish"] = n_polish
@@ -3988,31 +4102,32 @@ class NNLS(WeightSolver):
                 # move; 'converged' keeps meaning the step criterion
                 self.pm_recentre_info["stop"] = stop
             if mode == "vp" and not converged:
-                self.logger.warning(f"relative PM: vp stopped ({stop}) after "
-                                    f"{n_rounds} steps, {n_polish} polish "
-                                    f"evaluations")
+                self.logger.warning(
+                    f"relative PM: vp stopped ({stop}) after {n_rounds} steps, {n_polish} polish evaluations"
+                )
             elif mode != "frozen" and not converged:
                 self.logger.warning(
                     f"relative PM: NOT converged after {max_rounds} {mode} "
-                    f"rounds (rms step {steps[-1]:.4g} >= {step_tol})")
+                    f"rounds (rms step {steps[-1]:.4g} >= {step_tol})"
+                )
             for name, c2, n in chi2:
-                self.logger.info(f"chi2/N {name}: {c2:.6g}/{n} = "
-                                 f"{c2 / max(n, 1):.4g}")
+                self.logger.info(f"chi2/N {name}: {c2:.6g}/{n} = {c2 / max(n, 1):.4g}")
             if mode == "profile":
-                diag_extra = dict(chi2_total_moved=np.array(chi2_moved),
-                                  chi2_total_solved=np.array(chi2_solved))
+                diag_extra = {"chi2_total_moved": np.array(chi2_moved), "chi2_total_solved": np.array(chi2_solved)}
             elif mode == "vp":
-                diag_extra = {f"vp_{key}": np.array(val)
-                              for key, val in vp_hist.items() if key != "c"}
-                diag_extra.update({f"{nm}_centre_steps": np.array(
-                    [x[nm] for x in vp_hist["c"]]) for nm in m_used})
+                diag_extra = {f"vp_{key}": np.array(val) for key, val in vp_hist.items() if key != "c"}
+                diag_extra.update({f"{nm}_centre_steps": np.array([x[nm] for x in vp_hist["c"]]) for nm in m_used})
             else:
                 diag_extra = {}
-            diag = dict(extra_pass=extra, step_rms=np.array(steps), **diag_extra,
-                        **self.pm_recentre_info,
-                        chi2_names=np.array([c[0] for c in chi2]),
-                        chi2=np.array([c[1] for c in chi2]),
-                        chi2_n=np.array([c[2] for c in chi2]))
+            diag = dict(
+                extra_pass=extra,
+                step_rms=np.array(steps),
+                **diag_extra,
+                **self.pm_recentre_info,
+                chi2_names=np.array([c[0] for c in chi2]),
+                chi2=np.array([c[1] for c in chi2]),
+                chi2_n=np.array([c[2] for c in chi2]),
+            )
             ap0 = 0
             for k in stars.kinematic_data:
                 n_ap = k.n_spatial_bins
@@ -4025,21 +4140,17 @@ class NNLS(WeightSolver):
                     if mode == "profile":
                         diag[f"{nm}_s_final"] = mom["s"]
                         # (rounds, n_ap, 2): each round's fitted centre shift
-                        diag[f"{nm}_s_rounds"] = np.array(
-                            [x[nm] for x in s_rounds] + [mom["s"]])
-                    diag[f"{nm}_mhat"] = (np.einsum("o,oak->ak", w, mom["ghat"])
-                                          - mom["dhat"])
+                        diag[f"{nm}_s_rounds"] = np.array([x[nm] for x in s_rounds] + [mom["s"]])
+                    diag[f"{nm}_mhat"] = np.einsum("o,oak->ak", w, mom["ghat"]) - mom["dhat"]
                     diag[f"{nm}_dsq_over_sigsq_pass1"] = ratio1[nm]
-                    diag[f"{nm}_dsq_over_sigsq"] = self._pm_dsq_over_sigsq(
-                        k, m_model - m_used[nm])
-                    mge = self.projected_masses[ap0:ap0 + n_ap]
+                    diag[f"{nm}_dsq_over_sigsq"] = self._pm_dsq_over_sigsq(k, m_model - m_used[nm])
+                    mge = self.projected_masses[ap0 : ap0 + n_ap]
                     diag[f"{nm}_mass_ratio"] = (w @ mom["n"]) / mge
                     diag[f"{nm}_mass_mge"] = mge
                     diag[f"{nm}_mass_pass0"] = mass0[nm]
                     if k.rotation_rows is not None:
                         diag[f"{nm}_rot_mass"] = self._rotation_mass(k, ap0)
-                        diag[f"{nm}_rot_normalisation"] = (
-                            k.rotation_rows.normalisation)
+                        diag[f"{nm}_rot_normalisation"] = k.rotation_rows.normalisation
                 ap0 += n_ap
             np.savez(f"{self.direc_with_ml}recentre_shifts.npz", **diag)
         finally:

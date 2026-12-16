@@ -9,6 +9,7 @@ import logging
 
 import dynamite as dyn
 from dynamite import mges as mge
+from typing import Any
 
 class System(object):
     """The physical system being modelled
@@ -2121,14 +2122,12 @@ class StellarBlackHolesMGE(DarkComponent):
         if self.parameters:
             super().validate(par=self.par_names)
 
-    def validate_parset(self, par):
+    def validate_parset(self, par: dict[str, float]) -> bool:
         # raw values: log10 for logarithmic parameters, any finite value is ok
-        log = {self.get_parname(p.name): p.logarithmic
-               for p in self.parameters or []}
-        return all(np.isfinite(v) and (log.get(k) or v > 0.)
-                   for k, v in par.items())
+        log = {self.get_parname(p.name): p.logarithmic for p in self.parameters or []}
+        return all(np.isfinite(v) and (log.get(k) or v > 0.0) for k, v in par.items())
 
-    def scaled_mge(self, parset):
+    def scaled_mge(self, parset: Any) -> "mge.MGE":
         """The profile's MGE with ``mscale``/``rscale`` applied [Msun/pc^2]
 
         Parameters
@@ -2142,12 +2141,12 @@ class StellarBlackHolesMGE(DarkComponent):
         a new ``dyn.mges.MGE`` object (``self.mge_pot`` is not modified)
 
         """
-        names = [f'{p}-{self.name}' for p in self.par_names]
-        keys = parset.colnames if hasattr(parset, 'colnames') else parset
-        ms, rs = (float(parset[n]) if n in keys else 1. for n in names)
+        names = [f"{p}-{self.name}" for p in self.par_names]
+        keys = parset.colnames if hasattr(parset, "colnames") else parset
+        ms, rs = (float(parset[n]) if n in keys else 1.0 for n in names)
         scaled = copy.deepcopy(self.mge_pot)
-        scaled.data['I'] = scaled.data['I'] * ms / rs**2
-        scaled.data['sigma'] = scaled.data['sigma'] * rs
+        scaled.data["I"] = scaled.data["I"] * ms / rs**2
+        scaled.data["sigma"] = scaled.data["sigma"] * rs
         return scaled
 
 
