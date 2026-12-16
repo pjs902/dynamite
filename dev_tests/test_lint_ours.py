@@ -18,8 +18,10 @@ The repo does not use uv, so the tools run pinned through uvx:
     uvx vulture@2.16 dynamite/ dev_tests/ scripts/ lint/vulture_whitelist.py --min-confidence 0
 
 ty resolves imports from the interpreter given by DYNAMITE_LINT_PYTHON (default: the
-one running pytest); it needs numpy, scipy, astropy, h5py, pyyaml, matplotlib, pytest
-and jaxtyping installed. Run from the repo root: pytest dev_tests/test_lint_ours.py
+one running pytest). It needs DYNAMITE's requirements.txt (botorch and adelie may be left
+out) plus pytest, jaxtyping and beartype; the ty baseline was made with numpy 2.3.5,
+scipy 1.18.1, astropy 8.0.3, Python 3.12, and other stub versions can move its counts.
+Run from the repo root: pytest dev_tests/test_lint_ours.py
 """
 
 import ast

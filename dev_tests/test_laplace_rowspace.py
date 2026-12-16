@@ -139,7 +139,7 @@ def test_accumulator_drops_all_zero_rows(tmp_path):
     acc = NormalEquationAccumulator(5)
     acc.drop_zero_rows = True
     acc.add(np.asfortranarray(A), b)
-    np.testing.assert_allclose(np.triu(acc.G), np.triu(ref.G), rtol=1e-14)
+    np.testing.assert_allclose(np.triu(acc.G), np.triu(ref.G), rtol=1e-14)  # ty: ignore[no-matching-overload]
     np.testing.assert_allclose(acc.v, ref.v, rtol=1e-14)
     assert acc.b_sq_sum == pytest.approx(ref.b_sq_sum)
     assert acc.rows_used == 5
@@ -174,7 +174,7 @@ def test_dropped_rows_keep_their_data_term():
     acc = NormalEquationAccumulator(5, chi2_w=w)
     acc.drop_zero_rows = True
     acc.add(np.asfortranarray(A), b)
-    np.testing.assert_allclose(np.triu(acc.G), np.triu(ref.G), rtol=1e-14)
+    np.testing.assert_allclose(np.triu(acc.G), np.triu(ref.G), rtol=1e-14)  # ty: ignore[no-matching-overload]
     np.testing.assert_allclose(acc.v, ref.v, rtol=1e-14)
     assert acc.b_sq_sum == pytest.approx(ref.b_sq_sum, rel=1e-14)
     assert acc.b_max == ref.b_max
@@ -205,7 +205,7 @@ def test_dropped_rows_with_a_working_set_and_vp_terms(order):
         acc.add(np.asarray(A, order=order), b)
         out.append(acc)
     ref, acc = out
-    np.testing.assert_allclose(np.triu(acc.G), np.triu(ref.G[np.ix_(S, S)]), rtol=1e-14)  # ty: ignore[not-subscriptable]
+    np.testing.assert_allclose(np.triu(acc.G), np.triu(ref.G[np.ix_(S, S)]), rtol=1e-14)  # ty: ignore[not-subscriptable, no-matching-overload]
     np.testing.assert_allclose(acc.diag_full, np.diag(ref.G), rtol=1e-14)  # ty: ignore[no-matching-overload]
     for k in ("v", "g", "line_q"):
         np.testing.assert_allclose(getattr(acc, k), getattr(ref, k), rtol=1e-14)

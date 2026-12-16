@@ -456,7 +456,7 @@ def _rel_block(pm, orb, centre, w_proj, prj=(1e5, 1.5e5, 2e5), relative_block=Tr
         o, _, rows = fake._relative_pm_block(pm, obs, err, orb, 0, prj)
     else:
         o, _, rows = fake._laplace_pm_block(pm, np.reshape(obs, (3, NB, NB)), orb, prj, 0)
-    return (np.reshape(o, (3, -1)), np.reshape(rows, (N_ORBS, 3, -1)), np.sum(lin, axis=0))
+    return (np.reshape(o, (3, -1)), np.reshape(rows, (N_ORBS, 3, -1)), np.sum(lin, axis=0))  # ty: ignore[no-matching-overload]
 
 
 def _stat(obs, rows, lin, w):

@@ -2,6 +2,7 @@
  "dynamite/kinematics.py::pm_shift_basis::no-matching-overload": 1,
  "dynamite/model.py::AllModels.get_orblib_parameters::unsound-return": 1,
  "dynamite/model_iterator.py::PooledModelIterator::incompatible-method-override": 1,
+ "dynamite/model_iterator.py::PooledModelIterator::invalid-argument-type": 1,
  "dynamite/model_iterator.py::PooledModelIterator::missing-union-attribute": 11,
  "dynamite/orblib.py::LegacyOrbitLibrary._ensure_chunked_start_files::unsupported-operator": 6,
  "dynamite/orblib.py::LegacyOrbitLibrary.abort_chunked_build::no-matching-overload": 1,
@@ -23,7 +24,6 @@
  "dynamite/weight_solvers.py::NNLS._lap_working_set::not-subscriptable": 1,
  "dynamite/weight_solvers.py::NNLS._laplace_pm_block::not-subscriptable": 1,
  "dynamite/weight_solvers.py::NNLS._laplace_pm_block::possibly-unresolved-reference": 10,
- "dynamite/weight_solvers.py::NNLS._pm_fit_shift::no-matching-overload": 1,
  "dynamite/weight_solvers.py::NNLS._relative_chi2::not-subscriptable": 2,
  "dynamite/weight_solvers.py::NNLS._relative_chi2::unsound-return": 1,
  "dynamite/weight_solvers.py::NNLS._relative_pm_block::not-subscriptable": 1,
@@ -34,7 +34,6 @@
  "dynamite/weight_solvers.py::NNLS._solve_relative_vp::unsound-return": 2,
  "dynamite/weight_solvers.py::NNLS._solve_relative_vp::unsupported-operator": 1,
  "dynamite/weight_solvers.py::NNLS._solve_relative_vp_laplace::invalid-assignment": 3,
- "dynamite/weight_solvers.py::NNLS._vp_fit_centres::no-matching-overload": 1,
  "dynamite/weight_solvers.py::NormalEquationAccumulator.__init__::missing-union-attribute": 1,
  "dynamite/weight_solvers.py::NormalEquationAccumulator.add::invalid-argument-type": 6,
  "dynamite/weight_solvers.py::NormalEquationAccumulator.add::missing-union-attribute": 4

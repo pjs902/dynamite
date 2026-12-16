@@ -35,7 +35,7 @@ def test_finalize_matches_a_materialized_computation():
         P, q, col, b_max = acc.finalize()
         G = A.T @ A
         col_ref = np.sqrt(np.abs(np.diag(G)))
-        assert np.allclose(acc.G, G, rtol=1e-12, atol=1e-12), n_orbs
+        assert np.allclose(acc.G, G, rtol=1e-12, atol=1e-12), n_orbs  # ty: ignore[invalid-argument-type]
         assert np.allclose(col, col_ref, rtol=1e-13), n_orbs
         assert np.allclose(P, G / np.outer(col_ref, col_ref), rtol=1e-12), n_orbs
         assert np.allclose(q, -(A.T @ b) / (col_ref * b_max), rtol=1e-12), n_orbs
@@ -50,7 +50,7 @@ def test_finalize_mirror_is_exactly_symmetric():
         acc = NormalEquationAccumulator(n_orbs)
         acc.add(rng.standard_normal((20, n_orbs)), rng.standard_normal(20))
         acc.finalize()
-        assert np.array_equal(acc.G, acc.G.T), (n_orbs, block)  # ty: ignore[missing-union-attribute]
+        assert np.array_equal(acc.G, acc.G.T), (n_orbs, block)  # ty: ignore[missing-union-attribute, invalid-argument-type]
     print("test_finalize_mirror_is_exactly_symmetric: OK")
 
 
