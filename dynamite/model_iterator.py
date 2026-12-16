@@ -1211,7 +1211,14 @@ class PooledModelIterator(ModelInnerIterator):
                 continue
             b1 = os.path.join(mod_dir, "datfil/begin.dat")
             b2 = os.path.join(mod_dir, "datfil/beginbox.dat")
-            if not (os.path.isfile(b1) and os.path.isfile(b2)):
+            have_ics = os.path.isfile(b1) and os.path.isfile(b2)
+            # ICs depend on the potential: files from another parset in a reused directory are regenerated
+            if (
+                not have_ics
+                or not dyn_orblib.LegacyOrbitLibrary(
+                    config=self.config, mod_dir=mod_dir, parset=mod.parset
+                ).ics_match_settings()
+            ):
                 ics_jobs.append((mod_dir, mod.parset))
         if len(ics_jobs) > 1 and mp_set.get("parallel_start_grid", True):
             n_ic_workers = min(len(ics_jobs), max(1, total_cores // 4), 8)

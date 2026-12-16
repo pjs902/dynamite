@@ -98,6 +98,7 @@ def check_stale_ics_are_detected(lib):
     conditions for the old grid. The Fortran then either refuses them with
     "Not so many orbits" or integrates the wrong starting points.
     """
+    lib._stamp_ics_parset()  # trees seeded before the parset stamp have none
     assert lib.ics_match_settings(), \
         'the seeded tree should match its own config; the rest is moot'
     for key in ('nE', 'nI2', 'nI3', 'dithering'):
@@ -106,6 +107,59 @@ def check_stale_ics_are_detected(lib):
         assert not lib.ics_match_settings(), f'stale ICS not detected for {key}'
         lib.settings[key] = keep
     assert lib.ics_match_settings(), 'checks did not restore the settings'
+    # ICs depend on the potential: another parset's, or unstamped, must not match
+    stamp = os.path.join(lib.mod_dir, 'datfil', 'begin_parset.md5')
+    with open(stamp, 'w') as f:
+        f.write('0' * 32)
+    assert not lib.ics_match_settings(), 'ICs of another parset not detected'
+    os.remove(stamp)
+    assert not lib.ics_match_settings(), 'ICs without a parset stamp not detected'
+    lib._stamp_ics_parset()
+    assert lib.ics_match_settings()
+
+
+def check_stale_merged_refused(lib):
+    """Merged library files are reused only under this model's parset hash."""
+    datfil = os.path.join(lib.mod_dir, 'datfil')
+    md5 = os.path.join(datfil, 'orblib_parset.md5')
+    marker = os.path.join(datfil, 'tube_box_done')
+    keep = open(md5).read() if os.path.isfile(md5) else None
+    had_marker = os.path.isfile(marker)
+    try:
+        # a foreign hash must stay refused even after update_orblib_flags
+        # recreates the marker from file presence (next Configuration load)
+        with open(md5, 'w') as f:
+            f.write('0' * 32)
+        for _ in range(2):
+            open(marker, 'a').close()
+            assert not lib._orblib_marker_matches_parset(), 'foreign library reused'
+            assert os.path.isfile(md5), 'mismatch dropped the hash; next load would trust it'
+        with open(md5, 'w') as f:
+            f.write(lib._orblib_parset_hash())
+        lib._refuse_stale_merged(datfil, lib.chunk_kinds())  # own hash: reuse
+        for stored in ('0' * 32, None):
+            if stored is None:
+                os.remove(md5)
+            else:
+                with open(md5, 'w') as f:
+                    f.write(stored)
+            try:
+                lib._refuse_stale_merged(datfil, lib.chunk_kinds())
+            except RuntimeError as e:
+                assert 'Refusing' in str(e), str(e)
+            else:
+                raise AssertionError(f'stale merged files reused (stored hash {stored})')
+    finally:
+        if had_marker:
+            open(marker, 'a').close()
+        elif os.path.isfile(marker):
+            os.remove(marker)
+        if keep is None:
+            if os.path.isfile(md5):
+                os.remove(md5)
+        else:
+            with open(md5, 'w') as f:
+                f.write(keep)
 
 
 def check_truncated_losvd_is_named(lib):
@@ -140,6 +194,7 @@ def main():
     lib = make_orblib('user_test_config_ml_dither2.yaml')
     check_chunking_refused_when_unsafe(lib)
     check_stale_ics_are_detected(lib)
+    check_stale_merged_refused(lib)
     check_failed_read_is_clean(lib)
     check_truncated_losvd_is_named(lib)
     check_real_read_still_works(lib)

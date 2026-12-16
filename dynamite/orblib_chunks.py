@@ -234,7 +234,9 @@ def merge_files(chunk_files, out_file, kind, n_orbits=None):
                 while rem > 0:
                     chunk = src.read(min(buf_bytes, rem))
                     if not chunk:
-                        break
+                        raise ValueError(
+                            f'{out_file}: {path} ended {rem} bytes before its '
+                            'framed length - it changed during the merge')
                     dst.write(chunk)
                     rem -= len(chunk)
         dst.write(footer)

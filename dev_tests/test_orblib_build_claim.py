@@ -42,6 +42,21 @@ def main():
         assert obj.claim_orblib_build() is True, "stale lock should be retaken"
         obj.release_orblib_build_claim()
 
+        # locks record "host pid"; a dead pid on this host is stale, any pid on
+        # another host cannot be checked and must count as live
+        import socket
+        with open(lock_path, "w") as f:
+            f.write(f"{socket.gethostname()} {dead_pid}")
+        assert obj._orblib_lock_is_stale(lock_path) is True
+        with open(lock_path, "w") as f:
+            f.write(f"not-{socket.gethostname()} {dead_pid}")
+        assert obj._orblib_lock_is_stale(lock_path) is False
+        os.remove(lock_path)
+        assert obj.claim_orblib_build() is True
+        with open(lock_path) as f:
+            assert f.read() == f"{socket.gethostname()} {os.getpid()}"
+        obj.release_orblib_build_claim()
+
         print("test_orblib_build_claim: all checks passed")
 
 

@@ -8,6 +8,7 @@ import re
 import subprocess
 import shlex
 import shutil
+import socket
 import sys
 import logging
 import time
@@ -27,7 +28,10 @@ from dynamite import _fast_orblib
 from dynamite import start_grid
 from dynamite.constants import PARSEC_KM
 from typing import Any
-from collections.abc import Generator
+from collections.abc import Generator, Sequence
+
+# parset hash of the start files (begin.dat, beginbox.dat) in datfil/
+_ICS_PARSET_FILE = "begin_parset.md5"
 
 
 def _bzip2_cmd(decompress: bool = False) -> str:  # noqa: FBT001, FBT002  # positional callers (tests); signature frozen
@@ -407,8 +411,11 @@ class LegacyOrbitLibrary(OrbitLibrary):
         True: marker + matching parset hash on disk -> reuse is safe.
         Missing hash file (pre-hash libraries): trust once and stamp it,
         so the next comparison is meaningful.
-        Mismatch: delete marker + hash so the caller rebuilds; the merge
-        overwrites the stale outputs atomically. Chunk/input files untouched.
+        Mismatch: delete the marker so the caller rebuilds, but keep the hash:
+        ``Model.update_orblib_flags`` recreates the marker from file presence,
+        and a missing hash would then be trusted. The rebuild refuses the stale
+        merged outputs (:meth:`_refuse_stale_merged`) until they are deleted.
+        Chunk/input files untouched.
         """
         hashfile = self.mod_dir + "datfil/orblib_parset.md5"
         current = self._orblib_parset_hash()
@@ -430,7 +437,6 @@ class LegacyOrbitLibrary(OrbitLibrary):
                 "parameters (parset hash mismatch) - discarding marker, "
                 "will rebuild.")
             os.remove(self.mod_dir + "datfil/tube_box_done")
-            os.remove(hashfile)
             return False
         return True
 
@@ -485,7 +491,58 @@ class LegacyOrbitLibrary(OrbitLibrary):
                 f"dithering={s['dithering']}). Regenerating them."
             )
             return False
+        # The ICs depend on the potential, i.e. on every orbit-library
+        # parameter; directories are reused across parameter sets, so a
+        # missing stamp counts as a mismatch.
+        try:
+            with open(self.mod_dir + "datfil/" + _ICS_PARSET_FILE) as f:
+                stamp = f.read().strip()
+        except FileNotFoundError:
+            stamp = None
+        if stamp != self._orblib_parset_hash():
+            self.logger.warning(
+                f"{path} was not generated for this model's parameters "
+                f"({_ICS_PARSET_FILE} {'missing' if stamp is None else 'differs'}). "
+                "Regenerating initial conditions."
+            )
+            return False
         return True
+
+    def _stamp_ics_parset(self) -> None:
+        """Record which parameter set the start files in datfil/ belong to."""
+        with open(f"{self.mod_dir}datfil/{_ICS_PARSET_FILE}", "w") as f:
+            f.write(self._orblib_parset_hash())
+
+    def _refuse_stale_merged(self, datfil: str, kinds: Sequence[str]) -> None:
+        """Raise if merged library files in ``datfil`` may belong to another parameter set.
+
+        Merged files are kept (not re-merged) when present, so they must carry
+        this model's ``orblib_parset.md5``; a missing or different hash means
+        they cannot be trusted.
+        """
+        present = [
+            f
+            for root in ("orblib", "orblibbox")
+            for kind in kinds
+            for f in (os.path.join(datfil, f"{root}_{kind}.dat"), os.path.join(datfil, f"{root}_{kind}.dat.bz2"))
+            if os.path.isfile(f)
+        ]
+        if not present:
+            return
+        try:
+            with open(os.path.join(datfil, "orblib_parset.md5")) as f:
+                stored = f.read().strip()
+        except FileNotFoundError:
+            stored = None
+        if stored != self._orblib_parset_hash():
+            text = (
+                f"{datfil} holds merged orbit-library files built for "
+                f"{'an unrecorded' if stored is None else 'a different'} parameter "
+                f"set ({', '.join(os.path.basename(f) for f in present)}). Refusing "
+                "to reuse them; delete them to rebuild this library."
+            )
+            self.logger.error(text)
+            raise RuntimeError(text)
 
     def claim_orblib_build(self):
         """Atomically claim responsibility for building this orbit library.
@@ -516,7 +573,7 @@ class LegacyOrbitLibrary(OrbitLibrary):
         tmp_path = f"{lock_path}.{os.getpid()}.tmp"
         try:
             with open(tmp_path, "w") as f:
-                f.write(str(os.getpid()))
+                f.write(f"{socket.gethostname()} {os.getpid()}")
             for _ in range(2):  # one retry, after clearing a stale lock
                 try:
                     os.link(tmp_path, lock_path)
@@ -547,9 +604,20 @@ class LegacyOrbitLibrary(OrbitLibrary):
         """Whether the process that owns ``lock_path`` is no longer alive."""
         try:
             with open(lock_path) as f:
-                pid = int(f.read().strip())
-        except (OSError, ValueError):
+                fields = f.read().split()
+            pid = int(fields[-1])  # "host pid"; old locks hold only the pid
+        except (OSError, ValueError, IndexError):
             return True  # unreadable/corrupt lock: treat as stale
+        if len(fields) > 1 and fields[0] != socket.gethostname():
+            # shortcut: a pid on another host cannot be checked from here, so the
+            # lock counts as live; remove it by hand if that host's job is gone
+            if getattr(self, "_remote_lock_warned", None) != lock_path:  # once, not every poll
+                self._remote_lock_warned = lock_path
+                self.logger.warning(
+                    f"{lock_path} is held by pid {pid} on host {fields[0]}; cannot "
+                    "check it from here, treating it as live."
+                )
+            return False
         try:
             os.kill(pid, 0)
         except ProcessLookupError:
@@ -1021,6 +1089,7 @@ class LegacyOrbitLibrary(OrbitLibrary):
             f"Calculating initial conditions for {self.mod_dir} in action space (initial_conditions: actions)."
         )
         start_grid.write_start_files(self.settings, self.mod_dir)
+        self._stamp_ics_parset()
         self.logger.info("...done.")
 
     @restores_cwd
@@ -1032,12 +1101,17 @@ class LegacyOrbitLibrary(OrbitLibrary):
         cmd = self.legacy_directory
         bar = "_bar" if self.system.is_bar_disk_system() else ""
         cmd += f"/orbitstart{bar} < infil/orbstart.in >> datfil/orbstart.log"
+        # orbitstart opens these with status="new"; they are being regenerated
+        for stale in ("orbstart.dat", "begin.dat", "beginbox.dat"):
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(f"datfil/{stale}")
         p = subprocess.run(
             cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, shell=True
         )
         os.chdir(cur_dir)
         log_file = f"Logfile: {self.mod_dir}datfil/orbstart.log."
         if not p.stdout.decode("UTF-8"):
+            self._stamp_ics_parset()
             self.logger.info(
                 f"...done - orbitstart{bar} exit code {p.returncode}. {log_file}"
             )
@@ -1122,6 +1196,7 @@ class LegacyOrbitLibrary(OrbitLibrary):
             # nothing left to do.
             done = [f"datfil/{fileroot}_{kind}.dat.bz2" for kind in kinds]
             if all(os.path.isfile(f) for f in done):
+                self._refuse_stale_merged("datfil", kinds)
                 self.logger.debug(
                     f"{self.mod_dir}: {fileroot} already merged by a "
                     "concurrent model, discarding this process' chunks."
@@ -1194,6 +1269,7 @@ class LegacyOrbitLibrary(OrbitLibrary):
         if not self.claim_orblib_build():
             return {"status": "claimed_elsewhere"}
         try:
+            self._refuse_stale_merged(f"{self.mod_dir}datfil", self.chunk_kinds())
             family_bounds = self.family_chunk_bounds(tag_prefix=tag_prefix)
             self.create_fortran_input_orblib(self.mod_dir + "infil/", family_bounds=family_bounds)
             stars = self.stars
@@ -1292,6 +1368,7 @@ class LegacyOrbitLibrary(OrbitLibrary):
                     for kind in kinds
                 )
                 if done_ready:
+                    self._refuse_stale_merged(datfil, kinds)
                     orblib_chunks.remove_chunks(datfil, fileroot, tags, kinds)
                     return []
                 merged_files = orblib_chunks.merge_chunks(

@@ -106,6 +106,8 @@ OURS_FUNCS: dict[str, tuple[str, ...]] = {
         "_concat_chunk_logs",
         "LegacyOrbitLibrary._ensure_chunked_start_files",
         "LegacyOrbitLibrary._install_merged_chunks",
+        "LegacyOrbitLibrary._stamp_ics_parset",
+        "LegacyOrbitLibrary._refuse_stale_merged",
     ),
     "dynamite/orblib_chunks.py": (
         "_named_profile_weights",

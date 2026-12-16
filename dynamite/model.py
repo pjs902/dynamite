@@ -788,7 +788,10 @@ class AllModels(object):
         """Save the all_models table
 
         """
-        self.table.write(self.filename, format='ascii.ecsv', overwrite=True)
+        # write + rename: a kill mid-write must not truncate the table
+        tmp = f'{self.filename}.tmp{os.getpid()}'
+        self.table.write(tmp, format='ascii.ecsv', overwrite=True)
+        os.replace(tmp, self.filename)
         self.logger.debug(f'Model table written to file {self.filename}')
 
     def get_best_n_models(self, n=10, which_chi2=None):
