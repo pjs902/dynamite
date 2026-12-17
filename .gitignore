@@ -65,3 +65,5 @@ docs/tutorial_notebooks/FCC167_output/
 
 # Compiled C acceleration library (rebuilt automatically or via make)
 dynamite/libfast_orblib.so
+dynamite/libmf_nnls.so
+dynamite/libqp_gram.so

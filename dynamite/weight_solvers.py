@@ -883,10 +883,27 @@ class _AdmmPolish:
         if self.failed is not None and np.array_equal(supp, self.failed):
             return None
         self.attempts += 1
-        out = self._attempt(np.flatnonzero(supp))
+        out = self._attempt(np.flatnonzero(supp), z)
         if out is None:
             self.failed = supp
         return out
+
+    def _initial_pd_support(
+        self, S: np.ndarray, z: np.ndarray | None
+    ) -> tuple[np.ndarray, tuple[np.ndarray, float]] | None:
+        """Solve on ``S``; if rank-deficient (collinear dust), backtrack by top-``z`` mass."""
+        sol = _solve_on_support(self.C, self.d, S, self.q, self.a, self.m, self.rho)
+        if sol is not None or z is None or S.size <= 1:
+            return (S, sol) if sol is not None else None
+        order = S[np.argsort(z[S])[::-1]]
+        k = min(S.size // 2, 2000)
+        while k >= 1:
+            cand = np.sort(order[:k])
+            sol = _solve_on_support(self.C, self.d, cand, self.q, self.a, self.m, self.rho)
+            if sol is not None:
+                return cand, sol
+            k //= 2
+        return None
 
     def _next_support(
         self, S: np.ndarray, S_keep: np.ndarray, lam: np.ndarray, seen: set[bytes]
@@ -906,7 +923,7 @@ class _AdmmPolish:
                 return None
             k = k // 2 if k > 1 else 0
 
-    def _attempt(self, S: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
+    def _attempt(self, S: np.ndarray, z: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray] | None:
         """Primal-dual active set from support S with Cauchy-backtracking on rank-deficient adds.
 
         Tries bulk-adding all ``lam < 0`` orbits first; if ``dpotrf`` fails on weak KL / near-collinear
@@ -914,9 +931,10 @@ class _AdmmPolish:
         submatrix of the previous PD matrix and is guaranteed PD). Stops when certified, or returns None
         on cycling or after ``max_rounds``.
         """
-        sol = _solve_on_support(self.C, self.d, S, self.q, self.a, self.m, self.rho)
-        if sol is None:
+        init = self._initial_pd_support(S, z)
+        if init is None:
             return None
+        S, sol = init
         seen: set[bytes] = set()
         for rd in range(self.max_rounds):
             if S.tobytes() in seen:
@@ -1891,7 +1909,7 @@ class NNLS(WeightSolver):
         self.logger = logging.getLogger(f"{__name__}.{__class__.__name__}")
         if nnls_solver is None:
             nnls_solver = self.settings["nnls_solver"]
-        assert nnls_solver in ["scipy", "cvxopt", "adelie", "admm"], (
+        assert nnls_solver in ["scipy", "cvxopt", "adelie", "admm", "mf_wseqp", "wseqp"], (
             "Unknown nnls_solver"
         )
         self.nnls_solver = nnls_solver
@@ -2144,7 +2162,106 @@ class NNLS(WeightSolver):
                 f"gram_syrk_dtype: {self.gram_syrk_dtype!r} is blocked; only "
                 "'float64' is allowed (float32 gave chi2 = NaN on the real "
                 "omega Cen library, turbo audit 10, weight-solving F3).")
+        self.mf_wseqp_tol = float(self.settings.get("mf_wseqp_tol", 1.0e-10))
+        self.mf_wseqp_precision = str(self.settings.get("mf_wseqp_precision", "mixed"))
+        self.mf_wseqp_max_rounds = int(self.settings.get("mf_wseqp_max_rounds", 40))
+        self.mf_wseqp_max_add = int(self.settings.get("mf_wseqp_max_add", -1))
+        self.wseqp_tol = float(self.settings.get("wseqp_tol", 1.0e-10))
+        self.wseqp_max_rounds = int(self.settings.get("wseqp_max_rounds", 40))
+        self.wseqp_max_add = int(self.settings.get("wseqp_max_add", -1))
         self.get_observed_mass_constraints()
+
+    def _solve_mf_wseqp(self, orblib: Any) -> tuple[np.ndarray, float, float]:
+        """Solve NNLS via Matrix-Free Compact-A exact-KKT ``MF-WSEQP`` (zero 45k Gram)."""
+        from dynamite import _mf_nnls  # noqa: PLC0415
+
+        cfg = _mf_nnls.MfSolverConfig(
+            tol=self.mf_wseqp_tol,
+            precision=self.mf_wseqp_precision,
+            max_rounds=self.mf_wseqp_max_rounds,
+            max_add=self.mf_wseqp_max_add,
+        )
+        res = _mf_nnls.solve_matrix_free(self, orblib, cfg)
+        self.logger.info(
+            f"MF-WSEQP ({cfg.precision}): certified={res.certified}, "
+            f"gap={res.gap:.3e}, nnz={res.nnz}, rounds={res.rounds}, "
+            f"load={res.load_s:.2f}s, solve={res.solve_s:.2f}s "
+            f"(G={res.gram_sub_s:.2f}s, C={res.chol_sub_s:.2f}s, Sp={res.spmv_s:.2f}s)"
+        )
+        self.solver_info = {
+            "solver": "mf_wseqp",
+            "precision": cfg.precision,
+            "certified": res.certified,
+            "polish_gap": res.gap,
+            "rounds": res.rounds,
+            "max_support": res.max_support,
+            "nnz": res.nnz,
+            "load_s": res.load_s,
+            "solve_s": res.solve_s,
+            "gram_sub_s": res.gram_sub_s,
+            "chol_sub_s": res.chol_sub_s,
+            "spmv_s": res.spmv_s,
+        }
+        if not res.certified:
+            self.logger.warning(f"MF-WSEQP did NOT certify KKT gap <= {cfg.tol:.1e} (gap={res.gap:.3e}).")
+        return res.weights, res.chi2_tot, res.chi2_kin
+
+    def _solve_wseqp(self, orblib: Any) -> tuple[np.ndarray, Any]:
+        """Solve Gram-form QP via Cholesky-free exact-KKT ``WSEQP`` (zero 45k Cholesky)."""
+        from dynamite import _qp_gram  # noqa: PLC0415
+
+        gram_problem = None
+        if self.gram_blockwise:
+            gram_problem = self.construct_gram_and_rhs_blockwise(orblib, in_place=False)
+            P, q = gram_problem.P, gram_problem.q
+            col_norm, b_max = gram_problem.col_norm, gram_problem.b_max
+        else:
+            A, b = self.construct_nnls_matrix_and_rhs(orblib)
+            A_rest, b_rest = A[1:], b[1:]
+            col_norm = np.linalg.norm(A_rest, axis=0)
+            col_norm[col_norm == 0] = 1.0
+            b_max = max(float(np.max(np.abs(b_rest))), 1.0)
+            A_norm = A_rest / col_norm
+            P = np.dot(A_norm.T, A_norm)
+            q = -np.dot(A_norm.T, b_rest / b_max)
+
+        d_reg: np.ndarray | float = 0.0
+        if getattr(self, "ridge_kl", None) is not None:
+            d_reg = self._ridge_kl_diag(orblib, col_norm)
+        elif self.ridge_lambda > 0.0:
+            d_reg = float(self.ridge_lambda * np.mean(np.diag(P)))
+        self._ridge_shift = d_reg
+
+        cfg = _qp_gram.WseqpConfig(
+            tol=self.wseqp_tol,
+            max_rounds=self.wseqp_max_rounds,
+            max_add=self.wseqp_max_add,
+        )
+        prob = _qp_gram.WseqpProblem(
+            P=P,
+            q=q,
+            d_reg=d_reg,
+            eq_coeff=b_max / col_norm,
+            eq_rhs=float(self.total_mass),
+            chi2_scale=float(b_max) ** 2,
+        )
+        res = _qp_gram.solve_gram_wseqp(prob, cfg)
+        weights = res.x * b_max / col_norm
+        self.logger.info(
+            f"WSEQP: certified={res.certified}, gap={res.gap:.3e}, nnz={res.nnz}, "
+            f"rounds={res.rounds}, elapsed={res.elapsed_s:.2f}s (chol={res.chol_s:.2f}s)"
+        )
+        self.solver_info = {
+            "solver": "wseqp",
+            "certified": res.certified,
+            "polish_gap": res.gap,
+            "rounds": res.rounds,
+            "max_support": res.max_support,
+            "nnz": res.nnz,
+            "elapsed_s": res.elapsed_s,
+            "chol_s": res.chol_s,
+        }
+        return weights, gram_problem
 
     def get_observed_mass_constraints(self):
         """Get aperture+intrinsic mass constraints from MGE
@@ -5092,18 +5209,20 @@ class NNLS(WeightSolver):
             # either.
             gram_streaming = (
                 self.gram_blockwise
-                and self.nnls_solver in ("cvxopt", "admm")
+                and self.nnls_solver in ("cvxopt", "admm", "wseqp")
                 and self.stream_reads
             )
+            mf_streaming = self.nnls_solver == "mf_wseqp"
             # chi2_kinmap needs the library exactly as assembly received it.
             # Assembly restores the edge bins it zeroes, but streaming frees
             # each set's histograms and float32 rewrites hist.y in place.
             orblib_reusable = (
                 not adelie_streaming
                 and not gram_streaming
+                and not mf_streaming
                 and self.nnls_dtype != np.float32
             )
-            if not adelie_streaming and not gram_streaming:
+            if not adelie_streaming and not gram_streaming and not mf_streaming:
                 orblib.read_vel_histograms()  # sets orblib.vel_histograms,
                 # orblib.intrinsic_masses, and
                 # orblib.projected_masses
@@ -5353,6 +5472,22 @@ class NNLS(WeightSolver):
                     weights = _nan_weights_after_solver_error(
                         e, orblib, "ADMM", self.logger
                     )
+            elif self.nnls_solver == "mf_wseqp":
+                mf_chi2_tot, mf_chi2_kin = np.nan, np.nan
+                try:
+                    weights, mf_chi2_tot, mf_chi2_kin = self._solve_mf_wseqp(orblib)
+                except Exception as e:
+                    weights = _nan_weights_after_solver_error(
+                        e, orblib, "MF-WSEQP", self.logger
+                    )
+            elif self.nnls_solver == "wseqp":
+                gram_problem = None
+                try:
+                    weights, gram_problem = self._solve_wseqp(orblib)
+                except Exception as e:
+                    weights = _nan_weights_after_solver_error(
+                        e, orblib, "WSEQP", self.logger
+                    )
             else:
                 text = "Unknown nnls_solver"
                 self.logger.error(text)
@@ -5409,7 +5544,10 @@ class NNLS(WeightSolver):
                     # it rather than letting the two peaks stack - the adelie
                     # branch drops `problem` for exactly this reason.
                     del mass_resid, solver
-                elif self.nnls_solver in ("cvxopt", "admm") and self.gram_blockwise:
+                elif self.nnls_solver == "mf_wseqp":
+                    chi2_tot = float(mf_chi2_tot)
+                    chi2_kin = float(mf_chi2_kin)
+                elif self.nnls_solver in ("cvxopt", "admm", "wseqp") and self.gram_blockwise:
                     # chi2 from the Gram form, no pass over A: chi2_rest =
                     # w'Gw - 2 w'v + ||b_rest||^2 (mass + kinematic rows
                     # together, raw scale - NOT the column-normalized P/q),
