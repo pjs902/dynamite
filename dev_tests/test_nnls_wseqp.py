@@ -61,6 +61,11 @@ def test_config_reader_accepts_wseqp_keys() -> None:
     config_reader._check_weight_solver_keys(settings)
     with pytest.raises(ValueError, match="unknown key"):
         config_reader._check_weight_solver_keys({"mf_wseqp_typo_key": 1})
+    from dynamite import weight_solvers as ws
+
+    kl_cfg = {"ridge_mode": "pearson_kl_mrad", "ridge_kl_lambda": 10.0}
+    assert ws._ridge_kl_settings(kl_cfg, 0.0, "mf_wseqp") == {"lambda": 10.0, "floor": 1e-5}
+    assert ws._ridge_kl_settings(kl_cfg, 0.0, "wseqp") == {"lambda": 10.0, "floor": 1e-5}
 
 
 @pytest.mark.skipif(not _qp_gram.available(), reason="libqp_gram.so not built")

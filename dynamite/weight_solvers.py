@@ -979,8 +979,8 @@ def _ridge_kl_settings(settings: dict[str, Any], ridge_lambda: float, solver: st
     if ridge_lambda > 0:
         msg = "ridge_mode replaces ridge_lambda: set one of them, not both"
         raise ValueError(msg)
-    if solver not in ("admm", "cvxopt"):
-        msg = f"ridge_mode needs nnls_solver admm or cvxopt, not {solver!r}"
+    if solver not in ("admm", "cvxopt", "mf_wseqp", "wseqp"):
+        msg = f"ridge_mode needs nnls_solver admm or cvxopt (or mf_wseqp/wseqp), not {solver!r}"
         raise ValueError(msg)
     prior = settings.get("ridge_kl_prior", "mass_radmass")
     if prior != "mass_radmass":
@@ -2078,10 +2078,10 @@ class NNLS(WeightSolver):
                 "admm_free_p=True has no effect without gram_blockwise=True; "
                 "the materialized-A path needs A after the solve anyway."
             )
-        if self.gram_blockwise and nnls_solver not in ("cvxopt", "admm"):
+        if self.gram_blockwise and nnls_solver not in ("cvxopt", "admm", "wseqp"):
             self.logger.warning(
                 f"gram_blockwise=True has no effect for nnls_solver="
-                f"'{nnls_solver}' (only 'cvxopt' and 'admm' use the Gram "
+                f"'{nnls_solver}' (only 'cvxopt', 'admm', and 'wseqp' use the Gram "
                 "path); ignoring."
             )
         # Optional float32 mode: roughly halves the memory of the orbit
