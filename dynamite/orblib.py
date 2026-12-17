@@ -194,6 +194,7 @@ class LegacyOrbitLibrary(OrbitLibrary):
         # {(src .bz2, decompressed file): decompressed file} kept for reuse inside hold_decompressed
         self._held = None
         self._held_walks = None
+        self._held_bufs = None  # {pm file: its bytes in RAM}, inside hold_decompressed only
         self.stars = self.system.get_unique_triaxial_visible_component()
         self.n_hist1d = len(
             [
@@ -2024,7 +2025,9 @@ class LegacyOrbitLibrary(OrbitLibrary):
 
         A streamed solve reads the same multi-GB archives once per aperture
         group; inside this context each is decompressed once and the file
-        reused (the temp name is process-unique). All held files are removed
+        reused (the temp name is process-unique). Each ``*_pm_hist`` file is
+        also read into RAM once (R2: about 14 GB at omega Cen, held until exit)
+        instead of re-mapped and re-read per group. All held files are removed
         on exit, whether or not the body raised.
         """
         if self._held is not None:  # nested: the outer context owns the files
@@ -2032,11 +2035,12 @@ class LegacyOrbitLibrary(OrbitLibrary):
             return
         self._held = {}
         self._held_walks = {}
+        self._held_bufs = {}
         try:
             yield
         finally:
             held, self._held = self._held, None
-            self._held_walks = None
+            self._held_walks = self._held_bufs = None
             for f_name in held.values():
                 with contextlib.suppress(FileNotFoundError):
                     os.remove(f_name)
@@ -2394,11 +2398,17 @@ class LegacyOrbitLibrary(OrbitLibrary):
             every record in the file, scatter only kept apertures. Never
             pass a subset AS ap_global.
         """
-        buf = np.memmap(fname, dtype=np.uint8, mode="r")
-        try:
-            buf._mmap.madvise(mmap.MADV_SEQUENTIAL)
-        except (AttributeError, OSError):
-            pass
+        held_bufs = getattr(self, "_held_bufs", None)
+        if held_bufs is not None:  # hold_decompressed: one read per file per solve (R2)
+            if fname not in held_bufs:
+                held_bufs[fname] = np.fromfile(fname, dtype=np.uint8)
+            buf = held_bufs[fname]
+        else:
+            buf = np.memmap(fname, dtype=np.uint8, mode="r")
+            try:
+                buf._mmap.madvise(mmap.MADV_SEQUENTIAL)
+            except (AttributeError, OSError):
+                pass
         ap_global = np.asarray(ap_global)
         n_ap_file = ap_global.size
         n_pairs = norb * n_ap_file
@@ -2420,7 +2430,9 @@ class LegacyOrbitLibrary(OrbitLibrary):
             walk = self._pm_walk_load(fname, norb, n_ap_file)
         if walk is None:
             try:
-                if _fast_orblib.available() and isinstance(fname, (str, os.PathLike)):
+                if _fast_orblib.available() and held_bufs is not None:  # bytes already in RAM
+                    start, ivmin0, ivmin1, n0, nv = _fast_orblib.walk_pm_records(buf, n_pairs)
+                elif _fast_orblib.available() and isinstance(fname, (str, os.PathLike)):
                     start, ivmin0, ivmin1, n0, nv = _fast_orblib.walk_pm_records_file(
                         fname, n_pairs
                     )

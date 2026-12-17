@@ -45,6 +45,7 @@ TY_BASELINE = "lint/ty_baseline_ours.json"
 
 CLEAN: tuple[str, ...] = (
     "dev_tests/test_admm_mixed_precision.py",
+    "dev_tests/test_admm_polish.py",
     "dev_tests/test_admm_relaxation.py",
     "dev_tests/test_array_contracts.py",
     "dev_tests/test_combine_mirror_aperture_locality.py",
@@ -136,6 +137,10 @@ OURS_FUNCS: dict[str, tuple[str, ...]] = {
         "_row_feeder",
         "_select_rows_cols",
         "_kkt_gap_bounds",
+        "_chol_matvec",
+        "_potrs_upper",
+        "_solve_on_support",
+        "_AdmmPolish",
         "_lap_rowspace_kappa",
         "NNLS._laplace_pm_block",
         "NNLS._solve_laplace",

@@ -196,6 +196,10 @@ if os.path.isfile(_SO_PATH):
         ]
         _lib.pack_kin_block_and_nnz_f64_c.restype = None
 
+        for _nm, _tp in (("pack_kin_block_strided_f32_c", _f32p), ("pack_kin_block_strided_f64_c", _f64p)):
+            getattr(_lib, _nm).argtypes = [_tp, *[ctypes.c_int64] * 5, _f64p, _f64p, _i32p]
+            getattr(_lib, _nm).restype = None
+
         _lib.sparse_ata_upper_rows_f64_c.argtypes = [_f64p, ctypes.c_int64, _i64p, ctypes.c_int64, _f64p]
         _lib.sparse_ata_upper_rows_f64_c.restype = None
 
@@ -647,6 +651,36 @@ def pack_kin_block_and_nnz_f64(
         src.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
         int(src.shape[0]),
         int(src.shape[1]),
+        int(r0),
+        int(m),
+        e.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        out_C.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        rnnz.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+    )
+    return rnnz
+
+
+def pack_kin_block_strided(
+    base: Float[np.ndarray, "o ..."], r0: int, m: int, econ: Float[np.ndarray, " m"], out_C: F64Mat
+) -> Int[np.ndarray, " m"]:
+    """``pack_kin_block_and_nnz_*`` on ``np.moveaxis(base, -1, 1).reshape(n_orbs, -1)`` without that copy.
+
+    ``base``: C-ordered (n_orbs, nvx, nvy, n_ap), f32 or f64. Bit-identical output and row nnz.
+    """
+    if not base.flags["C_CONTIGUOUS"] or base.dtype not in (np.float32, np.float64) or base.ndim < 3:  # noqa: PLR2004  # (n_orbs, ..., n_ap)
+        raise IndexError("pack_kin_block_strided: base must be C-contiguous f32/f64 (n_orbs, ..., n_ap)")
+    n_orbs, n_ap = base.shape[0], base.shape[-1]
+    n_v = int(np.prod(base.shape[1:-1]))
+    _check_pack(base.reshape(n_orbs, -1), r0, m, np.ascontiguousarray(econ, dtype=np.float64), out_C)
+    rnnz = np.empty(int(m), dtype=np.int32)
+    e = np.ascontiguousarray(econ, dtype=np.float64)
+    f32 = base.dtype == np.float32
+    fn = _loaded().pack_kin_block_strided_f32_c if f32 else _loaded().pack_kin_block_strided_f64_c
+    fn(
+        base.ctypes.data_as(ctypes.POINTER(ctypes.c_float if f32 else ctypes.c_double)),
+        int(n_orbs),
+        n_v,
+        int(n_ap),
         int(r0),
         int(m),
         e.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),

@@ -583,6 +583,56 @@ void pack_kin_block_and_nnz_f64_c(
     free(inv_e);
 }
 
+/* pack_kin_block_and_nnz_*_c straight from the strided proper-motion view: logical
+   src[o, flat] with flat = ap * n_v + v reads base[o, v, ap] of the C-ordered
+   (n_orbs, n_v, n_ap) array (n_v = nvx * nvy), i.e. orb_kins = moveaxis(base, 3, 1)
+   reshaped, without materialising that copy. Same arithmetic (x * (1/e)) and row-nnz
+   count as the contiguous pack, so the block is bit-identical. */
+#define PACK_STRIDED(NAME, T)                                                        \
+void NAME(const T *base, int64_t n_orbs, int64_t n_v, int64_t n_ap,                 \
+          int64_t r0, int64_t m, const double *econ,                                 \
+          double *out_C, int32_t *row_nnz)                                           \
+{                                                                                    \
+    double *inv_e = (double *)malloc((size_t)m * sizeof(double));                    \
+    int64_t *off = (int64_t *)malloc((size_t)m * sizeof(int64_t));                   \
+    for (int64_t i = 0; i < m; i++) {                                                \
+        int64_t flat = r0 + i, ap = flat / n_v;                                      \
+        off[i] = (flat - ap * n_v) * n_ap + ap;                                      \
+        inv_e[i] = (econ[i] != 0.0) ? (1.0 / econ[i]) : 0.0;                         \
+        row_nnz[i] = 0;                                                              \
+    }                                                                                \
+    const int64_t stride_o = n_v * n_ap;                                             \
+    _Pragma("omp parallel")                                                          \
+    {                                                                                \
+        int32_t *loc = (int32_t *)calloc((size_t)m, sizeof(int32_t));                \
+        const int64_t OB = 64, IB = 64;                                              \
+        _Pragma("omp for schedule(static)")                                          \
+        for (int64_t o0 = 0; o0 < n_orbs; o0 += OB) {                                \
+            int64_t o1 = (o0 + OB < n_orbs) ? (o0 + OB) : n_orbs;                    \
+            for (int64_t i0 = 0; i0 < m; i0 += IB) {                                 \
+                int64_t i1 = (i0 + IB < m) ? (i0 + IB) : m;                          \
+                for (int64_t o = o0; o < o1; o++) {                                  \
+                    const T *srow = base + o * stride_o;                             \
+                    for (int64_t i = i0; i < i1; i++) {                              \
+                        double v = (double)srow[off[i]] * inv_e[i];                  \
+                        out_C[i * n_orbs + o] = v;                                   \
+                        if (v != 0.0) loc[i]++;                                      \
+                    }                                                                \
+                }                                                                    \
+            }                                                                        \
+        }                                                                            \
+        _Pragma("omp critical")                                                      \
+        {                                                                            \
+            for (int64_t i = 0; i < m; i++) row_nnz[i] += loc[i];                    \
+        }                                                                            \
+        free(loc);                                                                   \
+    }                                                                                \
+    free(off);                                                                       \
+    free(inv_e);                                                                     \
+}
+PACK_STRIDED(pack_kin_block_strided_f32_c, float)
+PACK_STRIDED(pack_kin_block_strided_f64_c, double)
+
 int64_t active_cols_rows_f64_c(
     const double *A, int64_t n,
     const int64_t *rows, int64_t m_sel,

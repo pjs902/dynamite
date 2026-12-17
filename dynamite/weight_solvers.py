@@ -327,19 +327,32 @@ def _feed_kin_chunks(  # noqa: PLR0913  # signature frozen (behaviour-preserving
     si: Any = None,
 ) -> None:
     """Feed one kinematic set (or aperture group) ``src`` of shape
-    ``(n_orbs, n_set_rows)`` to ``acc`` in ``gram_chunk_rows`` slices."""
-    n_orbs, n_set_rows = src.shape
+    ``(n_orbs, n_set_rows)`` to ``acc`` in ``gram_chunk_rows`` slices.
+
+    A 4D ``src`` is a ProperMotions ``orb_kins`` (n_orbs, n_ap, nvx, nvy), rows in its
+    reshape order. When it is the moveaxis view of a C-ordered (n_orbs, nvx, nvy, n_ap)
+    array the C pack reads it in place (no strided copy, R1); otherwise it is reshaped.
+    """
+    n_orbs = src.shape[0]
+    n_set_rows = src.size // n_orbs
     step = ws.gram_chunk_rows or n_set_rows
     use_c_pack = (
         _fast_orblib.available()
         and src.dtype in (np.float32, np.float64)
-        and src.flags["C_CONTIGUOUS"]
         and getattr(ws, "gram_active_cols", True)
         and not np.any(econ_kin_i == 0)
     )
-    pack_fn = (
-        _fast_orblib.pack_kin_block_and_nnz_f32 if src.dtype == np.float32 else _fast_orblib.pack_kin_block_and_nnz_f64
-    )
+    base = np.moveaxis(src, 1, 3) if src.ndim == 4 else src  # noqa: PLR2004  # (n_orbs, n_ap, nvx, nvy)
+    if use_c_pack and base.flags["C_CONTIGUOUS"] and not src.flags["C_CONTIGUOUS"]:
+        src, pack_fn = base, _fast_orblib.pack_kin_block_strided
+    else:
+        src = src.reshape(n_orbs, -1)  # a view if contiguous, else the full copy (the path before R1)
+        use_c_pack = use_c_pack and src.flags["C_CONTIGUOUS"]
+        pack_fn = (
+            _fast_orblib.pack_kin_block_and_nnz_f32
+            if src.dtype == np.float32
+            else _fast_orblib.pack_kin_block_and_nnz_f64
+        )
     block_bufs = {}
     for r0 in range(0, n_set_rows, step):
         r1 = min(r0 + step, n_set_rows)
@@ -776,6 +789,114 @@ def _kkt_gap_bounds(
     return gap_sc, gap_lin
 
 
+def _chol_matvec(C: Float[np.ndarray, "p p"], x: Float[np.ndarray, " p"], rho: float) -> Float[np.ndarray, " p"]:
+    """``P x`` from the lower factor C of P + rho I: C (C' x) - rho x (dtrmv only; C's other triangle is not C)."""
+    return dtrmv(C, dtrmv(C, x, lower=1, trans=1), lower=1) - rho * x
+
+
+def _potrs_upper(U: Float[np.ndarray, "k k"], b: Float[np.ndarray, " k"]) -> Float[np.ndarray, " k"]:
+    return dpotrs(U, b.reshape(-1, 1), lower=0)[0].ravel()
+
+
+def _solve_on_support(  # noqa: PLR0913  # the KKT system's pieces
+    C: Float[np.ndarray, "p p"],
+    d: Float[np.ndarray, " p"],
+    S: np.ndarray,
+    q: Float[np.ndarray, " p"],
+    a: Float[np.ndarray, " p"],
+    m: float,
+    rho: float,
+) -> tuple[np.ndarray, float] | None:
+    """``min .5 x'Px + q'x, a'x = m`` over the orbits S, the others held at 0; None if P_SS is not PD.
+
+    P_SS is gathered from the strict upper triangle of C, which ``dpotrf(lower=1)`` leaves
+    holding P (ridge included, rho not), plus the saved diagonal ``d``. One step of iterative
+    refinement against the full P (via the factor identity) cleans up the direct solve.
+    """
+    U = C.T[np.ix_(S, S)].T  # F view, U[i, j] = C[S_i, S_j]: upper triangle = P_SS
+    np.fill_diagonal(U, d[S])
+    U, info = dpotrf(U, lower=0, clean=0, overwrite_a=1)
+    if info:
+        return None
+    aS, qS = a[S], q[S]
+    y2 = _potrs_upper(U, aS)
+    s = float(aS @ y2)
+    y1 = _potrs_upper(U, qS)
+    nu = -(m + float(aS @ y1)) / s
+    xS = -(y1 + nu * y2)
+    x = np.zeros(q.size)
+    x[S] = xS
+    r = _chol_matvec(C, x, rho)[S] + qS + nu * aS  # stationarity residual on S
+    y3 = _potrs_upper(U, r)
+    dnu = (float(aS @ xS) - m - float(aS @ y3)) / s
+    return xS - (y3 + dnu * y2), nu + dnu
+
+
+class _AdmmPolish:
+    """Certified direct finish of :class:`AdmmNonNegSolver` (OSQP-style polishing, R3).
+
+    Every ``every`` iterations the z-support is compared with the previous check. Once it has
+    not changed, the equality-constrained QP on that support is solved directly
+    (:func:`_solve_on_support`); orbits that come out <= 0 are dropped and it is re-solved
+    (at most 3 rounds). The result is accepted only if the KKT gap of :func:`_kkt_gap_bounds`,
+    in chi2 units, is <= ``tol``. Mapping to its convention: w~ = a x (sum w~ = m),
+    col~ = 1/a, half-gradient (P x - shift x + q) / a, shift = the ridge already in P; chi2 =
+    ``chi2_scale`` * (x'Px + 2q'x) + const. A failed attempt leaves ADMM's (z, u) untouched,
+    so the fallback is plain ADMM, bit for bit.
+    """
+
+    every = 10
+    max_attempts = 8
+
+    def __init__(
+        self, C: np.ndarray, d: np.ndarray, q: np.ndarray, a: np.ndarray, m: float, rho: float, **kw: float
+    ) -> None:
+        self.C, self.d, self.q, self.a, self.m, self.rho = C, d, q, a, m, rho
+        self.tol, self.scale, self.shift = kw["tol"], kw["chi2_scale"], kw["ridge_shift"]
+        self.last: np.ndarray | None = None
+        self.failed: np.ndarray | None = None
+        self.attempts, self.gap = 0, np.inf
+
+    def step(self, z: np.ndarray, it: int) -> tuple[np.ndarray, np.ndarray] | None:
+        """(x, u) when the support is stable and the polished point is certified, else None."""
+        if it % self.every or self.attempts >= self.max_attempts:
+            return None
+        supp, last, self.last = z > 0, self.last, z > 0
+        if last is None or not np.array_equal(supp, last) or not supp.any():
+            return None
+        if self.failed is not None and np.array_equal(supp, self.failed):
+            return None
+        self.attempts += 1
+        out = self._attempt(np.flatnonzero(supp))
+        if out is None:
+            self.failed = supp
+        return out
+
+    def _attempt(self, S: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
+        for _ in range(3):
+            sol = _solve_on_support(self.C, self.d, S, self.q, self.a, self.m, self.rho)
+            if sol is None:
+                return None
+            xS, nu = sol
+            if np.all(xS > 0):
+                break
+            S = S[xS > 0]
+            if not S.size:
+                return None
+        else:
+            return None
+        x = np.zeros(self.q.size)
+        x[S] = xS
+        g = _chol_matvec(self.C, x, self.rho) + self.q  # P x + q, ridge included
+        a = self.a
+        self.gap = self.scale * min(_kkt_gap_bounds((g - self.shift * x) / a, a * x, 1.0 / a, self.shift, self.m))
+        if not self.gap <= self.tol:
+            return None
+        lam = g + nu * a  # multipliers of x >= 0; ADMM's scaled dual at the fixed point is -lam / rho
+        lam[S] = 0.0
+        return x, -lam / self.rho
+
+
 def _admm_info(solver: Any) -> dict[str, Any]:
     """ADMM outcome for the weight file's meta, so convergence is on record even with logging off."""
     return {
@@ -784,6 +905,8 @@ def _admm_info(solver: Any) -> dict[str, Any]:
         "admm_iterations": int(solver.iterations),
         "admm_r_pri": float(solver.r_pri),
         "admm_r_dual": float(solver.r_dual),
+        "admm_polished": bool(getattr(solver, "polished", False)),
+        "admm_polish_gap": float(getattr(solver, "polish_gap", np.nan)),
     }
 
 
@@ -1767,6 +1890,10 @@ class NNLS(WeightSolver):
         self._ridge_shift = 0.0
         self.admm_max_iters = int(self.settings.get("admm_max_iters", 4000))
         self.admm_tol = float(self.settings.get("admm_tol", 1e-11))
+        # admm_polish_gap (chi2 units; default None = off): finish ADMM by a direct solve on
+        # the stabilised support, kept only if its KKT gap is <= this (_AdmmPolish, R3).
+        pg = self.settings.get("admm_polish_gap", None)
+        self.admm_polish_gap = None if pg is None else float(pg)
         # admm_free_p (gram_blockwise only): destroy P inside the solver by
         # factoring M = P + rho*I IN PLACE, then recover chi2's quadratic
         # form from the Cholesky factor alone (see AdmmNonNegSolver.
@@ -2461,16 +2588,15 @@ class NNLS(WeightSolver):
                         b_kin_i = np.zeros(obs_kins.size, dtype=np.float64)
                         np.divide(con_kin_i, econ_kin_i, out=b_kin_i,
                                   where=econ_kin_i != 0)
-                        src = orb_kins.reshape(n_orbs, -1)  # group-sized
-                        _feed_kin_chunks(
-                            self, acc, src, econ_kin_i, b_kin_i, row_lo,
+                        _feed_kin_chunks(  # orb_kins itself: packed in place, no strided copy
+                            self, acc, orb_kins, econ_kin_i, b_kin_i, row_lo,
                             prof=prof, si=si,
                         )
                         # O6 lesson: drop EVERY reference before the next group
                         # read, else the buffer stays resident and the transient
                         # drifts back up.
                         orblib.vel_histograms[si] = None
-                        del orb_kins, src, ghist, prj_block
+                        del orb_kins, ghist, prj_block
                 idx_row = idx_row + n_ap * n_cons_ap
                 idx_ap_start += n_ap
                 continue
@@ -2533,12 +2659,11 @@ class NNLS(WeightSolver):
                     b_kin_i = np.zeros(obs_kins.size, dtype=np.float64)
                     np.divide(con_kin_i, econ_kin_i, out=b_kin_i,
                               where=econ_kin_i != 0)
-                    src = orb_kins.reshape(n_orbs, -1)  # group-sized, small
-                    _feed_kin_chunks(
-                        self, acc, src, econ_kin_i, b_kin_i, row_lo,
+                    _feed_kin_chunks(  # orb_kins itself: packed in place, no strided copy
+                        self, acc, orb_kins, econ_kin_i, b_kin_i, row_lo,
                         prof=prof, si=si,
                     )
-                    del orb_kins, src, ghist
+                    del orb_kins, ghist
                 idx_row = idx_row + n_ap * n_cons_ap
                 idx_ap_start += n_ap
                 continue
@@ -3785,6 +3910,9 @@ class NNLS(WeightSolver):
                 z0=None if warm is None else warm.z_exit,
                 u0=None if warm is None else warm.u_exit,
                 factor_in_place=consume_p,
+                polish_tol=getattr(self, "admm_polish_gap", None),
+                chi2_scale=float(prob["b_max"]) ** 2,
+                ridge_shift=self._ridge_shift,
                 **eq,
             )
             if consume_p:
@@ -4955,6 +5083,9 @@ class NNLS(WeightSolver):
                         logger=self.logger,
                         factor_in_place=free_p,
                         precision=self.admm_precision,
+                        polish_tol=getattr(self, "admm_polish_gap", None),
+                        chi2_scale=float(b_max) ** 2,
+                        ridge_shift=self._ridge_shift,
                     )
                     # With factor_in_place, C IS the old P buffer: every
                     # other reference to P must die NOW or nothing is freed.
@@ -5422,6 +5553,12 @@ class AdmmNonNegSolver:
         used only if the caller wants heartbeats in the future; currently
         unused internally beyond being accepted (kept symmetric with
         CvxoptNonNegSolver's signature).
+    polish_tol : float, optional
+        None (default): plain ADMM. Otherwise finish by a certified direct
+        solve on the stabilised support (:class:`_AdmmPolish`), accepted when
+        its KKT gap is <= polish_tol in chi2 units, chi2 = chi2_scale *
+        (x'Px + 2q'x) + const; ridge_shift = the diagonal ridge already in P.
+        float64 only.
 
     Attributes
     ----------
@@ -5470,6 +5607,9 @@ class AdmmNonNegSolver:
         precision="float64",
         z0=None,
         u0=None,
+        polish_tol=None,
+        chi2_scale=1.0,
+        ridge_shift=0.0,
     ):
         if precision not in ("float64", "float32"):
             raise ValueError(
@@ -5534,6 +5674,8 @@ class AdmmNonNegSolver:
             P_np = np.array(P_np, order="F", dtype=np.float32)
         else:
             P_np = np.array(P_np, order="F", copy=True)  # the ONE extra p x p
+        # diag(P) before rho: with the factor's untouched upper triangle it is P again (polish)
+        p_diag = P_np.diagonal().astype(float) if polish_tol is not None else None
         P_np.flat[:: p + 1] += self.rho
         _p_buffer = P_np  # only to verify the in-place promise below
         # NOTE: dpotrf/dpotrs are the double-only wrappers (f32 input is
@@ -5581,6 +5723,11 @@ class AdmmNonNegSolver:
         u = np.zeros(p) if u0 is None else np.asarray(u0, dtype=float).copy()
         w = z.copy()
         r_pri = r_dual = np.inf
+        polish = None
+        if polish_tol is not None and precision == "float64":
+            polish = _AdmmPolish(C, p_diag, q_np, a_np, m, self.rho, tol=float(polish_tol),
+                                 chi2_scale=float(chi2_scale), ridge_shift=float(ridge_shift))
+        self.polished, self.polish_gap, self.polish_attempts = False, np.nan, 0
         it = 0
         for it in range(1, int(max_iters) + 1):
             r = _msolve(self.rho * (z - u) - q_np)
@@ -5601,11 +5748,19 @@ class AdmmNonNegSolver:
             r_dual /= scale
             if r_pri < tol and r_dual < tol:
                 break
+            done = None if polish is None else polish.step(z, it)
+            if done is not None:  # certified optimum: KKT gap <= polish_tol (chi2 units)
+                z, u = done
+                w = z
+                self.polished = True
+                break
+        if polish is not None:
+            self.polish_gap, self.polish_attempts = polish.gap, polish.attempts
         self.elapsed = time.time() - t0
         self.iterations = it
         self.r_pri = r_pri
         self.r_dual = r_dual
-        self.success = bool(r_pri < tol and r_dual < tol)
+        self.success = bool(r_pri < tol and r_dual < tol) or self.polished
         self.status = "optimal" if self.success else "unknown"
         # Which iterate to hand back. z carries the exact zeros but only w
         # satisfies the equality: they agree only in the limit r_pri -> 0,
@@ -5636,7 +5791,9 @@ class AdmmNonNegSolver:
             f"rho={self.rho:.6e}, alpha={self.alpha:.3f}, "
             f"precision={self.precision}, "
             f"r_pri={self.r_pri:.3e}, "
-            f"r_dual={self.r_dual:.3e}, elapsed={self.elapsed:.2f}s"
+            f"r_dual={self.r_dual:.3e}, elapsed={self.elapsed:.2f}s, "
+            f"polished={self.polished} (gap={self.polish_gap:.3g}, "
+            f"attempts={self.polish_attempts})"
         )
         if not self.success:
             log.warning(
