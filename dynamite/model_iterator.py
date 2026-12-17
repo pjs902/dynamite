@@ -1096,11 +1096,12 @@ class PooledModelIterator(ModelInnerIterator):
         oc = os.path.join(datfil, f"{fileroot}{tag}.dat_orbclass.out")
         if os.path.isfile(oc):
             os.remove(oc)
+        settings = self.config.settings
         env = None
-        if self.config.settings.multiprocessing_settings.get("qgrid_light_only", False):
+        if settings.multiprocessing_settings.get("qgrid_light_only", False):
             env = os.environ.copy()
             env["DYNAMITE_QGRID_LIGHT_ONLY"] = "1"
-        integrator = str(self.config.settings.orblib_settings.get("integrator", "dop853")).strip().lower()
+        integrator = str(settings.orblib_settings.get("integrator", "dop853")).strip().lower()
         if integrator != "dop853":
             if env is None:
                 env = os.environ.copy()

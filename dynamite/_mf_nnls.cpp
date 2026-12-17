@@ -369,11 +369,15 @@ int load_pm_file_streaming(
                     return -6;
                 }
                 int32_t nb = *reinterpret_cast<const int32_t*>(base + pos);
-                if (nb < 0 || (nb & 7) != 0 || pos + 8 + static_cast<size_t>(nb) > file_bytes) {
+                int64_t len0 = static_cast<int64_t>(i_max0 - i_min0 + 1);
+                int64_t len1 = static_cast<int64_t>(i_max1 - i_min1 + 1);
+                int64_t cnt = len0 * len1;
+                if (nb < 0 || (static_cast<int64_t>(nb) != cnt * 8 && static_cast<int64_t>(nb) != cnt * 4) ||
+                    pos + 8 + static_cast<size_t>(nb) > file_bytes) {
                     munmap(const_cast<uint8_t*>(base), file_bytes);
                     return -7;
                 }
-                int64_t nv = nb >> 3;
+                int64_t nv = cnt;
                 if (ap_row_base[a] >= 0 && nv > 0) {
                     tot_recs++;
                     tot_vals += static_cast<uint64_t>(nv);
@@ -391,7 +395,7 @@ int load_pm_file_streaming(
     out.recs.resize(tot_recs);
     out.vals.resize(tot_vals);
 
-    // Pass 2: 16-core OpenMP parallel parse + double->float conversion!
+    // Pass 2: 16-core OpenMP parallel parse + self-describing float64/float32 -> float conversion!
 #pragma omp parallel for schedule(dynamic, 32)
     for (int64_t o = 0; o < n_orbs; ++o) {
         size_t p = orb_byte_off[o];
@@ -404,20 +408,30 @@ int load_pm_file_streaming(
             p += 24;
             if (i_min0 <= i_max0 && i_min1 <= i_max1) {
                 int32_t nb = *reinterpret_cast<const int32_t*>(base + p);
-                int64_t nv = nb >> 3;
-                const double* src = reinterpret_cast<const double*>(base + p + 4);
-                p += 8 + static_cast<size_t>(nb);
-
                 int64_t len0 = static_cast<int64_t>(i_max0 - i_min0 + 1);
-                int64_t len1 = (len0 > 0) ? (nv / len0) : 0;
+                int64_t len1 = static_cast<int64_t>(i_max1 - i_min1 + 1);
+                int64_t nv = len0 * len1;
+                bool is_f32 = (static_cast<int64_t>(nb) == nv * 4);
+                const uint8_t* payload = base + p + 4;
+                p += 8 + static_cast<size_t>(nb);
 
                 if (ap_row_base[a] >= 0 && nv > 0) {
                     float* dst = out.vals.data() + vpos;
                     double psum_d = 0.0;
-                    for (int64_t i = 0; i < nv; ++i) {
-                        float fv = static_cast<float>(src[i]);
-                        dst[i] = fv;
-                        psum_d += static_cast<double>(fv);
+                    if (is_f32) {
+                        const float* src_f = reinterpret_cast<const float*>(payload);
+                        for (int64_t i = 0; i < nv; ++i) {
+                            float fv = src_f[i];
+                            dst[i] = fv;
+                            psum_d += static_cast<double>(fv);
+                        }
+                    } else {
+                        const double* src_d = reinterpret_cast<const double*>(payload);
+                        for (int64_t i = 0; i < nv; ++i) {
+                            float fv = static_cast<float>(src_d[i]);
+                            dst[i] = fv;
+                            psum_d += static_cast<double>(fv);
+                        }
                     }
                     if (prj_o) prj_o[a] = static_cast<float>(psum_d);
                     PMRec& rec = out.recs[rpos++];
@@ -431,7 +445,13 @@ int load_pm_file_streaming(
                     vpos += static_cast<uint64_t>(nv);
                 } else if (prj_o) {
                     double psum_d = 0.0;
-                    for (int64_t i = 0; i < nv; ++i) psum_d += static_cast<double>(static_cast<float>(src[i]));
+                    if (is_f32) {
+                        const float* src_f = reinterpret_cast<const float*>(payload);
+                        for (int64_t i = 0; i < nv; ++i) psum_d += static_cast<double>(src_f[i]);
+                    } else {
+                        const double* src_d = reinterpret_cast<const double*>(payload);
+                        for (int64_t i = 0; i < nv; ++i) psum_d += static_cast<double>(static_cast<float>(src_d[i]));
+                    }
                     prj_o[a] = static_cast<float>(psum_d);
                 }
             } else {

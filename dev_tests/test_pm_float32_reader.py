@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from dynamite import _fast_orblib
+from dynamite import _fast_orblib, _mf_nnls
 from dynamite.orblib import LegacyOrbitLibrary
 
 
@@ -75,3 +75,65 @@ def test_pm_float32_and_float64_roundtrip(tmp_path: Path, out_dtype: type) -> No
         assert w_fd is not None
         for a, b in zip(w_mem, w_fd, strict=True):
             np.testing.assert_array_equal(a, b)
+
+
+def test_mf_nnls_loads_float32_and_float64_pm_identically(tmp_path: Path) -> None:
+    """``mf_load_pm_files`` decodes float32 (incl. odd-count blocks) and float64 PM files identically."""
+    lib = _mf_nnls._load_lib()
+    if lib is None:
+        pytest.skip("libmf_nnls.so not compiled")
+
+    rng = np.random.default_rng(20261217)
+    n_tube, n_box, n_ap, nv0, nv1 = 2, 1, 2, 7, 9
+    c0, c1 = (nv0 - 1) // 2, (nv1 - 1) // 2
+    tube_blocks: list[tuple[int, int, int, int, np.ndarray | None]] = [
+        (-1, -1, 1, 1, rng.random((3, 3))),  # odd cnt = 9 (catches nb & 7 bug)
+        (10, 10, -10, -10, None),
+        (-2, -1, 1, 2, rng.random((4, 4))),
+        (-1, 0, 1, 2, rng.random((3, 3))),
+    ]
+    box_blocks: list[tuple[int, int, int, int, np.ndarray | None]] = [
+        (-1, -1, 1, 1, rng.random((3, 3))),
+        (-2, -1, 0, 1, rng.random((3, 3))),
+    ]
+
+    def _run_load(dtype: np.dtype, tag: str) -> np.ndarray:
+        t_path = tmp_path / f"tube_{tag}.dat"
+        b_path = tmp_path / f"box_{tag}.dat"
+        _write_pm_file(t_path, tube_blocks, dtype)
+        _write_pm_file(b_path, box_blocks, dtype)
+        ap_nv0 = np.full(n_ap, nv0, dtype=np.int32)
+        ap_nv1 = np.full(n_ap, nv1, dtype=np.int32)
+        ap_c0 = np.full(n_ap, c0, dtype=np.int32)
+        ap_c1 = np.full(n_ap, c1, dtype=np.int32)
+        ap_base = np.array([0, nv0 * nv1], dtype=np.int32)
+        n_rows = n_ap * nv0 * nv1
+        inv_e = np.ones(n_rows, dtype=np.float64)
+        b_vec = np.zeros(n_rows, dtype=np.float64)
+        prj = np.full((n_tube + n_box, n_ap), -1.0, dtype=np.float32)
+        handle = lib.mf_create_problem(n_tube, n_box, 1)
+        assert handle
+        try:
+            rc = lib.mf_load_pm_files(
+                handle,
+                str(t_path).encode(),
+                str(b_path).encode(),
+                n_ap,
+                ap_nv0.ctypes.data,
+                ap_nv1.ctypes.data,
+                ap_c0.ctypes.data,
+                ap_c1.ctypes.data,
+                ap_base.ctypes.data,
+                n_rows,
+                inv_e.ctypes.data,
+                b_vec.ctypes.data,
+                prj.ctypes.data,
+            )
+            assert rc == 0
+        finally:
+            lib.mf_destroy_problem(handle)
+        return prj
+
+    prj_64 = _run_load(np.dtype("<f8"), "f64")
+    prj_32 = _run_load(np.dtype("<f4"), "f32")
+    np.testing.assert_array_equal(prj_32, prj_64)
