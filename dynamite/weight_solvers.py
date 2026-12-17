@@ -769,7 +769,11 @@ def _select_rows_cols(A: np.ndarray, rows: np.ndarray | None, cols: np.ndarray |
 
 
 def _kkt_gap_bounds(
-    g: Float[np.ndarray, " o"], w: Float[np.ndarray, " o"], col: Float[np.ndarray, " o"], shift: float, M: float
+    g: Float[np.ndarray, " o"],
+    w: Float[np.ndarray, " o"],
+    col: Float[np.ndarray, " o"],
+    shift: float | Float[np.ndarray, " o"],
+    M: float,
 ) -> tuple[float, float]:
     """Bounds on f(w) - f* for ``min f = |A w - b|^2 + 2c'w + shift sum (col_j w_j)^2, w >= 0, sum w = M``.
 
@@ -785,7 +789,13 @@ def _kkt_gap_bounds(
     gam = gr - float(np.median(gr[act]))
     gap_lin = 2.0 * M * max(0.0, -float(gam[~act].min(initial=0.0)))
     r = np.where(act, gam, np.minimum(gam, 0.0))
-    gap_sc = float(np.sum(r**2 / col**2) / shift) if shift > 0 else np.inf
+    sh = np.asarray(shift)
+    if not np.all(sh > 0):
+        gap_sc = np.inf
+    elif sh.ndim:  # per-column ridge (ridge_mode)
+        gap_sc = float(np.sum(r**2 / (col**2 * sh)))
+    else:
+        gap_sc = float(np.sum(r**2 / col**2) / shift)
     return gap_sc, gap_lin
 
 
@@ -897,17 +907,63 @@ class _AdmmPolish:
         return x, -lam / self.rho
 
 
+def _ridge_kl_settings(settings: dict[str, Any], ridge_lambda: float, solver: str) -> dict[str, Any] | None:
+    """Validated ``ridge_mode`` settings, None when off (the default).
+
+    Only ``pearson_kl_mrad`` exists: chi2 + lambda * sum_j w_j^2 / p_j, the quadratic (Pearson) KL to
+    the luminous prior, p_j = total_mass * M_rad(shell of j) / (orbits per shell), M_rad from the
+    model's ``datfil/mass_radmass.ecsv`` floored at ``ridge_kl_prior_floor`` (port of audit_reg.py).
+    """
+    mode = settings.get("ridge_mode")
+    if mode is None:
+        return None
+    if mode != "pearson_kl_mrad":
+        msg = f"weight_solver_settings.ridge_mode={mode!r}: only 'pearson_kl_mrad' is implemented"
+        raise ValueError(msg)
+    if ridge_lambda > 0:
+        msg = "ridge_mode replaces ridge_lambda: set one of them, not both"
+        raise ValueError(msg)
+    if solver not in ("admm", "cvxopt"):
+        msg = f"ridge_mode needs nnls_solver admm or cvxopt, not {solver!r}"
+        raise ValueError(msg)
+    prior = settings.get("ridge_kl_prior", "mass_radmass")
+    if prior != "mass_radmass":
+        msg = f"weight_solver_settings.ridge_kl_prior={prior!r}: only 'mass_radmass' is implemented"
+        raise ValueError(msg)
+    lam = float(settings["ridge_kl_lambda"])  # required; a TODO sentinel fails here
+    floor = float(settings.get("ridge_kl_prior_floor", 1e-5))
+    if not (lam > 0 and floor > 0):
+        msg = f"ridge_kl_lambda ({lam}) and ridge_kl_prior_floor ({floor}) must be > 0"
+        raise ValueError(msg)
+    return {"lambda": lam, "floor": floor}
+
+
+def _mrad_orbit_prior(m_rad: Float[np.ndarray, " e"], n_ang: int, floor: float) -> Float[np.ndarray, " o"]:
+    """Per-orbit prior (sum 1) from shell masses: tubes (2 n_ang per shell, +/-L) then boxes (n_ang).
+
+    As audit_reg.py / ab_gram_study.build_shell_prior_weights, including their outermost-shell cap
+    m_rad[-1] >= 0.01 (kept so audit_reg's lambda transfers unchanged).
+    """
+    m = np.array(m_rad, dtype=np.float64)
+    m[-1] = max(m[-1], 0.01)
+    m = np.maximum(m, floor)
+    per_orbit = m / m.sum() / (3.0 * n_ang)
+    return np.concatenate([np.repeat(per_orbit, 2 * n_ang), np.repeat(per_orbit, n_ang)])
+
+
 def _admm_info(solver: Any) -> dict[str, Any]:
     """ADMM outcome for the weight file's meta, so convergence is on record even with logging off."""
-    return {
+    info = {
         "admm_status": str(solver.status),
         "admm_converged": bool(solver.success),
         "admm_iterations": int(solver.iterations),
         "admm_r_pri": float(solver.r_pri),
         "admm_r_dual": float(solver.r_dual),
-        "admm_polished": bool(getattr(solver, "polished", False)),
-        "admm_polish_gap": float(getattr(solver, "polish_gap", np.nan)),
     }
+    if getattr(solver, "polish_enabled", False):  # keys only when on: the meta is unchanged otherwise
+        info["admm_polished"] = bool(solver.polished)
+        info["admm_polish_gap"] = float(solver.polish_gap)
+    return info
 
 
 def _lap_rowspace_kappa(solver: Any) -> float | None:
@@ -1886,6 +1942,14 @@ class NNLS(WeightSolver):
         # (unconverged cap) to 459. Default 0.0: no ridge, behaviour identical
         # to before this setting existed.
         self.ridge_lambda = float(self.settings.get("ridge_lambda", 0.0))
+        # ridge_mode: pearson_kl_mrad (default None = off): chi2 + lambda * sum_j w_j^2 / p_j,
+        # p = the luminous M_rad prior per orbit (_ridge_kl_diag). Replaces ridge_lambda.
+        self.ridge_kl = _ridge_kl_settings(self.settings, self.ridge_lambda, self.nnls_solver)
+        if self.ridge_kl is not None and any(
+            getattr(k, "relative", False) or getattr(k, "statistic", "diag") == "laplace"
+            for k in self.system.get_unique_triaxial_visible_component().kinematic_data
+        ):
+            raise ValueError("ridge_mode is implemented for the standard (diag, absolute) solve only")
         # absolute per-diagonal shift the last _apply_diagonal_ridge added
         self._ridge_shift = 0.0
         self.admm_max_iters = int(self.settings.get("admm_max_iters", 4000))
@@ -2366,6 +2430,29 @@ class NNLS(WeightSolver):
             block, econ_slice[:, None], out=block, where=(econ_slice != 0)[:, None]
         )
         return block
+
+    def _ridge_kl_diag(self, orblib: Any, col_norm: Float[np.ndarray, " o"]) -> Float[np.ndarray, " o"]:
+        """Diagonal to add to the column-normalised P for ``ridge_mode: pearson_kl_mrad``.
+
+        lambda * sum w_j^2 / p_j with w = x b_max / col is b_max^2 * sum x_j^2 lambda / (col_j^2 p_j),
+        and chi2 = b_max^2 (x'Px + 2q'x) + const, so P_jj += lambda / (col_j^2 p_j). Sets
+        ``_ridge_kl_p`` (physical prior, sums to total_mass) for the penalty on record.
+        """
+        kl = self.ridge_kl
+        if kl is None:
+            msg = "_ridge_kl_diag called with ridge_mode off"
+            raise RuntimeError(msg)
+        st = orblib.settings
+        n_ang = int(st["nI2"]) * int(st["nI3"])
+        fname = os.path.join(orblib.mod_dir, "datfil", "mass_radmass.ecsv")
+        m_rad = np.asarray(table.Table.read(fname, format="ascii.ecsv")["mass_radmass"])
+        if m_rad.size != int(st["nE"]) or 3 * m_rad.size * n_ang != col_norm.size:
+            msg = f"ridge_mode: {m_rad.size} M_rad shells, nE={st['nE']}, {col_norm.size} orbits do not match"
+            raise ValueError(msg)
+        self._ridge_kl_p = self.total_mass * _mrad_orbit_prior(m_rad, n_ang, kl["floor"])
+        lam = kl["lambda"]
+        self.logger.info(f"ridge_mode pearson_kl_mrad: lambda={lam:g}")
+        return lam / (col_norm**2 * self._ridge_kl_p)
 
     def construct_gram_and_rhs_blockwise(self, orblib, in_place=False,
                                          rhs_only=False, chi2_w=None):
@@ -4985,6 +5072,9 @@ class NNLS(WeightSolver):
                             f"ridge: lambda={self.ridge_lambda:g}, absolute shift "
                             f"{self._ridge_shift:.6e} added to diag(P)"
                         )
+                    if getattr(self, "ridge_kl", None) is not None:  # per-column diagonal, x-space
+                        self._ridge_shift = self._ridge_kl_diag(orblib, col_norm)
+                        P.flat[:: P.shape[0] + 1] += self._ridge_shift
                     # w = x * b_max / col_norm, so the mass constraint
                     # sum(w) = total_mass becomes (b_max/col_norm) . x = total_mass
                     self.logger.info(
@@ -5063,6 +5153,9 @@ class NNLS(WeightSolver):
                             f"ridge: lambda={self.ridge_lambda:g}, absolute shift "
                             f"{self._ridge_shift:.6e} added to diag(P)"
                         )
+                    if getattr(self, "ridge_kl", None) is not None:  # per-column diagonal, x-space
+                        self._ridge_shift = self._ridge_kl_diag(orblib, col_norm)
+                        P.flat[:: P.shape[0] + 1] += self._ridge_shift
                     rho_str = (f"{self.admm_rho:.6e}" if self.admm_rho
                                is not None else "default(trace/p)")
                     self.logger.info(
@@ -5124,6 +5217,9 @@ class NNLS(WeightSolver):
                 text = "Unknown nnls_solver"
                 self.logger.error(text)
                 raise ValueError(text)
+            if getattr(self, "ridge_kl", None) is not None and not np.isnan(weights[0]):  # on record, as ADMM's status
+                self.solver_info["ridge_kl_lambda"] = self.ridge_kl["lambda"]
+                self.solver_info["ridge_kl_penalty"] = float(self.ridge_kl["lambda"] * np.sum(weights**2 / self._ridge_kl_p))
             if not np.isnan(weights[0]):
                 # calculate chi2s
                 if self.nnls_solver == "adelie":
@@ -5726,8 +5822,9 @@ class AdmmNonNegSolver:
         polish = None
         if polish_tol is not None and precision == "float64":
             polish = _AdmmPolish(C, p_diag, q_np, a_np, m, self.rho, tol=float(polish_tol),
-                                 chi2_scale=float(chi2_scale), ridge_shift=float(ridge_shift))
+                                 chi2_scale=float(chi2_scale), ridge_shift=ridge_shift)
         self.polished, self.polish_gap, self.polish_attempts = False, np.nan, 0
+        self.polish_enabled = polish is not None
         it = 0
         for it in range(1, int(max_iters) + 1):
             r = _msolve(self.rho * (z - u) - q_np)
@@ -5827,6 +5924,9 @@ class AdmmNonNegSolver:
         C = np.asarray(self.chol_factor, dtype=float)  # no-op at f64;
         # an f32 factor is upcast here (transient) so the form stays exact
         Lt_w = dtrmv(C, np.asarray(w, dtype=float).ravel(), lower=1, trans=1)
+        if np.ndim(extra_shift):  # a per-column ridge (ridge_mode); the scalar path below is unchanged
+            w = np.asarray(w, dtype=float).ravel()
+            return float(Lt_w @ Lt_w - self.rho * float(w @ w) - float(np.sum(extra_shift * w * w)))
         shift = self.rho + float(extra_shift)
         return float(Lt_w @ Lt_w - shift * float(w @ w))
 

@@ -21,6 +21,50 @@ from dynamite import populations as popul
 from dynamite import mges as mge
 from dynamite import model
 
+
+# Every weight_solver_settings key the code reads. An unknown key raises instead of being
+# silently ignored (a misspelt or unported regulariser would otherwise run unregularised).
+KNOWN_WEIGHT_SOLVER_SETTINGS = frozenset((
+    'type', 'number_GH', 'GH_sys_err', 'PM_sys_err_factor', 'CRcut',
+    'lum_intr_rel_err', 'sb_proj_rel_err', 'regularisation',
+    'reattempt_failures', 'fit_exclude_sets',
+    'nnls_solver', 'nnls_dtype', 'stream_orblib_reads',
+    'gram_blockwise', 'gram_chunk_rows', 'gram_aperture_group',
+    'gram_active_cols', 'gram_syrk_dtype',
+    'admm_rho', 'admm_alpha', 'admm_tol', 'admm_max_iters',
+    'admm_precision', 'admm_free_p', 'admm_polish_gap',
+    'cvxopt_tol', 'cvxopt_maxiters', 'cvxopt_kktsolver',
+    'cvxopt_show_progress', 'cvxopt_log_every',
+    'adelie_tol', 'adelie_mu', 'adelie_gap_tol', 'adelie_bvls_max_iters',
+    'adelie_alm_iters',
+    'ridge_lambda', 'ridge_mode', 'ridge_kl_prior', 'ridge_kl_prior_floor',
+    'ridge_kl_lambda',
+    'pm_laplace_reexpand', 'pm_laplace_reexpand_floor',
+    'pm_laplace_rowspace_kappa', 'pm_laplace_working_set',
+    'pm_laplace_working_set_gap',
+    'pm_recentre_mode', 'pm_recentre_max_rounds', 'pm_recentre_rank_update',
+    'pm_recentre_chi2_tol', 'pm_recentre_delta_tol', 'pm_recentre_frac_tol',
+    'pm_recentre_step_tol',
+    'pm_vp_polish_maxfun', 'pm_vp_polish_tol', 'pm_vp_polish_window',
+))
+# read by nothing any more, but present in shipped configs: accepted with a warning
+IGNORED_WEIGHT_SOLVER_SETTINGS = frozenset(('maxiter_factor',))
+
+
+def _check_weight_solver_keys(settings: dict[str, object]) -> None:
+    """Raise on weight_solver_settings keys the code does not read."""
+    keys = set(settings)
+    unknown = sorted(keys - KNOWN_WEIGHT_SOLVER_SETTINGS - IGNORED_WEIGHT_SOLVER_SETTINGS)
+    if unknown:
+        msg = (
+            f"weight_solver_settings: unknown key(s) {unknown}; they would be silently ignored. "
+            f"Known keys: {sorted(KNOWN_WEIGHT_SOLVER_SETTINGS)}"
+        )
+        raise ValueError(msg)
+    for k in sorted(keys & IGNORED_WEIGHT_SOLVER_SETTINGS):
+        logging.getLogger(__name__).warning("weight_solver_settings: %s is not used and is ignored", k)
+
+
 class Settings(object):
     """
     Class to hold all configuration settings
@@ -507,6 +551,7 @@ class Configuration(object):
 
             elif key == 'weight_solver_settings':
                 logger.info('weight_solver_settings...')
+                _check_weight_solver_keys(value)
                 if 'reattempt_failures' not in value:
                     value['reattempt_failures'] = True
                 if value['reattempt_failures']:

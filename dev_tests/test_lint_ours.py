@@ -65,6 +65,7 @@ CLEAN: tuple[str, ...] = (
     "dev_tests/test_pooled_chunking.py",
     "dev_tests/test_psf_rng_chunk_invariance.py",
     "dev_tests/test_relative_pm.py",
+    "dev_tests/test_ridge_kl.py",
     "dev_tests/test_start_grid.py",
     "dynamite/_array_types.py",
     "dynamite/_fast_orblib.py",
@@ -74,6 +75,7 @@ CLEAN: tuple[str, ...] = (
 )
 
 OURS_FUNCS: dict[str, tuple[str, ...]] = {
+    "dynamite/config_reader.py": ("_check_weight_solver_keys",),
     "dynamite/kinematics.py": (
         "pm_shift_matrix",
         "pm_shift_basis",
@@ -138,6 +140,9 @@ OURS_FUNCS: dict[str, tuple[str, ...]] = {
         "_select_rows_cols",
         "_kkt_gap_bounds",
         "_chol_matvec",
+        "_ridge_kl_settings",
+        "_mrad_orbit_prior",
+        "NNLS._ridge_kl_diag",
         "_potrs_upper",
         "_solve_on_support",
         "_AdmmPolish",

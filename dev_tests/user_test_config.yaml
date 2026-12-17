@@ -138,8 +138,6 @@ orblib_settings:
 
 weight_solver_settings:
     type: "LegacyWeightSolver"
-    setting1: True
-    setting2: False
     regularisation: 0
     number_GH: 4
     GH_sys_err: '0.0 0.0 0.0 0.0 0.3 0.3 0.6 0.6'
