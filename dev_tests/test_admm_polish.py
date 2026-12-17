@@ -104,8 +104,76 @@ def test_wrong_support_is_not_certified() -> None:
         ridge_shift=prob["shift"],
     )
     assert pol._attempt(S) is not None
+    pol.max_rounds = 1  # one solve, no active-set correction
     assert pol._attempt(S[big != S]) is None
     assert pol.gap > 1e-6
+    pol.max_rounds = ws._AdmmPolish.max_rounds  # the active-set loop puts the orbit back
+    out = pol._attempt(S[big != S])
+    assert out is not None
+    assert np.abs(out[0] - ref.beta).max() <= 1e-9
+
+
+def _weak_problem(seed: int, p_shell: int = 12, n_shell: int = 20) -> dict[str, Any]:
+    """Near-collinear columns and a per-column shift with mean ~3e-5 spread over decades.
+
+    Shaped like ridge_mode pearson_kl_mrad on omega Cen (mean shift 3.4e-5 against the 0.03 ridge),
+    where ADMM's support is still moving when the old 3-round polish tried it.
+    """
+    r = np.random.default_rng(seed)
+    n_rows, p = 600, p_shell * n_shell
+    x = np.linspace(0, 1, n_rows)
+    B = np.exp(-0.5 * ((x[:, None] - np.linspace(0, 1, 30)[None]) / 0.04) ** 2)
+    shell = np.repeat(np.arange(n_shell), p_shell)
+    k = np.clip((shell / n_shell * 30)[None] + r.normal(0, 2, (3, p)), 0, 29).astype(int)
+    Cm = np.zeros((30, p))
+    np.add.at(Cm, (k, np.arange(p)[None].repeat(3, 0)), r.random((3, p)))
+    A = (B @ Cm) * np.exp(r.normal(0, 1, p))
+    prior = np.repeat(np.exp(-0.5 * ((np.arange(n_shell) - 12) / 3.0) ** 2) + 1e-5, p_shell)
+    prior /= prior.sum()
+    b = A @ (prior * np.exp(r.normal(0, 1, p)) / 1.3)
+    b += 0.01 * np.abs(b).max() * r.standard_normal(n_rows)
+    col = np.linalg.norm(A, axis=0)
+    b_max = float(np.abs(b).max())
+    raw = 1.0 / (col**2 * prior)
+    c = 3e-5 / raw.mean()  # lambda of lambda sum w^2 / prior in chi2 units, as _ridge_kl_diag
+    shift = c * raw  # P_jj += lambda / (col^2 p), as _ridge_kl_diag
+    An = A / col
+    P = An.T @ An
+    P.flat[:: p + 1] += shift
+    return {
+        "P": P,
+        "q": -An.T @ (b / b_max),
+        "eq_coeff": b_max / col,
+        "eq_rhs": 1.0,
+        "shift": shift,
+        "b_max": b_max,
+        "A": A,
+        "b": b,
+        "c": c,
+        "prior": prior,
+        "col": col,
+    }
+
+
+@pytest.mark.parametrize("seed", [0, 1, 2])
+def test_weak_ridge_polish_matches_lawson_hanson(seed: int) -> None:
+    """KL-weak per-column ridge: the active-set finish is certified and equals scipy's NNLS optimum."""
+    from scipy.optimize import nnls  # test-only
+
+    prob = _weak_problem(seed)
+    A, b, p = prob["A"], prob["b"], prob["P"].shape[0]
+    big = 1e4 * np.abs(A).max()  # the mass equality as a heavy row
+    M = np.vstack([A, np.diag(np.sqrt(prob["c"] / prob["prior"])), big * np.ones((1, p))])
+    w_ref, _ = nnls(M, np.concatenate([b, np.zeros(p), [big]]), maxiter=50 * p)
+    f_ref = float(np.sum((A @ w_ref - b) ** 2) + prob["c"] * np.sum(w_ref**2 / prob["prior"]))
+    # the gap bounds chi2, not w: this problem is so flat that a 1e-5 relative gap allows 50% weight
+    # differences, so the tolerance is relative (production: 1e-6 on chi2 ~6e5)
+    pol = _solve(prob, alpha=1.9, tol=1e-10, max_iters=20000, **_polish_kw(prob, tol=1e-12 * f_ref))
+    assert pol.polished
+    assert pol.iterations < 1000
+    w = pol.beta * prob["b_max"] / prob["col"]
+    assert np.array_equal(w > 0, w_ref > 1e-14 * w_ref.max())
+    assert np.abs(w - w_ref).max() <= 1e-4 * w.max()  # scipy's NNLS is the looser of the two (~5e-6)
 
 
 needs_so = pytest.mark.skipif(not _fast_orblib.available(), reason="needs libfast_orblib.so")

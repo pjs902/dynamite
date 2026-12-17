@@ -847,9 +847,12 @@ class _AdmmPolish:
 
     Every ``every`` iterations the z-support is compared with the previous check. Once it has
     not changed, the equality-constrained QP on that support is solved directly
-    (:func:`_solve_on_support`); orbits that come out <= 0 are dropped and it is re-solved
-    (at most 3 rounds). The result is accepted only if the KKT gap of :func:`_kkt_gap_bounds`,
-    in chi2 units, is <= ``tol``. Mapping to its convention: w~ = a x (sum w~ = m),
+    (:func:`_solve_on_support`) inside a primal-dual active-set loop (at most ``max_rounds`` solves,
+    Hintermueller, Ito & Kunisch 2002): each round keeps the orbits that came out > 0 and adds
+    those held at 0 with a negative multiplier. The result is accepted only if the KKT
+    gap of :func:`_kkt_gap_bounds`, in chi2 units, is <= ``tol``. The loop matters when the ridge
+    is weak (ridge_mode pearson_kl_mrad: mean shift ~3e-5 against 0.03), where ADMM's support is
+    still off by tens of orbits when it first looks stable. Mapping to its convention: w~ = a x (sum w~ = m),
     col~ = 1/a, half-gradient (P x - shift x + q) / a, shift = the ridge already in P; chi2 =
     ``chi2_scale`` * (x'Px + 2q'x) + const. A failed attempt leaves ADMM's (z, u) untouched,
     so the fallback is plain ADMM, bit for bit.
@@ -857,6 +860,7 @@ class _AdmmPolish:
 
     every = 10
     max_attempts = 8
+    max_rounds = 30
 
     def __init__(
         self, C: np.ndarray, d: np.ndarray, q: np.ndarray, a: np.ndarray, m: float, rho: float, **kw: float
@@ -865,7 +869,7 @@ class _AdmmPolish:
         self.tol, self.scale, self.shift = kw["tol"], kw["chi2_scale"], kw["ridge_shift"]
         self.last: np.ndarray | None = None
         self.failed: np.ndarray | None = None
-        self.attempts, self.gap = 0, np.inf
+        self.attempts, self.rounds, self.max_support, self.gap = 0, 0, 0, np.inf
 
     def step(self, z: np.ndarray, it: int) -> tuple[np.ndarray, np.ndarray] | None:
         """(x, u) when the support is stable and the polished point is certified, else None."""
@@ -883,28 +887,36 @@ class _AdmmPolish:
         return out
 
     def _attempt(self, S: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
-        for _ in range(3):
+        """Primal-dual active set from support S: each round solves on S, then keeps the orbits that came
+        out > 0 and adds those held at 0 whose multiplier is < 0 (both at once). Stops when certified,
+        or (None) when a support repeats (cycling) or after max_rounds."""
+        seen: set[bytes] = set()
+        for _ in range(self.max_rounds):
+            if S.tobytes() in seen:
+                return None
+            seen.add(S.tobytes())
+            self.rounds += 1
+            self.max_support = max(self.max_support, S.size)
             sol = _solve_on_support(self.C, self.d, S, self.q, self.a, self.m, self.rho)
             if sol is None:
                 return None
             xS, nu = sol
+            x = np.zeros(self.q.size)
+            x[S] = xS
+            g = _chol_matvec(self.C, x, self.rho) + self.q  # P x + q, ridge included
+            lam = g + nu * self.a  # multipliers of x >= 0; ADMM's scaled dual at the fixed point is -lam / rho
+            lam[S] = 0.0
             if np.all(xS > 0):
-                break
-            S = S[xS > 0]
-            if not S.size:
+                a = self.a
+                gaps = _kkt_gap_bounds((g - self.shift * x) / a, a * x, 1.0 / a, self.shift, self.m)
+                self.gap = self.scale * min(gaps)
+                if self.gap <= self.tol:
+                    return x, -lam / self.rho
+            S_new = np.union1d(S[xS > 0], np.flatnonzero(lam < 0))
+            if not S_new.size or np.array_equal(S_new, S):
                 return None
-        else:
-            return None
-        x = np.zeros(self.q.size)
-        x[S] = xS
-        g = _chol_matvec(self.C, x, self.rho) + self.q  # P x + q, ridge included
-        a = self.a
-        self.gap = self.scale * min(_kkt_gap_bounds((g - self.shift * x) / a, a * x, 1.0 / a, self.shift, self.m))
-        if not self.gap <= self.tol:
-            return None
-        lam = g + nu * a  # multipliers of x >= 0; ADMM's scaled dual at the fixed point is -lam / rho
-        lam[S] = 0.0
-        return x, -lam / self.rho
+            S = S_new
+        return None
 
 
 def _ridge_kl_settings(settings: dict[str, Any], ridge_lambda: float, solver: str) -> dict[str, Any] | None:
@@ -5852,8 +5864,10 @@ class AdmmNonNegSolver:
                 w = z
                 self.polished = True
                 break
+        self.polish_rounds = self.polish_max_support = 0
         if polish is not None:
             self.polish_gap, self.polish_attempts = polish.gap, polish.attempts
+            self.polish_rounds, self.polish_max_support = polish.rounds, polish.max_support
         self.elapsed = time.time() - t0
         self.iterations = it
         self.r_pri = r_pri
@@ -5891,7 +5905,8 @@ class AdmmNonNegSolver:
             f"r_pri={self.r_pri:.3e}, "
             f"r_dual={self.r_dual:.3e}, elapsed={self.elapsed:.2f}s, "
             f"polished={self.polished} (gap={self.polish_gap:.3g}, "
-            f"attempts={self.polish_attempts})"
+            f"attempts={self.polish_attempts}, rounds={self.polish_rounds}, "
+            f"max_support={self.polish_max_support})"
         )
         if not self.success:
             log.warning(
