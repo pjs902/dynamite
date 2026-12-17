@@ -18,7 +18,7 @@ module dmpotent
     public:: dm_accel, dm_accel_nobh, bh_accel, bh_and_dm_accel
 
     ! setup the constants for the potential
-    public:: dm_setup
+    public:: dm_setup, dm_export_c
 
     ! setup the constants for the potential
     public:: dm_stop
@@ -872,5 +872,14 @@ contains
             vz = vz + z*t
         end if
     end subroutine bh_and_dm_accel
+
+    subroutine dm_export_c(o_rhoc, o_rc, o_has_sbh)
+        use iso_c_binding, only: c_double, c_int
+        real(c_double), intent(out) :: o_rhoc, o_rc
+        integer(c_int), intent(out) :: o_has_sbh
+        o_rhoc = rhoc
+        o_rc = rc
+        o_has_sbh = merge(1_c_int, 0_c_int, sbh_present)
+    end subroutine dm_export_c
 
 end module dmpotent

@@ -3,14 +3,14 @@ module interpolpot
     implicit none
     private
 
-    public :: ip_potent, ip_accel, ip_setup, ip_setup_bar, ip_stop
+    public :: ip_potent, ip_accel, ip_setup, ip_setup_bar, ip_stop, ip_export_c
 
     ! C2 uniform tricubic B-spline over (ln r, eta, xi) for the smooth triaxial
     ! MGE stellar potential (tp_accel). Black hole, dark matter halo, and sBH
     ! forces are added analytically to machine precision via bh_and_dm_accel.
     integer(kind=i4b), private, parameter :: nRadius = 320, nTheta = 56, nPhi = 32
     integer(kind=i4b), private, parameter :: GRID_MAGIC = 315
-    real(kind=dp), private, allocatable :: cx(:, :, :), cy(:, :, :), cz(:, :, :)
+    real(kind=dp), private, allocatable, target :: cx(:, :, :), cy(:, :, :), cz(:, :, :)
     real(kind=dp), private :: etastep, xistep, rlogstep, rlogminp, rmin2, rmax2
     real(kind=dp), private :: inv_etastep, inv_xistep, inv_lnrstep, lnrminp, rc3
     real(kind=dp), private :: core_ax, core_ay, core_az
@@ -235,13 +235,15 @@ contains
         tinyval = 1.0e-6_dp
         cx = 0.0_dp; cy = 0.0_dp; cz = 0.0_dp
 
+        !$OMP PARALLEL DO COLLAPSE(2) SCHEDULE(DYNAMIC) &
+        !$OMP PRIVATE(k, j, i, xi, c_ph, s_ph, eta, c_th, s_th, r, r3, sc, rho, x, y, z, vx, vy, vz)
         do k = 1, nPhi
-            xi = dble(k - 1) * xistep
-            if (k == 1)    xi = tinyval
-            if (k == nPhi) xi = 1.0_dp - tinyval
-            c_ph = (1.0_dp - xi) / sqrt(xi*xi + (1.0_dp - xi)**2)
-            s_ph = xi / sqrt(xi*xi + (1.0_dp - xi)**2)
             do j = 1, nTheta
+                xi = dble(k - 1) * xistep
+                if (k == 1)    xi = tinyval
+                if (k == nPhi) xi = 1.0_dp - tinyval
+                c_ph = (1.0_dp - xi) / sqrt(xi*xi + (1.0_dp - xi)**2)
+                s_ph = xi / sqrt(xi*xi + (1.0_dp - xi)**2)
                 eta = dble(j - 1) * etastep
                 if (j == 1)      eta = tinyval
                 if (j == nTheta) eta = 1.0_dp - tinyval
@@ -454,5 +456,28 @@ contains
         read (unit=34, iostat=error) cx(:, :, :), cy(:, :, :), cz(:, :, :)
         close (unit=34)
     end subroutine ip_read
+
+    subroutine ip_export_c(pcx, pcy, pcz, o_inv_lnr, o_lnrmin, o_inv_eta, o_inv_xi, &
+                           o_rmin2, o_rmax2, o_rc3, o_cax, o_cay, o_caz, o_hcore)
+        use iso_c_binding, only: c_ptr, c_loc, c_double, c_int
+        type(c_ptr), intent(out) :: pcx, pcy, pcz
+        real(c_double), intent(out) :: o_inv_lnr, o_lnrmin, o_inv_eta, o_inv_xi
+        real(c_double), intent(out) :: o_rmin2, o_rmax2, o_rc3, o_cax, o_cay, o_caz
+        integer(c_int), intent(out) :: o_hcore
+        pcx = c_loc(cx(0, 0, 0))
+        pcy = c_loc(cy(0, 0, 0))
+        pcz = c_loc(cz(0, 0, 0))
+        o_inv_lnr = inv_lnrstep
+        o_lnrmin = lnrminp
+        o_inv_eta = inv_etastep
+        o_inv_xi = inv_xistep
+        o_rmin2 = rmin2
+        o_rmax2 = rmax2
+        o_rc3 = rc3
+        o_cax = core_ax
+        o_cay = core_ay
+        o_caz = core_az
+        o_hcore = merge(1_c_int, 0_c_int, use_harmonic_core)
+    end subroutine ip_export_c
 
 end module interpolpot

@@ -1712,6 +1712,18 @@ class LegacyOrbitLibrary(OrbitLibrary):
             ),
         }
 
+    def _integrator_env_prefix(self) -> str:
+        """Return shell env prefix for the configured Fortran orbit integrator."""
+        method = str(self.settings.get("integrator", "dop853")).strip().lower()
+        if method == "dop853":
+            return ""
+        if self.system.is_bar_disk_system():
+            self.logger.warning(
+                "orblib_settings: integrator='dprkn8' requested on a bar/disk system; "
+                "non-zero Omega falls back to DOP853 in Fortran."
+            )
+        return f"DYNAMITE_INTEGRATOR={method} "
+
     def write_executable_for_integrate_orbits_chunked(self, bounds):
         """Write the bash script integrating both orbit families in chunks.
 
@@ -1769,7 +1781,8 @@ class LegacyOrbitLibrary(OrbitLibrary):
                 stale = " ".join(f"{stem}_{kind}.dat" for kind in self.chunk_kinds())
                 txt_file.write(f"(rm -f {stem}_qgrid.dat.tmp {stale}\n")
                 txt_file.write(
-                    f"{self.legacy_directory}/{orb_prgrm} < infil/{fileroot}{tag}.in >> datfil/{fileroot}.log) &\n"
+                    f"{self._integrator_env_prefix()}{self.legacy_directory}/{orb_prgrm} "
+                    f"< infil/{fileroot}{tag}.in >> datfil/{fileroot}.log) &\n"
                 )
                 pid = f"p_{fileroot}{tag}"
                 txt_file.write(f"{pid}=$!\n")
@@ -1812,7 +1825,8 @@ class LegacyOrbitLibrary(OrbitLibrary):
             "datfil/orblib_pm_hist.dat\n"
         )
         txt_file.write(
-            f"{self.legacy_directory}/{orb_prgrm} < infil/orblib.in >> datfil/orblib.log\n"
+            f"{self._integrator_env_prefix()}{self.legacy_directory}/{orb_prgrm} "
+            "< infil/orblib.in >> datfil/orblib.log\n"
         )
         if self.LegacyWeightSolver:
             txt_file.write(
@@ -1845,7 +1859,8 @@ class LegacyOrbitLibrary(OrbitLibrary):
             "datfil/orblibbox_pm_hist.dat\n"
         )
         txt_file.write(
-            f"{self.legacy_directory}/{orb_prgrm} < infil/orblibbox.in >> datfil/orblibbox.log\n"
+            f"{self._integrator_env_prefix()}{self.legacy_directory}/{orb_prgrm} "
+            "< infil/orblibbox.in >> datfil/orblibbox.log\n"
         )
         for f in "qgrid", "pm_hist", "pops", "losvd_hist":
             f_name = "datfil/orblibbox_" + f + ".dat"
@@ -1900,7 +1915,8 @@ class LegacyOrbitLibrary(OrbitLibrary):
             "datfil/orblib_pm_hist.dat.bz2\n"
         )
         txt_file.write(
-            f"{self.legacy_directory}/{orb_prgrm} < infil/orblib.in >> datfil/orblib.log\n"
+            f"{self._integrator_env_prefix()}{self.legacy_directory}/{orb_prgrm} "
+            "< infil/orblib.in >> datfil/orblib.log\n"
         )
         txt_file.write("rm -f datfil/mass_aper.dat\n")
         if self.LegacyWeightSolver:
@@ -1947,7 +1963,8 @@ class LegacyOrbitLibrary(OrbitLibrary):
             "datfil/orblibbox_pm_hist.dat.bz2\n"
         )
         txt_file.write(
-            f"{self.legacy_directory}/{orb_prgrm} < infil/orblibbox.in >> datfil/orblibbox.log\n"
+            f"{self._integrator_env_prefix()}{self.legacy_directory}/{orb_prgrm} "
+            "< infil/orblibbox.in >> datfil/orblibbox.log\n"
         )
         for f in "qgrid", "pm_hist", "pops", "losvd_hist":
             f_name = "datfil/orblibbox_" + f + ".dat"
@@ -2356,11 +2373,13 @@ class LegacyOrbitLibrary(OrbitLibrary):
             p += 6
             if i_min0 <= i_max0 and i_min1 <= i_max1:
                 nbytes = mv[p]
+                len0 = i_max0 - i_min0 + 1
+                cnt = len0 * (i_max1 - i_min1 + 1)
                 start[k] = p + 1
                 ivmin0[k] = i_min0
                 ivmin1[k] = i_min1
-                n0[k] = i_max0 - i_min0 + 1
-                nv[k] = nbytes >> 3
+                n0[k] = len0
+                nv[k] = cnt
                 p += 2 + (nbytes >> 2)
         return (
             np.array(start, dtype=np.int64),
@@ -2538,7 +2557,22 @@ class LegacyOrbitLibrary(OrbitLibrary):
             kin = kin_idx_per_ap[ap]
             tot = int(nvs.sum())
             within = np.arange(tot) - np.repeat(np.cumsum(nvs) - nvs, nvs)
-            vals = self._gather_float64(buf, np.repeat(start[k] * 4, nvs) + 8 * within)
+            i32_view = np.frombuffer(buf.data, dtype="<i4", count=buf.size // 4)
+            is_f32_k = i32_view[start[k] - 1] == 4 * nvs
+            if np.all(is_f32_k):
+                f32_view = np.frombuffer(buf.data, dtype="<f4", count=buf.size // 4)
+                vals = f32_view[np.repeat(start[k], nvs) + within].astype(np.float64)
+            elif not np.any(is_f32_k):
+                vals = self._gather_float64(buf, np.repeat(start[k] * 4, nvs) + 8 * within)
+            else:
+                f32_view = np.frombuffer(buf.data, dtype="<f4", count=buf.size // 4)
+                is_f32_e = np.repeat(is_f32_k, nvs)
+                vals = np.empty(tot, dtype=np.float64)
+                vals[is_f32_e] = f32_view[np.repeat(start[k], nvs)[is_f32_e] + within[is_f32_e]]
+                f64_m = ~is_f32_e
+                vals[f64_m] = self._gather_float64(
+                    buf, np.repeat(start[k] * 4, nvs)[f64_m] + 8 * within[f64_m]
+                )
             # the payload is Fortran-ordered, so the first axis varies fastest
             n0_e = np.repeat(n0[k], nvs)
             i0 = within % n0_e

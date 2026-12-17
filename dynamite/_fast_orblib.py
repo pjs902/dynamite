@@ -286,6 +286,10 @@ def _check_pm_records(  # noqa: PLR0913  # the record arrays of scatter_pm_hist
     if k.size == 0:
         return
     rows, cols = ivmin0[k] + centre[0], ivmin1[k] + centre[1]
+    i32 = np.frombuffer(buf.data, dtype="<i4", count=buf.size // 4)
+    has_hdr = (start[k] >= 1) & (start[k] - 1 < i32.size)
+    is_f32 = has_hdr & (i32[np.where(has_hdr, start[k] - 1, 0)] == nv[k] * 4)
+    rec_bytes = np.where(is_f32, nv[k] * 4, nv[k] * 8)
     bad = (
         (n0[k] <= 0)
         | (rows < 0)
@@ -293,7 +297,7 @@ def _check_pm_records(  # noqa: PLR0913  # the record arrays of scatter_pm_hist
         | (cols < 0)
         | (cols + nv[k] // np.maximum(n0[k], 1) > out_shape[2])
         | (start[k] < 0)
-        | (start[k] * 4 + nv[k] * 8 > buf.size)
+        | (start[k] * 4 + rec_bytes > buf.size)
     )
     if bad.any():
         raise IndexError(f"scatter_pm_hist: {int(bad.sum())} records fall outside the histogram or the buffer")

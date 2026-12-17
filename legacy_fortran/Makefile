@@ -56,13 +56,13 @@ endif
 
 ifeq ($(compiler),gfortran)
   ifdef FAST
-   flags =    -ffast-math -O3 -march=native -fomit-frame-pointer -m64
-   flags +=    -funroll-loops -flto 
+   flags =    -fopenmp -ffast-math -O3 -march=native -fomit-frame-pointer -m64
+   flags +=    -funroll-loops -flto -ffree-line-length-none
 #   flags += -fno-protect-parens
 #   flags +=  -fwhole-file #-fwhole-program # -flto
    flags += -std=legacy
   else
-   flags =  -m64 -g  -ggdb -fbounds-check -fcheck-array-temporaries
+   flags =  -fopenmp -m64 -g -ggdb -fbounds-check -fcheck-array-temporaries -ffree-line-length-none
    #flags = -m64   -g -ffast-math -O3 -march=native -fomit-frame-pointer -m64
   endif
 
@@ -177,6 +177,9 @@ nag.o : sub/nag.f
 numrec_arloc.o : sub/numrec_arloc.f
 	$(fortran77) sub/numrec_arloc.f
 
+dprkn_integrators.o : dprkn_integrators.f90 numeric_kinds_f.o interpolpotent.o
+	$(fortran90) dprkn_integrators.f90
+
 dop853.o: ./sub/dop853.f
 	$(fortran77) ./sub/dop853.f
 
@@ -225,33 +228,52 @@ triaxmassbin_bar: $(MGEOBJ) triaxmassbin_f.o triaxmassbin_bar.f90
 #
 #######################################################
 
-ORBLIBNMCDE= $(MGECDE) sub/numrec_arloc.f $(DOPCDE) orblib_f_new_mirror.f90
-ORBLIBNMOBJ= $(MGEOBJ) numrec_arloc.o $(DOPOBJ) orblib_f_new_mirror.o
+# C++20 AVX-512 fused orbit engine (auto-detects Intel icpx on x86_64 Linux, clean g++ fallback)
+ICPX_BIN ?= /opt/intel/oneapi/compiler/latest/bin/icpx
+ICPX_LIB ?= /opt/intel/oneapi/compiler/latest/lib
+USE_ICPX ?= $(shell test -x "$(ICPX_BIN)" && test "$$(uname -m)" = "x86_64" && echo 1 || echo 0)
+ifeq ($(USE_ICPX),1)
+  CXX      := $(ICPX_BIN)
+  CXXARCH  ?= znver4
+  CXXFLAGS := -std=c++20 -O3 -march=$(CXXARCH) -qopt-zmm-usage=high -fno-math-errno
+  CXXLIBS  := -Wl,-rpath,$(ICPX_LIB) -L$(ICPX_LIB) -lirc -limf -lsvml -lintlc -lstdc++ -lm
+else
+  CXX      ?= g++
+  CXXARCH  ?= native
+  CXXFLAGS := -std=c++20 -O3 -march=$(CXXARCH) -fno-math-errno
+  CXXLIBS  := -lstdc++ -lm
+endif
+
+fast_orblib_engine.o : fast_orblib_engine.cpp
+	$(CXX) $(CXXFLAGS) -c fast_orblib_engine.cpp -o fast_orblib_engine.o
+
+ORBLIBNMCDE= $(MGECDE) sub/numrec_arloc.f $(DOPCDE) dprkn_integrators.f90 orblib_f_new_mirror.f90 fast_orblib_engine.o
+ORBLIBNMOBJ= $(MGEOBJ) numrec_arloc.o $(DOPOBJ) dprkn_integrators.o orblib_f_new_mirror.o fast_orblib_engine.o
 
 ifeq ($(FAST),TRUE)
   ORBLIBNMOBJ=$(ORBLIBNMCDE)
 endif
 
-orblib_f_new_mirror.o : orblib_f_new_mirror.f90 $(MGEOBJ) numrec_arloc.o $(DOPOBJ)
+orblib_f_new_mirror.o : orblib_f_new_mirror.f90 $(MGEOBJ) numrec_arloc.o $(DOPOBJ) dprkn_integrators.o
 	$(fortran90) orblib_f_new_mirror.f90
 
 orblib_new_mirror : $(ORBLIBNMOBJ) orblibprogram.f90
-	$(link) orblib_new_mirror  $(ORBLIBNMOBJ) orblibprogram.f90
+	$(link) orblib_new_mirror  $(ORBLIBNMOBJ) orblibprogram.f90 $(CXXLIBS)
 
 orblib_bar : $(ORBLIBNMOBJ) orblibprogram_bar.f90
-	$(link) orblib_bar  $(ORBLIBNMOBJ) orblibprogram_bar.f90
+	$(link) orblib_bar  $(ORBLIBNMOBJ) orblibprogram_bar.f90 $(CXXLIBS)
 
 orbitstart_f.o : $(ORBLIBNMOBJ) $(MGEOBJ) orbitstart_f.f90
 	$(fortran90) orbitstart_f.f90
 
 orbitstart : $(ORBLIBNMOBJ) orbitstart_f.o orbitstart.f90
-	$(link) orbitstart  $(ORBLIBNMOBJ) orbitstart_f.o orbitstart.f90
+	$(link) orbitstart  $(ORBLIBNMOBJ) orbitstart_f.o orbitstart.f90 $(CXXLIBS)
 
 orbitstart_bar : $(ORBLIBNMOBJ) orbitstart_f.o orbitstart_bar.f90
-	$(link) orbitstart_bar  $(ORBLIBNMOBJ) orbitstart_f.o orbitstart_bar.f90
+	$(link) orbitstart_bar  $(ORBLIBNMOBJ) orbitstart_f.o orbitstart_bar.f90 $(CXXLIBS)
 
 sbh_probe : $(ORBLIBNMOBJ) orbitstart_f.o sbh_probe.f90
-	$(link) sbh_probe  $(ORBLIBNMOBJ) orbitstart_f.o sbh_probe.f90
+	$(link) sbh_probe  $(ORBLIBNMOBJ) orbitstart_f.o sbh_probe.f90 $(CXXLIBS)
 
 ##############################################################
 #

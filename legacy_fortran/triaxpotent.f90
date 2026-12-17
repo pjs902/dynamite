@@ -76,6 +76,7 @@ module triaxpotent
     ! global helper variables for the integration
     real(kind=dp), private:: gx, gy, gz
     integer(kind=i4b), private:: gn  ! global gauss index number
+    !$OMP THREADPRIVATE(gx, gy, gz, gn)
 
     ! Boundary for the inner approximation (in fraction of gauss sigma)
     real(kind=dp), private, parameter :: inner_approx = 0.0001
