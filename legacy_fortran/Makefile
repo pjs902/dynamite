@@ -177,6 +177,9 @@ nag.o : sub/nag.f
 numrec_arloc.o : sub/numrec_arloc.f
 	$(fortran77) sub/numrec_arloc.f
 
+dprkn_integrators.o : dprkn_integrators.f90 numeric_kinds_f.o interpolpotent.o
+	$(fortran90) dprkn_integrators.f90
+
 dop853.o: ./sub/dop853.f
 	$(fortran77) ./sub/dop853.f
 
@@ -225,14 +228,14 @@ triaxmassbin_bar: $(MGEOBJ) triaxmassbin_f.o triaxmassbin_bar.f90
 #
 #######################################################
 
-ORBLIBNMCDE= $(MGECDE) sub/numrec_arloc.f $(DOPCDE) orblib_f_new_mirror.f90
-ORBLIBNMOBJ= $(MGEOBJ) numrec_arloc.o $(DOPOBJ) orblib_f_new_mirror.o
+ORBLIBNMCDE= $(MGECDE) sub/numrec_arloc.f $(DOPCDE) dprkn_integrators.f90 orblib_f_new_mirror.f90
+ORBLIBNMOBJ= $(MGEOBJ) numrec_arloc.o $(DOPOBJ) dprkn_integrators.o orblib_f_new_mirror.o
 
 ifeq ($(FAST),TRUE)
   ORBLIBNMOBJ=$(ORBLIBNMCDE)
 endif
 
-orblib_f_new_mirror.o : orblib_f_new_mirror.f90 $(MGEOBJ) numrec_arloc.o $(DOPOBJ)
+orblib_f_new_mirror.o : orblib_f_new_mirror.f90 $(MGEOBJ) numrec_arloc.o $(DOPOBJ) dprkn_integrators.o
 	$(fortran90) orblib_f_new_mirror.f90
 
 orblib_new_mirror : $(ORBLIBNMOBJ) orblibprogram.f90

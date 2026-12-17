@@ -68,6 +68,23 @@ def _check_weight_solver_keys(settings: dict[str, object]) -> None:
         logging.getLogger(__name__).warning("weight_solver_settings: %s is not used and is ignored", k)
 
 
+KNOWN_ORBLIB_INTEGRATORS = frozenset(("dop853", "dprkn8"))
+
+
+def _validate_orblib_integrator(orblib_settings: dict[str, object]) -> str:
+    """Validate and normalize ``orblib_settings['integrator']`` (default ``'dop853'``)."""
+    raw = orblib_settings.get("integrator", "dop853")
+    if not isinstance(raw, str):
+        msg = f"orblib_settings: integrator must be a string in {sorted(KNOWN_ORBLIB_INTEGRATORS)}, got {raw!r}"
+        raise TypeError(msg)
+    val = raw.strip().lower()
+    if val not in KNOWN_ORBLIB_INTEGRATORS:
+        msg = f"orblib_settings: unknown integrator {raw!r}; expected one of {sorted(KNOWN_ORBLIB_INTEGRATORS)}"
+        raise ValueError(msg)
+    orblib_settings["integrator"] = val
+    return val
+
+
 class Settings(object):
     """
     Class to hold all configuration settings
@@ -150,6 +167,7 @@ class Settings(object):
         if 'initial_conditions' in self.orblib_settings:
             from dynamite import start_grid
             start_grid.validate(self.orblib_settings)
+        _validate_orblib_integrator(self.orblib_settings)
         for quad in ['nr', 'nth', 'nph']:
             key = 'quad_' + quad
             if key not in self.orblib_settings.keys():

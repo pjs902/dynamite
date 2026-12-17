@@ -49,6 +49,7 @@ CLEAN: tuple[str, ...] = (
     "dev_tests/test_admm_relaxation.py",
     "dev_tests/test_array_contracts.py",
     "dev_tests/test_combine_mirror_aperture_locality.py",
+    "dev_tests/test_dprkn8_config.py",
     "dev_tests/test_fast_orblib_bounds.py",
     "dev_tests/test_fit_exclude_sets.py",
     "dev_tests/test_gram_aperture_groups.py",
@@ -76,7 +77,7 @@ CLEAN: tuple[str, ...] = (
 )
 
 OURS_FUNCS: dict[str, tuple[str, ...]] = {
-    "dynamite/config_reader.py": ("_check_weight_solver_keys",),
+    "dynamite/config_reader.py": ("_check_weight_solver_keys", "_validate_orblib_integrator"),
     "dynamite/kinematics.py": (
         "pm_shift_matrix",
         "pm_shift_basis",
@@ -113,6 +114,7 @@ OURS_FUNCS: dict[str, tuple[str, ...]] = {
         "LegacyOrbitLibrary._install_merged_chunks",
         "LegacyOrbitLibrary._stamp_ics_parset",
         "LegacyOrbitLibrary._refuse_stale_merged",
+        "LegacyOrbitLibrary._integrator_env_prefix",
     ),
     "dynamite/orblib_chunks.py": (
         "_named_profile_weights",

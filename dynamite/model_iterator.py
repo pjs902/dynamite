@@ -1100,6 +1100,11 @@ class PooledModelIterator(ModelInnerIterator):
         if self.config.settings.multiprocessing_settings.get("qgrid_light_only", False):
             env = os.environ.copy()
             env["DYNAMITE_QGRID_LIGHT_ONLY"] = "1"
+        integrator = str(self.config.settings.orblib_settings.get("integrator", "dop853")).strip().lower()
+        if integrator != "dop853":
+            if env is None:
+                env = os.environ.copy()
+            env["DYNAMITE_INTEGRATOR"] = integrator
         with open(in_file, "rb") as fin, open(log_file, "wb") as fout:
             proc = subprocess.Popen(  # noqa: S603  # executable path from the config
                 [state["exe"]],
