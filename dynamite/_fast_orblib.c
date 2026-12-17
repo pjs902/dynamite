@@ -29,12 +29,14 @@ int walk_pm_records_c(
         if (i_min0 <= i_max0 && i_min1 <= i_max1) {
             if (p >= n32) return -1;
             int32_t nb = mv[p];
-            if (nb < 0 || p + 2 + (int64_t)(nb >> 2) > n32) return -1;
+            int64_t len0 = (int64_t)(i_max0 - i_min0 + 1);
+            int64_t cnt = len0 * (int64_t)(i_max1 - i_min1 + 1);
+            if (nb < 0 || (nb != cnt * 8 && nb != cnt * 4) || p + 2 + (int64_t)(nb >> 2) > n32) return -1;
             start[k] = p + 1;
             ivmin0[k] = i_min0;
             ivmin1[k] = i_min1;
-            n0[k] = (int64_t)(i_max0 - i_min0 + 1);
-            nv[k] = (int64_t)(nb >> 3);
+            n0[k] = len0;
+            nv[k] = cnt;
             p += 2 + (int64_t)(nb >> 2);
         } else {
             start[k] = 0;
@@ -326,16 +328,28 @@ void scatter_pm_hist_c(
             int64_t cnt = nv[k];
             if (cnt <= 0) continue;
             int64_t a_loc = kept_local_ap[j];
-            const double *src = (const double *)(buf + start[k] * 4);
+            int32_t nb = *(const int32_t *)(buf + (start[k] - 1) * 4);
             int64_t r0 = ivmin0[k] + centre0;
             int64_t c0 = ivmin1[k] + centre1;
             int64_t len0 = n0[k];
             int64_t len1 = cnt / len0;
-            for (int64_t i1 = 0; i1 < len1; i1++) {
-                int64_t col = c0 + i1;
-                const double *src_c = src + i1 * len0;
-                for (int64_t i0 = 0; i0 < len0; i0++) {
-                    out_o[(r0 + i0) * stride_v0 + col * na + a_loc] = src_c[i0];
+            if (nb == cnt * 4) {
+                const float *src = (const float *)(buf + start[k] * 4);
+                for (int64_t i1 = 0; i1 < len1; i1++) {
+                    int64_t col = c0 + i1;
+                    const float *src_c = src + i1 * len0;
+                    for (int64_t i0 = 0; i0 < len0; i0++) {
+                        out_o[(r0 + i0) * stride_v0 + col * na + a_loc] = (double)src_c[i0];
+                    }
+                }
+            } else {
+                const double *src = (const double *)(buf + start[k] * 4);
+                for (int64_t i1 = 0; i1 < len1; i1++) {
+                    int64_t col = c0 + i1;
+                    const double *src_c = src + i1 * len0;
+                    for (int64_t i0 = 0; i0 < len0; i0++) {
+                        out_o[(r0 + i0) * stride_v0 + col * na + a_loc] = src_c[i0];
+                    }
                 }
             }
         }
@@ -362,16 +376,28 @@ void scatter_pm_hist_f32_c(
             int64_t cnt = nv[k];
             if (cnt <= 0) continue;
             int64_t a_loc = kept_local_ap[j];
-            const double *src = (const double *)(buf + start[k] * 4);
+            int32_t nb = *(const int32_t *)(buf + (start[k] - 1) * 4);
             int64_t r0 = ivmin0[k] + centre0;
             int64_t c0 = ivmin1[k] + centre1;
             int64_t len0 = n0[k];
             int64_t len1 = cnt / len0;
-            for (int64_t i1 = 0; i1 < len1; i1++) {
-                int64_t col = c0 + i1;
-                const double *src_c = src + i1 * len0;
-                for (int64_t i0 = 0; i0 < len0; i0++) {
-                    out_o[(r0 + i0) * stride_v0 + col * na + a_loc] = (float)src_c[i0];
+            if (nb == cnt * 4) {
+                const float *src = (const float *)(buf + start[k] * 4);
+                for (int64_t i1 = 0; i1 < len1; i1++) {
+                    int64_t col = c0 + i1;
+                    const float *src_c = src + i1 * len0;
+                    for (int64_t i0 = 0; i0 < len0; i0++) {
+                        out_o[(r0 + i0) * stride_v0 + col * na + a_loc] = src_c[i0];
+                    }
+                }
+            } else {
+                const double *src = (const double *)(buf + start[k] * 4);
+                for (int64_t i1 = 0; i1 < len1; i1++) {
+                    int64_t col = c0 + i1;
+                    const double *src_c = src + i1 * len0;
+                    for (int64_t i0 = 0; i0 < len0; i0++) {
+                        out_o[(r0 + i0) * stride_v0 + col * na + a_loc] = (float)src_c[i0];
+                    }
                 }
             }
         }
@@ -797,12 +823,14 @@ int walk_pm_records_fd_c(
         if (i_min0 <= i_max0 && i_min1 <= i_max1) {
             if (p_bytes + 4 > nbytes) { free(buf); close(fd); return -1; }
             int32_t nb = hdr[6];
-            if (nb < 0 || p_bytes + 8 + (int64_t)nb > nbytes) { free(buf); close(fd); return -1; }
+            int64_t len0 = (int64_t)(i_max0 - i_min0 + 1);
+            int64_t cnt = len0 * (int64_t)(i_max1 - i_min1 + 1);
+            if (nb < 0 || (nb != cnt * 8 && nb != cnt * 4) || p_bytes + 8 + (int64_t)nb > nbytes) { free(buf); close(fd); return -1; }
             start[k]  = (p_bytes >> 2) + 1;
             ivmin0[k] = i_min0;
             ivmin1[k] = i_min1;
-            n0[k]     = (int64_t)(i_max0 - i_min0 + 1);
-            nv[k]     = (int64_t)(nb >> 3);
+            n0[k]     = len0;
+            nv[k]     = cnt;
             p_bytes  += 8 + (int64_t)nb;
         } else {
             start[k]  = 0;

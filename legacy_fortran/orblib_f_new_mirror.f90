@@ -128,13 +128,132 @@ end module random_gauss_generator
 ! Written by Remco van den Bosch <bosch@strw.leidenuniv.nl>
 ! Sterrewacht Leiden, The Netherlands
 
+module fast_engine_iface
+    use iso_c_binding
+    implicit none
+    logical, save :: fast_fused_active = .false.
+    logical, save :: fast_pm_f32 = .false.
+    integer(c_int), save :: fast_dense_mode = 1_c_int  ! 0=Dense76, 1=FREE76
+
+    interface
+        integer(c_int) function fast_engine_available_c() bind(C, name="fast_engine_available_c")
+            import :: c_int
+        end function fast_engine_available_c
+
+        subroutine fast_engine_pot_init_c(cx, cy, cz, inv_lnr, lnrmin, inv_eta, inv_xi, &
+                rmin2, rmax2, rc3, core_ax, core_ay, core_az, use_hcore, &
+                gm_bh, soft2, dm_type, nfw_pref, inv_rc, tp_cb, en_cb) &
+                bind(C, name="fast_engine_pot_init_c")
+            import :: c_ptr, c_funptr, c_double, c_int
+            type(c_ptr), value :: cx, cy, cz
+            real(c_double), value :: inv_lnr, lnrmin, inv_eta, inv_xi, rmin2, rmax2, rc3
+            real(c_double), value :: core_ax, core_ay, core_az, gm_bh, soft2, nfw_pref, inv_rc
+            integer(c_int), value :: use_hcore, dm_type
+            type(c_funptr), value :: tp_cb, en_cb
+        end subroutine fast_engine_pot_init_c
+
+        subroutine fast_qgrid_init_c(n1, n2, n3, light_only, lr2_in, ltan2th_in, ltanph_in) &
+                bind(C, name="fast_qgrid_init_c")
+            import :: c_int, c_double
+            integer(c_int), value :: n1, n2, n3, light_only
+            real(c_double), intent(in) :: lr2_in(*), ltan2th_in(*), ltanph_in(*)
+        end subroutine fast_qgrid_init_c
+
+        subroutine fast_qgrid_extract_c(ql_out) bind(C, name="fast_qgrid_extract_c")
+            import :: c_double
+            real(c_double), intent(out) :: ql_out(*)
+        end subroutine fast_qgrid_extract_c
+
+        subroutine fast_bin_init_c(n_ap, theta_proj, phi_proj, psi_proj) &
+                bind(C, name="fast_bin_init_c")
+            import :: c_int, c_double
+            integer(c_int), value :: n_ap
+            real(c_double), value :: theta_proj, phi_proj, psi_proj
+        end subroutine fast_bin_init_c
+
+        subroutine fast_bin_add_aperture_c(ap0, dim, psf_conv, &
+                r1, r2, sx, sy, b1, b2, idx, idy, bx, by, &
+                do_bin, n_blocks, bin_order_ptr, &
+                beg1, end1, width1, bins1, beg2, end2, width2, bins2) &
+                bind(C, name="fast_bin_add_aperture_c")
+            import :: c_int, c_double, c_ptr
+            integer(c_int), value :: ap0, dim, psf_conv, bx, by, do_bin, n_blocks, bins1, bins2
+            real(c_double), value :: r1, r2, sx, sy, b1, b2, idx, idy
+            real(c_double), value :: beg1, end1, width1, beg2, end2, width2
+            type(c_ptr), value :: bin_order_ptr
+        end subroutine fast_bin_add_aperture_c
+
+        subroutine fast_bin_reset_c() bind(C, name="fast_bin_reset_c")
+        end subroutine fast_bin_reset_c
+
+        subroutine fast_fused_bundle_c(n_dith, y0_in, xend_in, step_out_in, xout_init_in, &
+                rtol, atol, nmax, n_orbits, n_pts, dense_mode, otypes_out, moments_out, &
+                tot_nfcn, tot_nstep, tot_naccpt, tot_nrejct, tot_calls) bind(C, name="fast_fused_bundle_c")
+            import :: c_int, c_int64_t, c_double
+            integer(c_int), value :: n_dith, nmax, n_pts, dense_mode
+            real(c_double), value :: rtol, atol, n_orbits
+            real(c_double), intent(in) :: y0_in(*), xend_in(*), step_out_in(*), xout_init_in(*)
+            integer(c_int), intent(out) :: otypes_out(*)
+            real(c_double), intent(out) :: moments_out(*)
+            integer(c_int64_t), intent(inout) :: tot_nfcn, tot_nstep, tot_naccpt, tot_nrejct, tot_calls
+        end subroutine fast_fused_bundle_c
+
+        subroutine fast_hist_extract_0d_c(ap0, out_vals) bind(C, name="fast_hist_extract_0d_c")
+            import :: c_int, c_double
+            integer(c_int), value :: ap0
+            real(c_double), intent(out) :: out_vals(*)
+        end subroutine fast_hist_extract_0d_c
+
+        subroutine fast_hist_extract_1d_c(ap0, bout_out, eout_out, offsets_out, vals_out) &
+                bind(C, name="fast_hist_extract_1d_c")
+            import :: c_int, c_int32_t, c_double
+            integer(c_int), value :: ap0
+            integer(c_int32_t), intent(out) :: bout_out(*), eout_out(*), offsets_out(*)
+            real(c_double), intent(out) :: vals_out(*)
+        end subroutine fast_hist_extract_1d_c
+
+        subroutine fast_hist_extract_2d_c(ap0, b1_out, b2_out, e1_out, e2_out, offsets_out, vals_out) &
+                bind(C, name="fast_hist_extract_2d_c")
+            import :: c_int, c_int32_t, c_double
+            integer(c_int), value :: ap0
+            integer(c_int32_t), intent(out) :: b1_out(*), b2_out(*), e1_out(*), e2_out(*), offsets_out(*)
+            real(c_double), intent(out) :: vals_out(*)
+        end subroutine fast_hist_extract_2d_c
+
+        subroutine fast_hist_extract_2d_f32_c(ap0, b1_out, b2_out, e1_out, e2_out, offsets_out, vals_out) &
+                bind(C, name="fast_hist_extract_2d_f32_c")
+            import :: c_int, c_int32_t, c_float
+            integer(c_int), value :: ap0
+            integer(c_int32_t), intent(out) :: b1_out(*), b2_out(*), e1_out(*), e2_out(*), offsets_out(*)
+            real(c_float), intent(out) :: vals_out(*)
+        end subroutine fast_hist_extract_2d_f32_c
+    end interface
+
+contains
+    subroutine tp_accel_tramp_c(x, y, z, vx, vy, vz) bind(C)
+        use triaxpotent, only: tp_accel
+        real(c_double), intent(in) :: x, y, z
+        real(c_double), intent(out) :: vx, vy, vz
+        call tp_accel(x, y, z, vx, vy, vz)
+    end subroutine tp_accel_tramp_c
+
+    subroutine energy_tramp_c(y, en) bind(C)
+        use interpolpot, only: ip_potent
+        real(c_double), intent(in) :: y(6)
+        real(c_double), intent(out) :: en
+        real(c_double) :: ep
+        call ip_potent(y(1), y(2), y(3), ep)
+        en = ep - 0.5_c_double*(y(4)*y(4) + y(5)*y(5) + y(6)*y(6))
+    end subroutine energy_tramp_c
+end module fast_engine_iface
+
 module integrator
     ! Integrator module. Integrates a point in the MGE potential
     use numeric_kinds
     implicit none
     private
 
-    public  :: integrator_integrate
+    public  :: integrator_integrate, integrator_integrate_bundle_fused, integrator_can_fuse
 
     public  :: integrator_setup, integrator_set_current, integrator_setup_bar
 
@@ -176,7 +295,8 @@ module integrator
     real(kind=dp), private :: integrator_accuracy
 
     ! Integrator choice: default DOP853; set DYNAMITE_INTEGRATOR=dprkn8 for Omega=0 RKN8
-    logical, private :: use_dprkn8 = .false.
+    logical, public :: use_dprkn8 = .false.
+    logical, public :: use_fast_engine = .false.
 
     ! Number of orbit ditherings
     integer(kind=i4b), public :: integrator_dithering
@@ -362,6 +482,46 @@ contains
                 error stop "integrator: unknown DYNAMITE_INTEGRATOR (expected dop853 or dprkn8)"
             end select
         end if
+        block
+            use fast_engine_iface, only: fast_dense_mode, fast_pm_f32, fast_engine_available_c
+            use iso_c_binding, only: c_int
+            character(len=32) :: ev2
+            integer(kind=i4b) :: st2
+            use_fast_engine = .false.
+            fast_dense_mode = 1_c_int
+            fast_pm_f32 = .false.
+            if (use_dprkn8 .and. fast_engine_available_c() /= 0_c_int) then
+                use_fast_engine = .true.
+                ev2 = ""
+                call get_environment_variable("DYNAMITE_FAST_ENGINE", ev2, status=st2)
+                if (st2 == 0 .and. len_trim(ev2) > 0) then
+                    select case (trim(adjustl(ev2)))
+                    case ("0", "false", "FALSE", "no", "NO")
+                        use_fast_engine = .false.
+                    case ("1", "true", "TRUE", "yes", "YES")
+                        use_fast_engine = .true.
+                    end select
+                end if
+                ev2 = ""
+                call get_environment_variable("DYNAMITE_DENSE_MODE", ev2, status=st2)
+                if (st2 == 0 .and. len_trim(ev2) > 0) then
+                    select case (trim(adjustl(ev2)))
+                    case ("dense76", "DENSE76", "0")
+                        fast_dense_mode = 0_c_int
+                    case ("free76", "FREE76", "1")
+                        fast_dense_mode = 1_c_int
+                    end select
+                end if
+                ev2 = ""
+                call get_environment_variable("DYNAMITE_PM_FLOAT32", ev2, status=st2)
+                if (st2 == 0 .and. len_trim(ev2) > 0) then
+                    select case (trim(adjustl(ev2)))
+                    case ("1", "true", "TRUE", "yes", "YES")
+                        fast_pm_f32 = .true.
+                    end select
+                end if
+            end if
+        end block
         if (use_dprkn8) then
             print *, "  * Integrator method: DPRKN8 (8th-order FSAL RKN, Dense76, Omega=0)"
         else
@@ -375,7 +535,7 @@ contains
         !----------------------------------------------------------------------
         if (allocated(xini)) then
             deallocate (xini, yini, zini, vxini, vyini, vzini, gener, gi2, gi3, &
-                        vcirc, tcirc, rcirc, regurizable, vel_old, pos_old)
+                        vcirc, tcirc, rcirc, regurizable)
         end if
 
         if (allocated(pos_old)) then
@@ -485,6 +645,89 @@ contains
             alldone = .true.
 
     end subroutine integrator_integrate
+
+    logical function integrator_can_fuse()
+        use initial_parameters, only: Omega, dm_profile_type, grav_const_km, xmbh, softl_km
+        use interpolpot, only: ip_export_c
+        use dmpotent, only: dm_export_c
+        use fast_engine_iface, only: fast_engine_pot_init_c, tp_accel_tramp_c, energy_tramp_c, fast_engine_available_c
+        use iso_c_binding, only: c_ptr, c_double, c_int, c_funloc
+        type(c_ptr) :: pcx, pcy, pcz
+        real(c_double) :: inv_lnr, lnrmin, inv_eta, inv_xi, rmin2, rmax2, rc3, cax, cay, caz
+        real(c_double) :: rhoc_v, rc_v, nfw_pref, inv_rc
+        integer(c_int) :: use_hcore, has_sbh
+
+        integrator_can_fuse = .false.
+        if (.not. use_fast_engine) return
+        if (fast_engine_available_c() == 0_c_int) return
+        if (Omega /= 0.0_dp) return
+        call dm_export_c(rhoc_v, rc_v, has_sbh)
+        if (has_sbh /= 0 .or. dm_profile_type > 1) return
+        if (dm_profile_type == 1 .and. rc_v > 0.0_dp) then
+            nfw_pref = -4.0_dp * pi_d * grav_const_km * rhoc_v * (rc_v**3)
+            inv_rc = 1.0_dp / rc_v
+        else
+            nfw_pref = 0.0_dp; inv_rc = 0.0_dp
+        end if
+        call ip_export_c(pcx, pcy, pcz, inv_lnr, lnrmin, inv_eta, inv_xi, &
+                         rmin2, rmax2, rc3, cax, cay, caz, use_hcore)
+        call fast_engine_pot_init_c(pcx, pcy, pcz, inv_lnr, lnrmin, inv_eta, inv_xi, &
+                                    rmin2, rmax2, rc3, cax, cay, caz, use_hcore, &
+                                    grav_const_km * xmbh, softl_km * softl_km, &
+                                    int(dm_profile_type, c_int), nfw_pref, inv_rc, &
+                                    c_funloc(tp_accel_tramp_c), c_funloc(energy_tramp_c))
+        integrator_can_fuse = .true.
+    end function integrator_can_fuse
+
+    subroutine integrator_integrate_bundle_fused(alldone)
+        use fast_engine_iface, only: fast_fused_bundle_c, fast_dense_mode
+        use iso_c_binding, only: c_int, c_double
+        logical, intent(out) :: alldone
+        integer(kind=i4b) :: nd3, d, temporbit, seed_scratch, seed_warm, nmax_v
+        real(kind=dp) :: ran1, seed_discard
+        real(c_double), allocatable :: y0_b(:), xend_b(:), step_b(:), xout_b(:), mom_b(:)
+        integer(c_int), allocatable :: otyp_b(:)
+
+        integrator_current = integrator_current + 1
+        if (integrator_current > integrator_start + integrator_number - 1) then
+            alldone = .true.
+            return
+        end if
+        alldone = .false.
+        totalnotregularizable = 0
+        seed_scratch = -1 - mod(integrator_seed + 7919*integrator_current, 2147483646)
+        seed_discard = ran1(seed_scratch)
+        do seed_warm = 1, 16
+            seed_discard = ran1(1)
+        end do
+        print *, "  * Starting integrating :", integrator_current
+
+        nd3 = integrator_dithering**3
+        allocate(y0_b(6*nd3), xend_b(nd3), step_b(nd3), xout_b(nd3), otyp_b(nd3), mom_b(5*nd3))
+        do d = 1, nd3
+            call integrator_whichorbit(integrator_current, d, temporbit)
+            if (regurizable(temporbit) == 1) totalnotregularizable = 1
+            y0_b(6*(d-1)+1) = xini(temporbit)
+            y0_b(6*(d-1)+2) = yini(temporbit)
+            y0_b(6*(d-1)+3) = zini(temporbit)
+            y0_b(6*(d-1)+4) = vxini(temporbit)
+            y0_b(6*(d-1)+5) = vyini(temporbit)
+            y0_b(6*(d-1)+6) = vzini(temporbit)
+            xend_b(d) = integrator_n_orbits * tcirc(temporbit)
+            step_b(d) = xend_b(d) / real(integrator_points + 4, dp)
+            xout_b(d) = step_b(d) * (1.0_dp + ran1(1))
+        end do
+        nmax_v = max(floor(min(dble(huge(1_i4b) - 1), 1.0_dp/integrator_accuracy*integrator_n_orbits/200), kind=i4b), 100000_i4b)
+        call fast_fused_bundle_c(int(nd3, c_int), y0_b, xend_b, step_b, xout_b, &
+                                 integrator_accuracy, integrator_accuracy, int(nmax_v, c_int), &
+                                 integrator_n_orbits, int(integrator_points, c_int), fast_dense_mode, &
+                                 otyp_b, mom_b, tot_nfcn, tot_nstep, tot_naccpt, tot_nrejct, tot_calls)
+        do d = 1, nd3
+            integrator_orbittypes(d) = otyp_b(d)
+            integrator_moments(1:5, d) = mom_b(5*(d-1)+1 : 5*d)
+        end do
+        deallocate(y0_b, xend_b, step_b, xout_b, otyp_b, mom_b)
+    end subroutine integrator_integrate_bundle_fused
 
 !  !++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
 !  subroutine integrator_integrate_nodith(pos,vel,otype,done,first,alldone)
@@ -1926,7 +2169,7 @@ module binning
     integer(kind=i4b), public, allocatable, dimension(:)   ::  bin_type
 
     ! The way the boxes should be binned (order,ap)
-    integer(kind=i4b), public, allocatable, dimension(:, :) ::  bin_order
+    integer(kind=i4b), public, allocatable, target, dimension(:, :) ::  bin_order
 
     ! The total amount of boxes in the binned boxes
     ! ( actually maxval(binning_order(ap)) )
@@ -2190,23 +2433,72 @@ contains
             h_n_stored(:) = 0.0_dp
         end where
 
-        do i = 1, h_n
-            bg = h_start(i)
-            ed = h_blocks(i) + h_start(i) - 1
-            if (ap_hist_dim(i) < 2) then  ! 0d or 1d histograms
-                histogram(1:h_bin(i, 1), bg:ed) = h_n_stored(i) * histogram(1:h_bin(i, 1), bg:ed)
-                if (ap_hist_dim(i) == 0) then
-                    if (h_bin(i, 1) /= 1) error stop " 0d histogram must have 1 bin only."
-                    write (unit=handle_pops) histogram(1, bg:ed)
+        block
+            use fast_engine_iface, only: fast_fused_active, fast_pm_f32, fast_hist_extract_0d_c, &
+                                         fast_hist_extract_1d_c, fast_hist_extract_2d_c, fast_hist_extract_2d_f32_c
+            use iso_c_binding, only: c_int, c_float
+            integer(kind=i4b) :: nb, kk, p0, p1
+            integer(c_int), allocatable :: b1a(:), b2a(:), e1a(:), e2a(:), offs(:)
+            real(kind=dp), allocatable :: vbuf(:)
+            real(c_float), allocatable :: vbuf_f32(:)
+            do i = 1, h_n
+                if (fast_fused_active) then
+                    nb = h_blocks(i)
+                    if (ap_hist_dim(i) == 0) then
+                        allocate(vbuf(nb))
+                        call fast_hist_extract_0d_c(int(i - 1, c_int), vbuf)
+                        write (unit=handle_pops) vbuf(1:nb)
+                        deallocate(vbuf)
+                    else if (ap_hist_dim(i) == 1) then
+                        allocate(b1a(nb), e1a(nb), offs(nb + 1), vbuf(max(1, nb * h_bin(i, 1))))
+                        call fast_hist_extract_1d_c(int(i - 1, c_int), b1a, e1a, offs, vbuf)
+                        do kk = 1, nb
+                            write (unit=handle) b1a(kk), e1a(kk)
+                            p0 = offs(kk) + 1; p1 = offs(kk + 1)
+                            if (p1 >= p0) write (unit=handle) vbuf(p0:p1)
+                        end do
+                        deallocate(b1a, e1a, offs, vbuf)
+                    else
+                        allocate(b1a(nb), b2a(nb), e1a(nb), e2a(nb), offs(nb + 1))
+                        if (fast_pm_f32) then
+                            allocate(vbuf_f32(max(1, nb * h_bin(i, 1) * h_bin(i, 2))))
+                            call fast_hist_extract_2d_f32_c(int(i - 1, c_int), b1a, b2a, e1a, e2a, offs, vbuf_f32)
+                            do kk = 1, nb
+                                write (unit=handle_pm) (/b1a(kk), b2a(kk)/), (/e1a(kk), e2a(kk)/)
+                                p0 = offs(kk) + 1; p1 = offs(kk + 1)
+                                if (p1 >= p0) write (unit=handle_pm) vbuf_f32(p0:p1)
+                            end do
+                            deallocate(vbuf_f32)
+                        else
+                            allocate(vbuf(max(1, nb * h_bin(i, 1) * h_bin(i, 2))))
+                            call fast_hist_extract_2d_c(int(i - 1, c_int), b1a, b2a, e1a, e2a, offs, vbuf)
+                            do kk = 1, nb
+                                write (unit=handle_pm) (/b1a(kk), b2a(kk)/), (/e1a(kk), e2a(kk)/)
+                                p0 = offs(kk) + 1; p1 = offs(kk + 1)
+                                if (p1 >= p0) write (unit=handle_pm) vbuf(p0:p1)
+                            end do
+                            deallocate(vbuf)
+                        end if
+                        deallocate(b1a, b2a, e1a, e2a, offs)
+                    end if
                 else
-                    call histogram_write_compat_sparse(handle, i, histogram(1:h_bin(i, 1), bg:ed))
+                    bg = h_start(i); ed = h_blocks(i) + h_start(i) - 1
+                    if (ap_hist_dim(i) < 2) then
+                        histogram(1:h_bin(i, 1), bg:ed) = h_n_stored(i) * histogram(1:h_bin(i, 1), bg:ed)
+                        if (ap_hist_dim(i) == 0) then
+                            if (h_bin(i, 1) /= 1) error stop " 0d histogram must have 1 bin only."
+                            write (unit=handle_pops) histogram(1, bg:ed)
+                        else
+                            call histogram_write_compat_sparse(handle, i, histogram(1:h_bin(i, 1), bg:ed))
+                        end if
+                    else
+                        histogram2d(1:h_bin(i, 1), 1:h_bin(i, 2), bg:ed) = &
+                            h_n_stored(i) * histogram2d(1:h_bin(i, 1), 1:h_bin(i, 2), bg:ed)
+                        call histogram2d_write_compat_sparse(handle_pm, i, histogram2d(1:h_bin(i, 1), 1:h_bin(i, 2), bg:ed))
+                    end if
                 end if
-            else  ! 2d histograms
-                histogram2d(1:h_bin(i, 1), 1:h_bin(i, 2), bg:ed) = &
-                    h_n_stored(i) * histogram2d(1:h_bin(i, 1), 1:h_bin(i, 2), bg:ed)
-                call histogram2d_write_compat_sparse(handle_pm, i, histogram2d(1:h_bin(i, 1), 1:h_bin(i, 2), bg:ed))
-            end if
-        end do
+            end do
+        end block
     end subroutine histogram_write
 
     !++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
@@ -2637,6 +2929,41 @@ contains
             print *, "  * understand the ouput correctly (exception: pops data "
             print *, "  * velocity-bins may differ)."
         end if
+        block
+            use fast_engine_iface, only: fast_bin_init_c, fast_bin_add_aperture_c, fast_engine_available_c
+            use projection, only: theta_proj, phi_proj, psi_proj
+            use aperture_boxed, only: aperture_boxed_params
+            use psf, only: psf_needs_conv
+            use binning, only: bin_order
+            use iso_c_binding, only: c_int, c_ptr, c_loc, c_null_ptr
+            integer(kind=i4b) :: k_ap, bx_v, by_v, psfc_v, b2_v
+            real(kind=dp) :: r1_v, r2_v, sx_v, sy_v, b1_v, b2_d, idx_v, idy_v, bg2_v, ed2_v, wd2_v
+            type(c_ptr) :: bo_ptr
+            if (fast_engine_available_c() /= 0_c_int) then
+                call fast_bin_init_c(int(aperture_n, c_int), theta_proj, phi_proj, psi_proj)
+                do k_ap = 1, aperture_n
+                    call aperture_boxed_params(k_ap, r1_v, r2_v, sx_v, sy_v, b1_v, b2_d, idx_v, idy_v, bx_v)
+                    by_v = aperture_size(k_ap) / bx_v
+                    psfc_v = merge(1, 0, psf_needs_conv(aperture_psf(k_ap)))
+                    if (bin_type(k_ap) == 1) then
+                        bo_ptr = c_loc(bin_order(1, k_ap))
+                    else
+                        bo_ptr = c_null_ptr
+                    end if
+                    if (ap_hist_dim(k_ap) == 2) then
+                        bg2_v = h_beg(k_ap, 2); ed2_v = h_end(k_ap, 2); wd2_v = h_width(k_ap, 2); b2_v = h_bin(k_ap, 2)
+                    else
+                        bg2_v = 0.0_dp; ed2_v = 0.0_dp; wd2_v = 1.0_dp; b2_v = 1
+                    end if
+                    call fast_bin_add_aperture_c(int(k_ap - 1, c_int), int(ap_hist_dim(k_ap), c_int), &
+                        int(psfc_v, c_int), r1_v, r2_v, sx_v, sy_v, b1_v, b2_d, idx_v, idy_v, &
+                        int(bx_v, c_int), int(by_v, c_int), int(bin_type(k_ap), c_int), &
+                        int(h_blocks(k_ap), c_int), bo_ptr, &
+                        h_beg(k_ap, 1), h_end(k_ap, 1), h_width(k_ap, 1), int(h_bin(k_ap, 1), c_int), &
+                        bg2_v, ed2_v, wd2_v, int(b2_v, c_int))
+                end do
+            end if
+        end block
         print *, "  ** Histogram module setup finished"
 
     end subroutine histogram_setup
@@ -2752,6 +3079,15 @@ contains
         quad_ltan2th(:) = tan(quad_lth(:))**2.0_dp
 
         call qgrid_reset()
+        block
+            use fast_engine_iface, only: fast_qgrid_init_c, fast_engine_available_c
+            use iso_c_binding, only: c_int
+            if (fast_engine_available_c() /= 0_c_int) then
+                call fast_qgrid_init_c(int(quad_nr, c_int), int(quad_nth, c_int), int(quad_nph, c_int), &
+                                       merge(1_c_int, 0_c_int, qgrid_light_only), &
+                                       quad_lr2(2:quad_nr), quad_ltan2th(2:quad_nth), quad_ltanph(2:quad_nph))
+            end if
+        end block
 
     end subroutine qgrid_setup
 
@@ -2959,6 +3295,14 @@ contains
         !----------------------------------------------------------------------
 
         print *, "  * Writing intrisic moment octant"
+        block
+            use fast_engine_iface, only: fast_fused_active, fast_qgrid_extract_c
+            if (fast_fused_active) then
+                call fast_qgrid_extract_c(quadrant_light)
+                write (unit=hdl) quadrant_light(:, :, :, :)
+                return
+            end if
+        end block
 
         if (.not. qgrid_light_only) then
             where (quadrant_light(1, :, :, :) /= 0.0_dp)
@@ -3349,7 +3693,8 @@ contains
                               histogram_velbin, histogram_store, histogram_boxed_store_fused, &
                               histogram_add_n_stored, h_maxdim
         use projection, only: project, projection_symmetry
-        use integrator, only: integrator_integrate, integrator_points
+        use integrator, only: integrator_integrate, integrator_integrate_bundle_fused, integrator_can_fuse, integrator_points
+        use fast_engine_iface, only: fast_fused_active, fast_bin_reset_c, fast_dense_mode, fast_pm_f32
         use output, only: output_write
         use quadrantgrid, only: qgrid_reset, qgrid_store
         use psf, only: psf_n, psf_gaussian, psf_needs_conv, psf_max_pad
@@ -3370,7 +3715,28 @@ contains
         integer(kind=i4b) :: type
         real(kind=dp) :: t1, t2
         alldone = .false.
+        fast_fused_active = integrator_can_fuse()
+        if (fast_fused_active) then
+            do i = 1, psf_n
+                if (psf_needs_conv(i)) fast_fused_active = .false.
+            end do
+        end if
         print *, "  ** Starting Orbit Calculations"
+        if (fast_fused_active) then
+            print *, "  ** FUSED C++20 AVX-512 SIMT8 DPRKN8 + AVX-512 bin_orbit ACTIVE! dense_mode=", &
+                fast_dense_mode, " pm_f32=", fast_pm_f32
+            do
+                call cpu_time(t1)
+                call fast_bin_reset_c()
+                call integrator_integrate_bundle_fused(alldone)
+                if (alldone) exit
+                call output_write()
+                call cpu_time(t2)
+                print *, "  * Time spent one orbit:", t2 - t1, " seconds"
+            end do
+            print *, "  ** Finished Orbit Calculations"
+            return
+        end if
         if (Omega /= 0.0_dp) print*,"Pattern speed ==================== ", Omega ! (BT)
         do  ! for each orbit
 
