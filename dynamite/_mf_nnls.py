@@ -67,6 +67,21 @@ def _load_lib() -> ctypes.CDLL | None:
             ctypes.c_void_p,
         ]
         lib.mf_load_pm_files.restype = ctypes.c_int
+        lib.mf_set_pm_rebin.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int64,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int64,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+        ]
+        lib.mf_set_pm_rebin.restype = ctypes.c_int
         lib.mf_read_losvd_file_f32.argtypes = [
             ctypes.c_char_p,
             ctypes.c_int64,
@@ -314,9 +329,13 @@ def _populate_1d_and_density(
 class _Pm2dMeta:
     ap_nv0: list[int]
     ap_nv1: list[int]
+    ap_src_nv0: list[int]
+    ap_src_nv1: list[int]
     ap_c0: list[int]
     ap_c1: list[int]
     ap_base: list[int]
+    ap_rebin_id: list[int]
+    rebin_specs: list[tuple[np.ndarray, np.ndarray]]
     inv_e_chunks: list[np.ndarray]
     b_chunks: list[np.ndarray]
     prj_econ_chunks: list[np.ndarray]
@@ -324,16 +343,49 @@ class _Pm2dMeta:
     row_cursor: int = 0
 
 
-def _collect_2d_pm_meta(nnls: Any, stars: Any, obs_values: list[Any], excluded: set[str]) -> _Pm2dMeta:
-    meta = _Pm2dMeta([], [], [], [], [], [], [], [], [])
+def _pm_set_rebin_spec(
+    kins: Any,
+    src_nv0: int,
+    src_nv1: int,
+    vel_scale: float,
+) -> tuple[int, int, tuple[np.ndarray, np.ndarray] | None]:
+    """Return ``(dst_nv0, dst_nv1, (rx_cm, ry_cm) | None)`` for a 2D PM set."""
+    h2d = kins.as_histogram2d()
+    dst_nv0, dst_nv1 = int(h2d.y.shape[1]), int(h2d.y.shape[2])
+    width = np.asarray(kins.hist_width, dtype=np.float64)
+    src_xedg0 = np.linspace(-width[0] / 2.0, width[0] / 2.0, num=src_nv0 + 1, endpoint=True) * vel_scale
+    src_xedg1 = np.linspace(-width[1] / 2.0, width[1] / 2.0, num=src_nv1 + 1, endpoint=True) * vel_scale
+    src_x0 = 0.5 * (src_xedg0[:-1] + src_xedg0[1:])
+    src_x1 = 0.5 * (src_xedg1[:-1] + src_xedg1[1:])
+    if src_nv0 == dst_nv0 and src_nv1 == dst_nv1 and np.allclose(h2d.x[0], src_x0) and np.allclose(h2d.x[1], src_x1):
+        return dst_nv0, dst_nv1, None
+    rx = np.asfortranarray(dyn_kin.cdf_regrid_matrix(src_xedg0, h2d.xedg[0]), dtype=np.float64)
+    ry = np.asfortranarray(dyn_kin.cdf_regrid_matrix(src_xedg1, h2d.xedg[1]), dtype=np.float64)
+    return dst_nv0, dst_nv1, (rx, ry)
+
+
+def _collect_2d_pm_meta(
+    nnls: Any,
+    orblib: Any,
+    stars: Any,
+    obs_values: list[Any],
+    excluded: set[str],
+) -> _Pm2dMeta:
+    meta = _Pm2dMeta([], [], [], [], [], [], [], [], [], [], [], [], [])
+    vel_scale = float(getattr(orblib, "velocity_scaling_factor", 1.0))
     idx_ap = 0
     for si, kins in enumerate(stars.kinematic_data):
         n_ap = int(kins.n_spatial_bins)
         hb = getattr(kins, "hist_bins", None)
         if hb is not None and not isinstance(hb, (int, np.integer)):
-            nv0, nv1 = int(hb[0]), int(hb[1])
-            c0, c1 = (nv0 - 1) // 2, (nv1 - 1) // 2
+            src_nv0, src_nv1 = int(hb[0]), int(hb[1])
+            c0, c1 = (src_nv0 - 1) // 2, (src_nv1 - 1) // 2
+            dst_nv0, dst_nv1, rebin_pair = _pm_set_rebin_spec(kins, src_nv0, src_nv1, vel_scale)
             is_excl = bool(excluded and kins.name in excluded)
+            rebin_id = -1
+            if rebin_pair is not None and not is_excl:
+                rebin_id = len(meta.rebin_specs)
+                meta.rebin_specs.append(rebin_pair)
             prj_i = nnls.projected_masses[idx_ap : idx_ap + n_ap]
             obs_i, err_i = obs_values[si]
             obs_sc = np.ravel((obs_i.T * prj_i).T).astype(np.float64)
@@ -344,13 +396,16 @@ def _collect_2d_pm_meta(nnls: Any, stars: Any, obs_values: list[Any], excluded: 
                 np.divide(obs_sc, err_sc, out=b_i, where=err_sc != 0.0)
                 meta.b_chunks.append(b_i)
             for _ in range(n_ap):
-                meta.ap_nv0.append(nv0)
-                meta.ap_nv1.append(nv1)
+                meta.ap_nv0.append(dst_nv0)
+                meta.ap_nv1.append(dst_nv1)
+                meta.ap_src_nv0.append(src_nv0)
+                meta.ap_src_nv1.append(src_nv1)
                 meta.ap_c0.append(c0)
                 meta.ap_c1.append(c1)
+                meta.ap_rebin_id.append(rebin_id)
                 meta.ap_base.append(-1 if is_excl else meta.row_cursor)
                 if not is_excl:
-                    meta.row_cursor += nv0 * nv1
+                    meta.row_cursor += dst_nv0 * dst_nv1
             econ_i = np.zeros(n_ap, dtype=np.float64) if is_excl else np.abs(prj_i * nnls.projected_mass_error)
             b_prj_i = np.zeros(n_ap, dtype=np.float64)
             np.divide(prj_i, econ_i, out=b_prj_i, where=econ_i != 0.0)
@@ -360,16 +415,49 @@ def _collect_2d_pm_meta(nnls: Any, stars: Any, obs_values: list[Any], excluded: 
     return meta
 
 
+def _apply_pm_rebin_specs(lib: ctypes.CDLL, handle: Any, meta: _Pm2dMeta) -> None:
+    if not meta.rebin_specs:
+        return
+    n_specs = len(meta.rebin_specs)
+    ap_src_nv0_a = np.ascontiguousarray(meta.ap_src_nv0, dtype=np.int32)
+    ap_src_nv1_a = np.ascontiguousarray(meta.ap_src_nv1, dtype=np.int32)
+    ap_rebin_id_a = np.ascontiguousarray(meta.ap_rebin_id, dtype=np.int32)
+    spec_d0 = np.ascontiguousarray([rx.shape[0] for rx, _ in meta.rebin_specs], dtype=np.int32)
+    spec_s0 = np.ascontiguousarray([rx.shape[1] for rx, _ in meta.rebin_specs], dtype=np.int32)
+    spec_d1 = np.ascontiguousarray([ry.shape[0] for _, ry in meta.rebin_specs], dtype=np.int32)
+    spec_s1 = np.ascontiguousarray([ry.shape[1] for _, ry in meta.rebin_specs], dtype=np.int32)
+    rx_ptrs = (ctypes.c_void_p * n_specs)(*[rx.ctypes.data for rx, _ in meta.rebin_specs])
+    ry_ptrs = (ctypes.c_void_p * n_specs)(*[ry.ctypes.data for _, ry in meta.rebin_specs])
+    rc = int(
+        lib.mf_set_pm_rebin(
+            handle,
+            len(meta.ap_nv0),
+            ap_src_nv0_a.ctypes.data,
+            ap_src_nv1_a.ctypes.data,
+            ap_rebin_id_a.ctypes.data,
+            n_specs,
+            spec_d0.ctypes.data,
+            spec_s0.ctypes.data,
+            spec_d1.ctypes.data,
+            spec_s1.ctypes.data,
+            ctypes.byref(rx_ptrs),
+            ctypes.byref(ry_ptrs),
+        )
+    )
+    if rc != 0:
+        raise RuntimeError(f"mf_set_pm_rebin failed (rc={rc})")
+
+
 def _load_2d_pm_block(
     lib: ctypes.CDLL,
     handle: Any,
     nnls: Any,
     stars: Any,
     obs_values: list[Any],
-    ctx: tuple[_OrblibLayout, dict[str, str], set[str]],
+    ctx: tuple[_OrblibLayout, dict[str, str], set[str], Any],
 ) -> None:
-    lay, paths, excluded = ctx
-    meta = _collect_2d_pm_meta(nnls, stars, obs_values, excluded)
+    lay, paths, excluded, orblib = ctx
+    meta = _collect_2d_pm_meta(nnls, orblib, stars, obs_values, excluded)
     if not meta.ap_nv0:
         return
     inv_e_pm = (
@@ -407,6 +495,7 @@ def _load_2d_pm_block(
     )
     if rc != 0:
         raise RuntimeError(f"mf_load_pm_files failed (rc={rc})")
+    _apply_pm_rebin_specs(lib, handle, meta)
 
     pm_econ = np.concatenate(meta.prj_econ_chunks)
     pm_inv_e = np.ascontiguousarray(np.where(pm_econ != 0.0, 1.0 / pm_econ, 0.0), dtype=np.float64)
@@ -580,7 +669,7 @@ def solve_matrix_free(
         with _resolve_dat_files(orblib, needed) as paths:
             lay = _populate_1d_and_density(_LIB, nnls, orblib, stars, sets_1d, paths)
             handle = _LIB.mf_create_problem(lay.n_tube, lay.n_box, 1 if lay.mirror else 0)
-            _load_2d_pm_block(_LIB, handle, nnls, stars, obs_values, (lay, paths, excluded))
+            _load_2d_pm_block(_LIB, handle, nnls, stars, obs_values, (lay, paths, excluded, orblib))
             _append_intrinsic_and_1d_blocks(_LIB, handle, nnls, orblib, obs_values, (lay, set(sets_1d), excluded))
 
         diag_A = np.zeros(lay.n_orbs, dtype=np.float64)

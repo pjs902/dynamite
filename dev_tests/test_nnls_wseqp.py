@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import os
 import struct
 from pathlib import Path
@@ -304,3 +305,215 @@ def test_admm_polish_initial_pd_fallback_recovers_collinear_support() -> None:
     assert out is not None
     x_pol, _ = out
     assert float(np.max(np.abs(x_pol - w_true))) < 1e-9
+
+
+def _build_synth_rebin_problem(tmp_path: Path, mirror: bool, sf: float) -> dict[str, Any]:
+    from dynamite import kinematics as dyn_kin
+
+    rng = np.random.default_rng(31 if mirror else 43)
+    n_tube, n_box = 90, 30
+    p = (2 * n_tube + n_box) if mirror else (n_tube + n_box)
+    src_nv0 = np.array([9, 11, 7, 11], dtype=np.int32)
+    src_nv1 = np.array([9, 9, 9, 7], dtype=np.int32)
+    dst_nv0 = np.array([9, 11, 9, 11], dtype=np.int32)
+    dst_nv1 = np.array([9, 9, 7, 7], dtype=np.int32)
+    c0, c1 = (src_nv0 - 1) // 2, (src_nv1 - 1) // 2
+    src_nc, dst_nc = src_nv0 * src_nv1, dst_nv0 * dst_nv1
+    src_base = np.concatenate([[0], np.cumsum(src_nc[:-1])]).astype(np.int32)
+    dst_base = np.concatenate([[0], np.cumsum(dst_nc[:-1])]).astype(np.int32)
+    n_pm_src, n_pm_dst = int(np.sum(src_nc)), int(np.sum(dst_nc))
+
+    pt, pb = tmp_path / "tube_rebin.dat", tmp_path / "box_rebin.dat"
+    raw_t = _write_synth_pm_file(pt, rng, n_tube, (src_nv0, src_nv1, c0, c1, src_base, n_pm_src))
+    raw_b = _write_synth_pm_file(pb, rng, n_box, (src_nv0, src_nv1, c0, c1, src_base, n_pm_src))
+
+    rx_list: list[np.ndarray] = []
+    ry_list: list[np.ndarray] = []
+    for a in range(src_nv0.size):
+        dst_e0 = np.linspace(-10.0, 10.0, int(dst_nv0[a]) + 1)
+        dst_e1 = np.linspace(-12.0, 12.0, int(dst_nv1[a]) + 1)
+        shift0 = 0.6 if a == 3 else 0.0
+        src_e0 = np.linspace(-10.0, 10.0, int(src_nv0[a]) + 1) * sf + shift0
+        src_e1 = np.linspace(-12.0, 12.0, int(src_nv1[a]) + 1) * sf
+        rx_list.append(np.asfortranarray(dyn_kin.cdf_regrid_matrix(src_e0, dst_e0), dtype=np.float64))
+        ry_list.append(np.asfortranarray(dyn_kin.cdf_regrid_matrix(src_e1, dst_e1), dtype=np.float64))
+
+    inv_e = np.concatenate(
+        [(10.0 ** (-1.5 + 0.6 * a)) * rng.uniform(0.2, 1.0, size=int(dst_nc[a])) for a in range(dst_nv0.size)]
+    )
+    A_pm = _build_ref_rebinned_pm(
+        (raw_t, raw_b), (src_nv0, src_nv1, src_base, dst_base, src_nc, dst_nc), (rx_list, ry_list), inv_e, mirror=mirror
+    )
+    w_true = np.zeros(p)
+    w_true[rng.choice(p, size=35, replace=False)] = rng.uniform(0.1, 1.0, size=35)
+    w_true /= w_true.sum()
+    return {
+        "n_tube": n_tube,
+        "n_box": n_box,
+        "p": p,
+        "src_nv0": src_nv0,
+        "src_nv1": src_nv1,
+        "dst_nv0": dst_nv0,
+        "dst_nv1": dst_nv1,
+        "c0": c0,
+        "c1": c1,
+        "dst_base": dst_base,
+        "n_pm_dst": n_pm_dst,
+        "pt": pt,
+        "pb": pb,
+        "rx_list": rx_list,
+        "ry_list": ry_list,
+        "inv_e": inv_e,
+        "A_pm": A_pm,
+        "b_pm": A_pm @ w_true + rng.normal(0.0, 0.25, size=n_pm_dst),
+        "d_raw": rng.uniform(5.0, 500.0, size=p),
+    }
+
+
+def _build_ref_rebinned_pm(
+    raw_pair: tuple[np.ndarray, np.ndarray],
+    geom: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+    regrid: tuple[list[np.ndarray], list[np.ndarray]],
+    inv_e: np.ndarray,
+    *,
+    mirror: bool,
+) -> np.ndarray:
+    raw_t, raw_b = raw_pair
+    src_nv0, src_nv1, src_base, dst_base, src_nc, dst_nc = geom
+    rx_list, ry_list = regrid
+    n_tube, n_box = raw_t.shape[1], raw_b.shape[1]
+    p = (2 * n_tube + n_box) if mirror else (n_tube + n_box)
+    A_pm = np.zeros((inv_e.size, p), dtype=np.float64)
+    box_off = (2 * n_tube) if mirror else n_tube
+    for a in range(src_nv0.size):
+        s_sl = slice(int(src_base[a]), int(src_base[a] + src_nc[a]))
+        d_sl = slice(int(dst_base[a]), int(dst_base[a] + dst_nc[a]))
+        rx, ry = rx_list[a], ry_list[a]
+        s0, s1 = int(src_nv0[a]), int(src_nv1[a])
+        for o in range(n_tube):
+            y_src = raw_t[s_sl, o].reshape(s0, s1)
+            if mirror:
+                A_pm[d_sl, 2 * o] = (rx @ y_src @ ry.T).ravel() * inv_e[d_sl]
+                A_pm[d_sl, 2 * o + 1] = (rx @ y_src[::-1, ::-1] @ ry.T).ravel() * inv_e[d_sl]
+            else:
+                A_pm[d_sl, o] = (rx @ y_src @ ry.T).ravel() * inv_e[d_sl]
+        for o in range(n_box):
+            y_src = raw_b[s_sl, o].reshape(s0, s1)
+            A_pm[d_sl, box_off + o] = (rx @ y_src @ ry.T).ravel() * inv_e[d_sl]
+    return A_pm
+
+
+@pytest.mark.skipif(not _mf_nnls.available(), reason="libmf_nnls.so not built")
+@pytest.mark.parametrize("mirror", [True, False])
+@pytest.mark.parametrize("sf", [float(np.sqrt(3.2 / 2.91)), float(np.sqrt(2.5 / 2.91))])
+def test_mf_nnls_pm_rebin_exact_parity(tmp_path: Path, mirror: bool, sf: float) -> None:
+    """Native Kronecker PM rebinning (``velocity_scaling_factor != 1``) matches exact dense regrid."""
+    lib = _mf_nnls._LIB
+    assert lib is not None
+    prob = _build_synth_rebin_problem(tmp_path, mirror, sf)
+    p, d_raw = int(prob["p"]), prob["d_raw"]
+    w_ref, chi2_ref = _solve_dense_reference(prob["A_pm"], prob["b_pm"], d_raw, 1.0)
+
+    h = lib.mf_create_problem(prob["n_tube"], prob["n_box"], 1 if mirror else 0)
+    try:
+        rc = lib.mf_load_pm_files(
+            h,
+            os.fsencode(prob["pt"]),
+            os.fsencode(prob["pb"]),
+            prob["dst_nv0"].size,
+            prob["dst_nv0"].ctypes.data,
+            prob["dst_nv1"].ctypes.data,
+            prob["c0"].ctypes.data,
+            prob["c1"].ctypes.data,
+            prob["dst_base"].ctypes.data,
+            prob["n_pm_dst"],
+            prob["inv_e"].ctypes.data,
+            prob["b_pm"].ctypes.data,
+            0,
+        )
+        assert rc == 0
+        ap_rebin_id = np.arange(prob["dst_nv0"].size, dtype=np.int32)
+        rx_ptrs = (ctypes.c_void_p * len(prob["rx_list"]))(*[r.ctypes.data for r in prob["rx_list"]])
+        ry_ptrs = (ctypes.c_void_p * len(prob["ry_list"]))(*[r.ctypes.data for r in prob["ry_list"]])
+        rc_r = lib.mf_set_pm_rebin(
+            h,
+            prob["dst_nv0"].size,
+            prob["src_nv0"].ctypes.data,
+            prob["src_nv1"].ctypes.data,
+            ap_rebin_id.ctypes.data,
+            len(prob["rx_list"]),
+            prob["dst_nv0"].ctypes.data,
+            prob["src_nv0"].ctypes.data,
+            prob["dst_nv1"].ctypes.data,
+            prob["src_nv1"].ctypes.data,
+            ctypes.byref(rx_ptrs),
+            ctypes.byref(ry_ptrs),
+        )
+        assert rc_r == 0
+
+        diag, v, bstats = np.zeros(p), np.zeros(p), np.zeros(4)
+        lib.mf_finalize_precompute(h, diag.ctypes.data, v.ctypes.data, bstats.ctypes.data)
+        diag_ref, v_ref = np.sum(prob["A_pm"] ** 2, axis=0), prob["A_pm"].T @ prob["b_pm"]
+        assert float(np.max(np.abs(diag - diag_ref)) / np.max(diag_ref)) < 1e-12
+        assert float(np.max(np.abs(v - v_ref)) / np.max(np.abs(v_ref))) < 1e-12
+
+        svec = np.ascontiguousarray(1.0 / np.sqrt(np.maximum(diag + d_raw, 1e-30)), dtype=np.float64)
+        for method_id in (_mf_nnls._METHOD_F64, _mf_nnls._METHOD_MIXED):
+            w_out, stats = np.zeros(p, dtype=np.float64), np.zeros(16, dtype=np.float64)
+            rc_s = lib.mf_solve_nnls(
+                h,
+                d_raw.ctypes.data,
+                1.0,
+                1e-12,
+                method_id,
+                svec.ctypes.data,
+                0,
+                0,
+                0,
+                35,
+                100,
+                w_out.ctypes.data,
+                stats.ctypes.data,
+            )
+            assert rc_s == 0
+            assert float(stats[10]) <= 1e-12
+            assert float(np.max(np.abs(w_out - w_ref))) < 1e-10
+            assert int(np.sum((w_out > 0.0) != (w_ref > 0.0))) == 0
+            assert abs(float(stats[12]) - chi2_ref) < 1e-6
+    finally:
+        lib.mf_destroy_problem(h)
+
+
+@pytest.mark.skipif(not _mf_nnls.available(), reason="libmf_nnls.so not built")
+def test_mf_nnls_python_rebin_spec_matches_proper_motions() -> None:
+    """``_pm_set_rebin_spec`` reproduces ``ProperMotions.rebin_orblib_to_observations`` at ``sf != 1``."""
+    from dynamite import kinematics as dyn_kin
+
+    n_ap, nv0, nv1 = 3, 11, 9
+    vxrange, vyrange = 15.0, 12.0
+    rng = np.random.default_rng(77)
+    pm_obs = rng.uniform(0.0, 1.0, size=(n_ap, nv0, nv1))
+    vxedg = np.linspace(-vxrange, vxrange, nv0 + 1)
+    vyedg = np.linspace(-vyrange, vyrange, nv1 + 1)
+
+    kins = dyn_kin.ProperMotions.__new__(dyn_kin.ProperMotions)
+    kins.data = {"PM_2dhist": pm_obs, "vxrange": vxrange, "vyrange": vyrange}
+    kins.hist_width = np.array([2.0 * vxrange, 2.0 * vyrange])
+    kins.hist_bins = np.array([nv0, nv1])
+    d0, d1, spec_unit = _mf_nnls._pm_set_rebin_spec(kins, nv0, nv1, 1.0)
+    assert (d0, d1, spec_unit) == (nv0, nv1, None)
+
+    sf = float(np.sqrt(3.2 / 2.91))
+    d0, d1, spec_scaled = _mf_nnls._pm_set_rebin_spec(kins, nv0, nv1, sf)
+    assert (d0, d1) == (nv0, nv1)
+    assert spec_scaled is not None
+    rx, ry = spec_scaled
+    assert rx.flags.f_contiguous
+    assert ry.flags.f_contiguous
+
+    y_orb = rng.uniform(0.0, 1.0, size=(5, nv0, nv1, n_ap))
+    vel_hist = dyn_kin.Histogram2D(xedg=(vxedg.copy(), vyedg.copy()), y=y_orb)
+    vel_hist.scale_x_values(sf)
+    ref_rebinned = kins.rebin_orblib_to_observations(vel_hist)
+    got_rebinned = np.einsum("iu,ouva,jv->oija", rx, y_orb, ry)
+    assert float(np.max(np.abs(got_rebinned - ref_rebinned))) < 1e-14

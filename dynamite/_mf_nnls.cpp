@@ -534,6 +534,17 @@ struct ApBatch {
     std::vector<int32_t> ap_local_off;  // offset inside batch for each ap in [a0, a1), -1 if excluded
 };
 
+// Separable 2D CDF-spline velocity regridding matrices for velocity_scaling_factor != 1.0
+// (or mismatched orblib vs data PM velocity grids): Y' = Rx @ Y @ Ry^T, column-major.
+struct PMRebinSpec {
+    int32_t d0 = 0, s0 = 0;  // rx is (d0 x s0) col-major: rx(i, u) = rx_cm[u * d0 + i]
+    int32_t d1 = 0, s1 = 0;  // ry is (d1 x s1) col-major: ry(j, v) = ry_cm[v * d1 + j]
+    std::vector<double> rx_cm;
+    std::vector<double> ry_cm;
+    std::vector<float> rx_cm_f32;
+    std::vector<float> ry_cm_f32;
+};
+
 }  // namespace
 
 struct CompactProblem {
@@ -546,7 +557,12 @@ struct CompactProblem {
     // PM data (stored in transposed (c * nv0 + r) order per aperture for unit-stride AVX-512)
     int64_t n_ap_file = 0;
     int64_t n_pm_rows = 0;
+    int64_t n_pm_src_rows = 0;
     std::vector<int32_t> ap_nv0, ap_nv1, ap_row_base;
+    std::vector<int32_t> ap_src_nv0, ap_src_nv1, ap_src_row_base;
+    std::vector<int32_t> ap_rebin_id;  // length n_ap_file; -1 => identity
+    std::vector<PMRebinSpec> pm_rebin_specs;
+    bool has_pm_rebin = false;
     std::vector<double> inv_e_pm_T;  // length n_pm_rows
     std::vector<float> inv_e_pm_f32_norm;  // per-aperture unit-max normalized float32 inv_e (for fast f32 discovery!)
     std::vector<double> ap_scale_f64;      // length n_ap_file: max |inv_e_pm_T| per aperture
@@ -589,20 +605,73 @@ struct CompactProblem {
         nt = omp_get_max_threads();
 #endif
         if (ws_nthreads == nt &&
-            static_cast<int64_t>(ws_rs_T.size()) == n_pm_rows &&
+            static_cast<int64_t>(ws_rs_T.size()) == n_pm_src_rows &&
             (sym_csc.n_rows == 0 || (!ws_loc_sym.empty() && static_cast<int64_t>(ws_loc_sym[0].size()) == sym_csc.n_rows)) &&
             (asym_csc.n_rows == 0 || (!ws_loc_asym.empty() && static_cast<int64_t>(ws_loc_asym[0].size()) == asym_csc.n_rows))) {
             return;
         }
         ws_nthreads = nt;
-        ws_loc_fwd.assign(nt, std::vector<double>(n_pm_rows, 0.0));
-        if (mirror) ws_loc_rev.assign(nt, std::vector<double>(n_pm_rows, 0.0));
+        ws_loc_fwd.assign(nt, std::vector<double>(n_pm_src_rows, 0.0));
+        if (mirror) ws_loc_rev.assign(nt, std::vector<double>(n_pm_src_rows, 0.0));
         else ws_loc_rev.clear();
         ws_loc_sym.assign(nt, std::vector<double>(sym_csc.n_rows, 0.0));
         ws_loc_asym.assign(nt, std::vector<double>(asym_csc.n_rows, 0.0));
-        ws_rs_T.resize(n_pm_rows);
-        if (mirror) ws_rs_rev.resize(n_pm_rows);
+        ws_rs_T.resize(n_pm_src_rows);
+        if (mirror) ws_rs_rev.resize(n_pm_src_rows);
         else ws_rs_rev.clear();
+    }
+
+    // Prepare ws_rs_T (and ws_rs_rev if mirrored) from r_pm_T, applying adjoint rebin Rx^T @ (inv_e * r) @ Ry when needed.
+    void prepare_pm_adjoint_vectors(const double* __restrict__ r_pm_T) const {
+#pragma omp parallel for schedule(static)
+        for (int64_t a = 0; a < n_ap_file; ++a) {
+            int32_t dst_base = ap_row_base[a];
+            if (dst_base < 0) continue;
+            int32_t src_base = ap_src_row_base[a];
+            int32_t rid = ap_rebin_id[a];
+            if (rid < 0) {
+                int32_t nc = ap_nv0[a] * ap_nv1[a];
+                for (int32_t i = 0; i < nc; ++i) {
+                    double val = r_pm_T[dst_base + i] * inv_e_pm_T[dst_base + i];
+                    ws_rs_T[src_base + i] = val;
+                    if (mirror) ws_rs_rev[src_base + (nc - 1 - i)] = val;
+                }
+            } else {
+                const PMRebinSpec& sp = pm_rebin_specs[rid];
+                const int32_t s0 = sp.s0, s1 = sp.s1, d0 = sp.d0, d1 = sp.d1;
+                const int32_t d_nc = d0 * d1, s_nc = s0 * s1;
+                double Q_stack[4096], U_stack[4096];
+                std::vector<double> Q_heap, U_heap;
+                double* Q = (d_nc <= 4096) ? Q_stack : (Q_heap.resize(static_cast<size_t>(d_nc)), Q_heap.data());
+                const int32_t u_sz = s0 * d1;
+                double* U = (u_sz <= 4096) ? U_stack : (U_heap.resize(static_cast<size_t>(u_sz)), U_heap.data());
+                for (int32_t idx = 0; idx < d_nc; ++idx) {
+                    Q[idx] = r_pm_T[dst_base + idx] * inv_e_pm_T[dst_base + idx];
+                }
+                // U (s0 x d1) = Rx^T (s0 x d0) @ Q (d0 x d1)
+                for (int32_t j = 0; j < d1; ++j) {
+                    const double* Q_col = Q + static_cast<size_t>(j) * d0;
+                    double* U_col = U + static_cast<size_t>(j) * s0;
+                    for (int32_t u = 0; u < s0; ++u) {
+                        const double* rx_u = sp.rx_cm.data() + static_cast<size_t>(u) * d0;
+                        double acc = 0.0;
+                        for (int32_t i = 0; i < d0; ++i) acc += rx_u[i] * Q_col[i];
+                        U_col[u] = acc;
+                    }
+                }
+                // P (s0 x s1) = U (s0 x d1) @ Ry (d1 x s1)
+                for (int32_t v = 0; v < s1; ++v) {
+                    const double* ry_v = sp.ry_cm.data() + static_cast<size_t>(v) * d1;
+                    for (int32_t u = 0; u < s0; ++u) {
+                        double acc = 0.0;
+                        for (int32_t j = 0; j < d1; ++j) acc += U[static_cast<size_t>(j) * s0 + u] * ry_v[j];
+                        int32_t idx = v * s0 + u;
+                        ws_rs_T[src_base + idx] = acc;
+                        if (mirror) ws_rs_rev[src_base + (s_nc - 1 - idx)] = acc;
+                    }
+                }
+            }
+        }
     }
 
     // Helper: build aperture batches of <= 5000 rows for cache-friendly BLAS-3 G_SS assembly
@@ -657,8 +726,8 @@ struct CompactProblem {
             }
 
             if (!act_tube.empty() || !act_box.empty()) {
-                const int32_t* nv0 = ap_nv0.data();
-                const int32_t* rbase = ap_row_base.data();
+                const int32_t* nv0 = ap_src_nv0.data();
+                const int32_t* rbase = ap_src_row_base.data();
 
 #pragma omp parallel
                 {
@@ -668,8 +737,8 @@ struct CompactProblem {
 #endif
                     double* __restrict__ yf = ws_loc_fwd[tid].data();
                     double* __restrict__ yr = mirror ? ws_loc_rev[tid].data() : nullptr;
-                    std::memset(yf, 0, static_cast<size_t>(n_pm_rows) * sizeof(double));
-                    if (mirror) std::memset(yr, 0, static_cast<size_t>(n_pm_rows) * sizeof(double));
+                    std::memset(yf, 0, static_cast<size_t>(n_pm_src_rows) * sizeof(double));
+                    if (mirror) std::memset(yr, 0, static_cast<size_t>(n_pm_src_rows) * sizeof(double));
 
                     const uint64_t* t_ptr = tube_pm.orb_ptr.data();
                     const PMRec* t_recs = tube_pm.recs.data();
@@ -740,21 +809,68 @@ struct CompactProblem {
                     }
                 }
 
-                // Parallel reduction over apertures: fold ws_loc_fwd + reversed ws_loc_rev and scale by inv_e_pm_T
+                // Parallel reduction over apertures: fold ws_loc_fwd + reversed ws_loc_rev, apply optional Rx @ Z @ Ry^T, and scale by inv_e_pm_T
 #pragma omp parallel for schedule(static)
                 for (int64_t a = 0; a < n_ap_file; ++a) {
-                    int32_t base = ap_row_base[a];
-                    if (base < 0) continue;
-                    int32_t nc = ap_nv0[a] * ap_nv1[a];
-                    for (int32_t i = 0; i < nc; ++i) {
-                        double s = 0.0;
-                        int32_t idx_f = base + i;
-                        int32_t idx_r = base + (nc - 1 - i);
-                        for (int t = 0; t < nthreads; ++t) s += ws_loc_fwd[t][idx_f];
-                        if (mirror) {
-                            for (int t = 0; t < nthreads; ++t) s += ws_loc_rev[t][idx_r];
+                    int32_t dst_base = ap_row_base[a];
+                    if (dst_base < 0) continue;
+                    int32_t src_base = ap_src_row_base[a];
+                    int32_t rid = ap_rebin_id[a];
+                    if (rid < 0) {
+                        int32_t nc = ap_nv0[a] * ap_nv1[a];
+                        for (int32_t i = 0; i < nc; ++i) {
+                            double s = 0.0;
+                            int32_t idx_f = src_base + i;
+                            int32_t idx_r = src_base + (nc - 1 - i);
+                            for (int t = 0; t < nthreads; ++t) s += ws_loc_fwd[t][idx_f];
+                            if (mirror) {
+                                for (int t = 0; t < nthreads; ++t) s += ws_loc_rev[t][idx_r];
+                            }
+                            y_pm_T[dst_base + i] = s * inv_e_pm_T[dst_base + i];
                         }
-                        y_pm_T[idx_f] = s * inv_e_pm_T[idx_f];
+                    } else {
+                        const PMRebinSpec& sp = pm_rebin_specs[rid];
+                        const int32_t s0 = sp.s0, s1 = sp.s1, d0 = sp.d0, d1 = sp.d1;
+                        const int32_t s_nc = s0 * s1, t_sz = d0 * s1, d_nc = d0 * d1;
+                        double Z_stack[4096], T_stack[4096];
+                        std::vector<double> Z_heap, T_heap;
+                        double* Z = (s_nc <= 4096) ? Z_stack : (Z_heap.resize(static_cast<size_t>(s_nc)), Z_heap.data());
+                        double* T = (t_sz <= 4096) ? T_stack : (T_heap.resize(static_cast<size_t>(t_sz)), T_heap.data());
+                        for (int32_t i = 0; i < s_nc; ++i) {
+                            double s = 0.0;
+                            int32_t idx_f = src_base + i;
+                            int32_t idx_r = src_base + (s_nc - 1 - i);
+                            for (int t = 0; t < nthreads; ++t) s += ws_loc_fwd[t][idx_f];
+                            if (mirror) {
+                                for (int t = 0; t < nthreads; ++t) s += ws_loc_rev[t][idx_r];
+                            }
+                            Z[i] = s;
+                        }
+                        std::memset(T, 0, static_cast<size_t>(t_sz) * sizeof(double));
+                        for (int32_t v = 0; v < s1; ++v) {
+                            double* T_col = T + static_cast<size_t>(v) * d0;
+                            const double* Z_col = Z + static_cast<size_t>(v) * s0;
+                            for (int32_t u = 0; u < s0; ++u) {
+                                double zuv = Z_col[u];
+                                if (zuv == 0.0) continue;
+                                const double* rx_u = sp.rx_cm.data() + static_cast<size_t>(u) * d0;
+                                for (int32_t i = 0; i < d0; ++i) T_col[i] += zuv * rx_u[i];
+                            }
+                        }
+                        double* y_ap = y_pm_T + dst_base;
+                        std::memset(y_ap, 0, static_cast<size_t>(d_nc) * sizeof(double));
+                        for (int32_t v = 0; v < s1; ++v) {
+                            const double* T_col = T + static_cast<size_t>(v) * d0;
+                            const double* ry_v = sp.ry_cm.data() + static_cast<size_t>(v) * d1;
+                            for (int32_t j = 0; j < d1; ++j) {
+                                double rjv = ry_v[j];
+                                if (rjv == 0.0) continue;
+                                double* y_col = y_ap + static_cast<size_t>(j) * d0;
+                                for (int32_t i = 0; i < d0; ++i) y_col[i] += rjv * T_col[i];
+                            }
+                        }
+                        const double* ie_ap = inv_e_pm_T.data() + dst_base;
+                        for (int32_t idx = 0; idx < d_nc; ++idx) y_ap[idx] *= ie_ap[idx];
                     }
                 }
             }
@@ -835,24 +951,14 @@ struct CompactProblem {
         std::memset(g, 0, static_cast<size_t>(n_orbs) * sizeof(double));
         const int64_t box_off = mirror ? (2 * n_tube) : n_tube;
 
-        // 1. PM part: pre-scale r_pm_T by inv_e_pm_T AND build per-aperture reversed vector!
+        // 1. PM part: pre-scale r_pm_T by inv_e_pm_T, apply optional adjoint rebin, AND build reversed vector!
         if (n_pm_rows > 0) {
-#pragma omp parallel for schedule(static)
-            for (int64_t a = 0; a < n_ap_file; ++a) {
-                int32_t base = ap_row_base[a];
-                if (base < 0) continue;
-                int32_t nc = ap_nv0[a] * ap_nv1[a];
-                for (int32_t i = 0; i < nc; ++i) {
-                    double val = r_pm_T[base + i] * inv_e_pm_T[base + i];
-                    ws_rs_T[base + i] = val;
-                    if (mirror) ws_rs_rev[base + (nc - 1 - i)] = val;
-                }
-            }
+            prepare_pm_adjoint_vectors(r_pm_T);
 
             const double* __restrict__ rf = ws_rs_T.data();
             const double* __restrict__ rr = mirror ? ws_rs_rev.data() : nullptr;
-            const int32_t* nv0 = ap_nv0.data();
-            const int32_t* rbase = ap_row_base.data();
+            const int32_t* nv0 = ap_src_nv0.data();
+            const int32_t* rbase = ap_src_row_base.data();
 
             // Tube orbits: compute BOTH g[2*o] and g[2*o+1] in ONE sequential memory pass!
             const uint64_t* t_ptr = tube_pm.orb_ptr.data();
@@ -973,23 +1079,13 @@ struct CompactProblem {
         const int64_t box_off = mirror ? (2 * n_tube) : n_tube;
 
         if (n_pm_rows > 0) {
-#pragma omp parallel for schedule(static)
-            for (int64_t a = 0; a < n_ap_file; ++a) {
-                int32_t base = ap_row_base[a];
-                if (base < 0) continue;
-                int32_t nc = ap_nv0[a] * ap_nv1[a];
-                for (int32_t i = 0; i < nc; ++i) {
-                    double val = r_pm_T[base + i] * inv_e_pm_T[base + i];
-                    ws_rs_T[base + i] = val;
-                    if (mirror) ws_rs_rev[base + (nc - 1 - i)] = val;
-                }
-            }
+            prepare_pm_adjoint_vectors(r_pm_T);
         }
 
         const double* __restrict__ rf = (n_pm_rows > 0) ? ws_rs_T.data() : nullptr;
         const double* __restrict__ rr = (n_pm_rows > 0 && mirror) ? ws_rs_rev.data() : nullptr;
-        const int32_t* nv0 = ap_nv0.data();
-        const int32_t* rbase = ap_row_base.data();
+        const int32_t* nv0 = ap_src_nv0.data();
+        const int32_t* rbase = ap_src_row_base.data();
         const int32_t* s_ri = sym_csc.row_idx.data();
         const double* s_vv = sym_csc.vals.data();
         const int32_t* a_ri = asym_csc.row_idx.data();
@@ -1077,65 +1173,117 @@ struct CompactProblem {
                 double inv_sc = 1.0 / sc;
                 for (int32_t i = 0; i < nc; ++i) inv_e_pm_f32_norm[base + i] = static_cast<float>(inv_e_pm_T[base + i] * inv_sc);
             }
-            std::vector<double> inv_e2(n_pm_rows);
-            std::vector<double> inv_e2_rev;
-            if (mirror) inv_e2_rev.resize(n_pm_rows);
+            if (!has_pm_rebin) {
+                std::vector<double> inv_e2(n_pm_rows);
+                std::vector<double> inv_e2_rev;
+                if (mirror) inv_e2_rev.resize(n_pm_rows);
 #pragma omp parallel for schedule(static)
-            for (int64_t a = 0; a < n_ap_file; ++a) {
-                int32_t base = ap_row_base[a];
-                if (base < 0) continue;
-                int32_t nc = ap_nv0[a] * ap_nv1[a];
-                for (int32_t i = 0; i < nc; ++i) {
-                    double e2 = inv_e_pm_T[base + i] * inv_e_pm_T[base + i];
-                    inv_e2[base + i] = e2;
-                    if (mirror) inv_e2_rev[base + (nc - 1 - i)] = e2;
-                }
-            }
-            const int32_t* nv0 = ap_nv0.data();
-            const int32_t* rbase = ap_row_base.data();
-
-#pragma omp parallel for schedule(dynamic, 32)
-            for (int64_t o = 0; o < n_tube; ++o) {
-                double d0 = 0.0, d1 = 0.0;
-                for (uint64_t k = tube_pm.orb_ptr[o]; k < tube_pm.orb_ptr[o + 1]; ++k) {
-                    const PMRec& rec = tube_pm.recs[k];
-                    int32_t ap = rec.ap_slot, base = rbase[ap], n0 = nv0[ap];
-                    const float* v = tube_pm.vals.data() + rec.val_off;
-                    for (int i1 = 0; i1 < rec.len1; ++i1) {
-                        int32_t off = base + (rec.c0 + i1) * n0 + rec.r0;
-                        const float* vc = v + i1 * rec.len0;
-                        for (int i0 = 0; i0 < rec.len0; ++i0) {
-                            double val2 = static_cast<double>(vc[i0]) * static_cast<double>(vc[i0]);
-                            d0 += val2 * inv_e2[off + i0];
-                            if (mirror) d1 += val2 * inv_e2_rev[off + i0];
-                        }
+                for (int64_t a = 0; a < n_ap_file; ++a) {
+                    int32_t base = ap_row_base[a];
+                    if (base < 0) continue;
+                    int32_t nc = ap_nv0[a] * ap_nv1[a];
+                    for (int32_t i = 0; i < nc; ++i) {
+                        double e2 = inv_e_pm_T[base + i] * inv_e_pm_T[base + i];
+                        inv_e2[base + i] = e2;
+                        if (mirror) inv_e2_rev[base + (nc - 1 - i)] = e2;
                     }
                 }
-                if (mirror) {
-                    diag_A[2 * o] += d0;
-                    diag_A[2 * o + 1] += d1;
-                } else {
-                    diag_A[o] += d0;
-                }
-            }
+                const int32_t* nv0 = ap_nv0.data();
+                const int32_t* rbase = ap_row_base.data();
 
 #pragma omp parallel for schedule(dynamic, 32)
-            for (int64_t o = 0; o < n_box; ++o) {
-                double db = 0.0;
-                for (uint64_t k = box_pm.orb_ptr[o]; k < box_pm.orb_ptr[o + 1]; ++k) {
-                    const PMRec& rec = box_pm.recs[k];
-                    int32_t ap = rec.ap_slot, base = rbase[ap], n0 = nv0[ap];
-                    const float* v = box_pm.vals.data() + rec.val_off;
-                    for (int i1 = 0; i1 < rec.len1; ++i1) {
-                        int32_t off = base + (rec.c0 + i1) * n0 + rec.r0;
-                        const float* vc = v + i1 * rec.len0;
-                        for (int i0 = 0; i0 < rec.len0; ++i0) {
-                            double val2 = static_cast<double>(vc[i0]) * static_cast<double>(vc[i0]);
-                            db += val2 * inv_e2[off + i0];
+                for (int64_t o = 0; o < n_tube; ++o) {
+                    double d0 = 0.0, d1 = 0.0;
+                    for (uint64_t k = tube_pm.orb_ptr[o]; k < tube_pm.orb_ptr[o + 1]; ++k) {
+                        const PMRec& rec = tube_pm.recs[k];
+                        int32_t ap = rec.ap_slot, base = rbase[ap], n0 = nv0[ap];
+                        const float* v = tube_pm.vals.data() + rec.val_off;
+                        for (int i1 = 0; i1 < rec.len1; ++i1) {
+                            int32_t off = base + (rec.c0 + i1) * n0 + rec.r0;
+                            const float* vc = v + i1 * rec.len0;
+                            for (int i0 = 0; i0 < rec.len0; ++i0) {
+                                double val2 = static_cast<double>(vc[i0]) * static_cast<double>(vc[i0]);
+                                d0 += val2 * inv_e2[off + i0];
+                                if (mirror) d1 += val2 * inv_e2_rev[off + i0];
+                            }
                         }
                     }
+                    if (mirror) {
+                        diag_A[2 * o] += d0;
+                        diag_A[2 * o + 1] += d1;
+                    } else {
+                        diag_A[o] += d0;
+                    }
                 }
-                diag_A[box_off + o] += db;
+
+#pragma omp parallel for schedule(dynamic, 32)
+                for (int64_t o = 0; o < n_box; ++o) {
+                    double db = 0.0;
+                    for (uint64_t k = box_pm.orb_ptr[o]; k < box_pm.orb_ptr[o + 1]; ++k) {
+                        const PMRec& rec = box_pm.recs[k];
+                        int32_t ap = rec.ap_slot, base = rbase[ap], n0 = nv0[ap];
+                        const float* v = box_pm.vals.data() + rec.val_off;
+                        for (int i1 = 0; i1 < rec.len1; ++i1) {
+                            int32_t off = base + (rec.c0 + i1) * n0 + rec.r0;
+                            const float* vc = v + i1 * rec.len0;
+                            for (int i0 = 0; i0 < rec.len0; ++i0) {
+                                double val2 = static_cast<double>(vc[i0]) * static_cast<double>(vc[i0]);
+                                db += val2 * inv_e2[off + i0];
+                            }
+                        }
+                    }
+                    diag_A[box_off + o] += db;
+                }
+            } else {
+                int32_t max_nc = 1;
+                for (int64_t a = 0; a < n_ap_file; ++a) {
+                    if (ap_row_base[a] >= 0) max_nc = std::max(max_nc, ap_nv0[a] * ap_nv1[a]);
+                }
+#pragma omp parallel
+                {
+                    std::vector<double> col_buf(static_cast<size_t>(max_nc));
+#pragma omp for schedule(dynamic, 32)
+                    for (int64_t o = 0; o < n_tube; ++o) {
+                        double d0 = 0.0, d1 = 0.0;
+                        int32_t orb0 = static_cast<int32_t>(mirror ? (2 * o) : o);
+                        int32_t orb1 = static_cast<int32_t>(2 * o + 1);
+                        for (uint64_t k = tube_pm.orb_ptr[o]; k < tube_pm.orb_ptr[o + 1]; ++k) {
+                            const PMRec& rec = tube_pm.recs[k];
+                            int32_t ap = rec.ap_slot;
+                            if (ap_row_base[ap] < 0) continue;
+                            int32_t nc = ap_nv0[ap] * ap_nv1[ap];
+                            std::memset(col_buf.data(), 0, static_cast<size_t>(nc) * sizeof(double));
+                            scatter_single_pm_rec(orb0, rec, col_buf.data());
+                            for (int32_t i = 0; i < nc; ++i) d0 += col_buf[i] * col_buf[i];
+                            if (mirror) {
+                                std::memset(col_buf.data(), 0, static_cast<size_t>(nc) * sizeof(double));
+                                scatter_single_pm_rec(orb1, rec, col_buf.data());
+                                for (int32_t i = 0; i < nc; ++i) d1 += col_buf[i] * col_buf[i];
+                            }
+                        }
+                        if (mirror) {
+                            diag_A[2 * o] += d0;
+                            diag_A[2 * o + 1] += d1;
+                        } else {
+                            diag_A[o] += d0;
+                        }
+                    }
+#pragma omp for schedule(dynamic, 32)
+                    for (int64_t o = 0; o < n_box; ++o) {
+                        double db = 0.0;
+                        int32_t orbb = static_cast<int32_t>(box_off + o);
+                        for (uint64_t k = box_pm.orb_ptr[o]; k < box_pm.orb_ptr[o + 1]; ++k) {
+                            const PMRec& rec = box_pm.recs[k];
+                            int32_t ap = rec.ap_slot;
+                            if (ap_row_base[ap] < 0) continue;
+                            int32_t nc = ap_nv0[ap] * ap_nv1[ap];
+                            std::memset(col_buf.data(), 0, static_cast<size_t>(nc) * sizeof(double));
+                            scatter_single_pm_rec(orbb, rec, col_buf.data());
+                            for (int32_t i = 0; i < nc; ++i) db += col_buf[i] * col_buf[i];
+                        }
+                        diag_A[box_off + o] += db;
+                    }
+                }
             }
         }
 
@@ -1241,26 +1389,62 @@ struct CompactProblem {
         const CompactPMFile& pm = is_box ? box_pm : tube_pm;
         const int32_t ap = rec.ap_slot;
         const int32_t base_g = ap_row_base[ap];
-        const int32_t n0 = ap_nv0[ap];
-        const int32_t nc = n0 * ap_nv1[ap];
+        const int32_t rid = ap_rebin_id[ap];
         const float* v = pm.vals.data() + rec.val_off;
-        if (!is_flip) {
-            for (int i1 = 0; i1 < rec.len1; ++i1) {
-                int32_t in_ap = (rec.c0 + i1) * n0 + rec.r0;
-                const float* vc = v + i1 * rec.len0;
-                const double* ie = inv_e_pm_T.data() + base_g + in_ap;
-                double* d = dst + in_ap;
-                for (int i0 = 0; i0 < rec.len0; ++i0) d[i0] = static_cast<double>(vc[i0]) * ie[i0];
-            }
-        } else {
-            for (int i1 = 0; i1 < rec.len1; ++i1) {
-                int32_t in_ap = (rec.c0 + i1) * n0 + rec.r0;
-                const float* vc = v + i1 * rec.len0;
-                for (int i0 = 0; i0 < rec.len0; ++i0) {
-                    int32_t rev_ap = (nc - 1) - (in_ap + i0);
-                    dst[rev_ap] = static_cast<double>(vc[i0]) * inv_e_pm_T[base_g + rev_ap];
+        if (rid < 0) {
+            const int32_t n0 = ap_nv0[ap];
+            const int32_t nc = n0 * ap_nv1[ap];
+            if (!is_flip) {
+                for (int i1 = 0; i1 < rec.len1; ++i1) {
+                    int32_t in_ap = (rec.c0 + i1) * n0 + rec.r0;
+                    const float* vc = v + i1 * rec.len0;
+                    const double* ie = inv_e_pm_T.data() + base_g + in_ap;
+                    double* d = dst + in_ap;
+                    for (int i0 = 0; i0 < rec.len0; ++i0) d[i0] = static_cast<double>(vc[i0]) * ie[i0];
+                }
+            } else {
+                for (int i1 = 0; i1 < rec.len1; ++i1) {
+                    int32_t in_ap = (rec.c0 + i1) * n0 + rec.r0;
+                    const float* vc = v + i1 * rec.len0;
+                    for (int i0 = 0; i0 < rec.len0; ++i0) {
+                        int32_t rev_ap = (nc - 1) - (in_ap + i0);
+                        dst[rev_ap] = static_cast<double>(vc[i0]) * inv_e_pm_T[base_g + rev_ap];
+                    }
                 }
             }
+        } else {
+            const PMRebinSpec& sp = pm_rebin_specs[rid];
+            const int32_t d0 = sp.d0, d1 = sp.d1, s0 = sp.s0, s1 = sp.s1;
+            const int32_t d_nc = d0 * d1;
+            const int32_t t_sz = d0 * rec.len1;
+            double T_stack[4096];
+            std::vector<double> T_heap;
+            double* T = (t_sz <= 4096) ? T_stack : (T_heap.resize(static_cast<size_t>(t_sz)), T_heap.data());
+            std::memset(T, 0, static_cast<size_t>(t_sz) * sizeof(double));
+            for (int i1 = 0; i1 < rec.len1; ++i1) {
+                const float* vc = v + i1 * rec.len0;
+                double* T_col = T + static_cast<size_t>(i1) * d0;
+                for (int i0 = 0; i0 < rec.len0; ++i0) {
+                    double val = static_cast<double>(vc[i0]);
+                    if (val == 0.0) continue;
+                    int32_t u = is_flip ? (s0 - 1 - (rec.r0 + i0)) : (rec.r0 + i0);
+                    const double* rx_u = sp.rx_cm.data() + static_cast<size_t>(u) * d0;
+                    for (int32_t i = 0; i < d0; ++i) T_col[i] += val * rx_u[i];
+                }
+            }
+            for (int i1 = 0; i1 < rec.len1; ++i1) {
+                const double* T_col = T + static_cast<size_t>(i1) * d0;
+                int32_t v_src = is_flip ? (s1 - 1 - (rec.c0 + i1)) : (rec.c0 + i1);
+                const double* ry_v = sp.ry_cm.data() + static_cast<size_t>(v_src) * d1;
+                for (int32_t j = 0; j < d1; ++j) {
+                    double rjv = ry_v[j];
+                    if (rjv == 0.0) continue;
+                    double* d_col = dst + static_cast<size_t>(j) * d0;
+                    for (int32_t i = 0; i < d0; ++i) d_col[i] += rjv * T_col[i];
+                }
+            }
+            const double* ie = inv_e_pm_T.data() + base_g;
+            for (int32_t idx = 0; idx < d_nc; ++idx) dst[idx] *= ie[idx];
         }
     }
 
@@ -1272,26 +1456,62 @@ struct CompactProblem {
         const CompactPMFile& pm = is_box ? box_pm : tube_pm;
         const int32_t ap = rec.ap_slot;
         const int32_t base_g = ap_row_base[ap];
-        const int32_t n0 = ap_nv0[ap];
-        const int32_t nc = n0 * ap_nv1[ap];
+        const int32_t rid = ap_rebin_id[ap];
         const float* v = pm.vals.data() + rec.val_off;
-        if (!is_flip) {
-            for (int i1 = 0; i1 < rec.len1; ++i1) {
-                int32_t in_ap = (rec.c0 + i1) * n0 + rec.r0;
-                const float* vc = v + i1 * rec.len0;
-                const float* ie = inv_e_pm_f32_norm.data() + base_g + in_ap;
-                float* d = dst + in_ap;
-                for (int i0 = 0; i0 < rec.len0; ++i0) d[i0] = vc[i0] * ie[i0];
-            }
-        } else {
-            for (int i1 = 0; i1 < rec.len1; ++i1) {
-                int32_t in_ap = (rec.c0 + i1) * n0 + rec.r0;
-                const float* vc = v + i1 * rec.len0;
-                for (int i0 = 0; i0 < rec.len0; ++i0) {
-                    int32_t rev_ap = (nc - 1) - (in_ap + i0);
-                    dst[rev_ap] = vc[i0] * inv_e_pm_f32_norm[base_g + rev_ap];
+        if (rid < 0) {
+            const int32_t n0 = ap_nv0[ap];
+            const int32_t nc = n0 * ap_nv1[ap];
+            if (!is_flip) {
+                for (int i1 = 0; i1 < rec.len1; ++i1) {
+                    int32_t in_ap = (rec.c0 + i1) * n0 + rec.r0;
+                    const float* vc = v + i1 * rec.len0;
+                    const float* ie = inv_e_pm_f32_norm.data() + base_g + in_ap;
+                    float* d = dst + in_ap;
+                    for (int i0 = 0; i0 < rec.len0; ++i0) d[i0] = vc[i0] * ie[i0];
+                }
+            } else {
+                for (int i1 = 0; i1 < rec.len1; ++i1) {
+                    int32_t in_ap = (rec.c0 + i1) * n0 + rec.r0;
+                    const float* vc = v + i1 * rec.len0;
+                    for (int i0 = 0; i0 < rec.len0; ++i0) {
+                        int32_t rev_ap = (nc - 1) - (in_ap + i0);
+                        dst[rev_ap] = vc[i0] * inv_e_pm_f32_norm[base_g + rev_ap];
+                    }
                 }
             }
+        } else {
+            const PMRebinSpec& sp = pm_rebin_specs[rid];
+            const int32_t d0 = sp.d0, d1 = sp.d1, s0 = sp.s0, s1 = sp.s1;
+            const int32_t d_nc = d0 * d1;
+            const int32_t t_sz = d0 * rec.len1;
+            float T_stack[4096];
+            std::vector<float> T_heap;
+            float* T = (t_sz <= 4096) ? T_stack : (T_heap.resize(static_cast<size_t>(t_sz)), T_heap.data());
+            std::memset(T, 0, static_cast<size_t>(t_sz) * sizeof(float));
+            for (int i1 = 0; i1 < rec.len1; ++i1) {
+                const float* vc = v + i1 * rec.len0;
+                float* T_col = T + static_cast<size_t>(i1) * d0;
+                for (int i0 = 0; i0 < rec.len0; ++i0) {
+                    float val = vc[i0];
+                    if (val == 0.0f) continue;
+                    int32_t u = is_flip ? (s0 - 1 - (rec.r0 + i0)) : (rec.r0 + i0);
+                    const float* rx_u = sp.rx_cm_f32.data() + static_cast<size_t>(u) * d0;
+                    for (int32_t i = 0; i < d0; ++i) T_col[i] += val * rx_u[i];
+                }
+            }
+            for (int i1 = 0; i1 < rec.len1; ++i1) {
+                const float* T_col = T + static_cast<size_t>(i1) * d0;
+                int32_t v_src = is_flip ? (s1 - 1 - (rec.c0 + i1)) : (rec.c0 + i1);
+                const float* ry_v = sp.ry_cm_f32.data() + static_cast<size_t>(v_src) * d1;
+                for (int32_t j = 0; j < d1; ++j) {
+                    float rjv = ry_v[j];
+                    if (rjv == 0.0f) continue;
+                    float* d_col = dst + static_cast<size_t>(j) * d0;
+                    for (int32_t i = 0; i < d0; ++i) d_col[i] += rjv * T_col[i];
+                }
+            }
+            const float* ie = inv_e_pm_f32_norm.data() + base_g;
+            for (int32_t idx = 0; idx < d_nc; ++idx) dst[idx] *= ie[idx];
         }
     }
 
@@ -2101,9 +2321,16 @@ int mf_load_pm_files(
     auto* prob = static_cast<CompactProblem*>(handle);
     prob->n_ap_file = n_ap_file;
     prob->n_pm_rows = n_pm_rows;
+    prob->n_pm_src_rows = n_pm_rows;
     prob->ap_nv0.assign(ap_nv0, ap_nv0 + n_ap_file);
     prob->ap_nv1.assign(ap_nv1, ap_nv1 + n_ap_file);
     prob->ap_row_base.assign(ap_row_base_orig, ap_row_base_orig + n_ap_file);
+    prob->ap_src_nv0.assign(ap_nv0, ap_nv0 + n_ap_file);
+    prob->ap_src_nv1.assign(ap_nv1, ap_nv1 + n_ap_file);
+    prob->ap_src_row_base.assign(ap_row_base_orig, ap_row_base_orig + n_ap_file);
+    prob->ap_rebin_id.assign(static_cast<size_t>(n_ap_file), -1);
+    prob->pm_rebin_specs.clear();
+    prob->has_pm_rebin = false;
 
     // Permute inv_e_orig and b_orig from (v0*nv1 + v1) to transposed (v1*nv0 + v0) per aperture!
     prob->inv_e_pm_T.assign(n_pm_rows, 0.0);
@@ -2137,6 +2364,77 @@ int mf_load_pm_files(
 
     // 1 aperture per batch: each HST ap has 529 rows (~400-800 active orbits vs 10,000 when batching 8 aps -> ~100x fewer dsyrk flops!)
     prob->build_pm_batches(1);
+    return 0;
+}
+
+// Configure optional separable 2D velocity regridding Y' = Rx @ Y @ Ry^T per PM aperture
+// (used when velocity_scaling_factor != 1.0 under reuse_orblib_across_ml, or when the
+// orbit-library histogram edges differ from the observed PM grid).
+// Must be called after mf_load_pm_files and before mf_finalize_precompute.
+int mf_set_pm_rebin(
+    void* handle,
+    int64_t n_ap_file,
+    const int32_t* ap_src_nv0,
+    const int32_t* ap_src_nv1,
+    const int32_t* ap_rebin_id,
+    int64_t n_specs,
+    const int32_t* spec_dst_nv0,
+    const int32_t* spec_src_nv0,
+    const int32_t* spec_dst_nv1,
+    const int32_t* spec_src_nv1,
+    const double* const* spec_rx_cm,
+    const double* const* spec_ry_cm
+) {
+    auto* prob = static_cast<CompactProblem*>(handle);
+    if (n_ap_file != prob->n_ap_file || n_specs < 0) return -1;
+
+    prob->pm_rebin_specs.clear();
+    prob->pm_rebin_specs.resize(static_cast<size_t>(n_specs));
+    for (int64_t s = 0; s < n_specs; ++s) {
+        int32_t d0 = spec_dst_nv0[s], s0 = spec_src_nv0[s];
+        int32_t d1 = spec_dst_nv1[s], s1 = spec_src_nv1[s];
+        if (d0 <= 0 || s0 <= 0 || d1 <= 0 || s1 <= 0) return -2;
+        PMRebinSpec& sp = prob->pm_rebin_specs[static_cast<size_t>(s)];
+        sp.d0 = d0;
+        sp.s0 = s0;
+        sp.d1 = d1;
+        sp.s1 = s1;
+        size_t nx = static_cast<size_t>(d0) * static_cast<size_t>(s0);
+        size_t ny = static_cast<size_t>(d1) * static_cast<size_t>(s1);
+        sp.rx_cm.assign(spec_rx_cm[s], spec_rx_cm[s] + nx);
+        sp.ry_cm.assign(spec_ry_cm[s], spec_ry_cm[s] + ny);
+        sp.rx_cm_f32.resize(nx);
+        sp.ry_cm_f32.resize(ny);
+        for (size_t i = 0; i < nx; ++i) sp.rx_cm_f32[i] = static_cast<float>(sp.rx_cm[i]);
+        for (size_t i = 0; i < ny; ++i) sp.ry_cm_f32[i] = static_cast<float>(sp.ry_cm[i]);
+    }
+
+    prob->ap_src_nv0.assign(ap_src_nv0, ap_src_nv0 + n_ap_file);
+    prob->ap_src_nv1.assign(ap_src_nv1, ap_src_nv1 + n_ap_file);
+    prob->ap_rebin_id.assign(ap_rebin_id, ap_rebin_id + n_ap_file);
+    prob->ap_src_row_base.assign(static_cast<size_t>(n_ap_file), -1);
+    prob->has_pm_rebin = false;
+
+    int64_t src_cursor = 0;
+    for (int64_t a = 0; a < n_ap_file; ++a) {
+        if (prob->ap_row_base[a] < 0) continue;
+        int32_t rid = ap_rebin_id[a];
+        if (rid >= 0) {
+            if (rid >= n_specs) return -3;
+            const PMRebinSpec& sp = prob->pm_rebin_specs[static_cast<size_t>(rid)];
+            if (sp.d0 != prob->ap_nv0[a] || sp.d1 != prob->ap_nv1[a] ||
+                sp.s0 != ap_src_nv0[a] || sp.s1 != ap_src_nv1[a]) {
+                return -4;
+            }
+            prob->has_pm_rebin = true;
+        } else {
+            if (ap_src_nv0[a] != prob->ap_nv0[a] || ap_src_nv1[a] != prob->ap_nv1[a]) return -5;
+        }
+        prob->ap_src_row_base[a] = static_cast<int32_t>(src_cursor);
+        src_cursor += static_cast<int64_t>(ap_src_nv0[a]) * static_cast<int64_t>(ap_src_nv1[a]);
+    }
+    prob->n_pm_src_rows = src_cursor;
+    prob->ws_nthreads = 0;
     return 0;
 }
 
