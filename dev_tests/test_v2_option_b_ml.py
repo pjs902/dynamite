@@ -176,7 +176,9 @@ def test_tidal_escape_wrapper_spherical_mge_potential_exact():
     """Verify _TidalEscapeWrapper._spherical_mge_psi matches direct 3D Gauss quadrature."""
     sys.path.insert(0, "/nexus/posix0/MIA-astro-env/nneum/pesmith/veldist-fitstat/dr4std/inference")
     from scipy.integrate import quad
-    import active_gp_inference_v2 as agp
+    import pytest
+
+    agp = pytest.importorskip("active_gp_inference_v2")  # node-only inference module
 
     I_arr = np.array([15.2, 1.45, 0.08])
     sig_pc = np.array([3.0, 12.0, 45.0])
