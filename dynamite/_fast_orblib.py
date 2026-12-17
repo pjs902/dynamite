@@ -287,16 +287,16 @@ def _check_pm_records(  # noqa: PLR0913  # the record arrays of scatter_pm_hist
         return
     rows, cols = ivmin0[k] + centre[0], ivmin1[k] + centre[1]
     i32 = np.frombuffer(buf.data, dtype="<i4", count=buf.size // 4)
-    in_hdr = (start[k] >= 1) & (start[k] - 1 < i32.size)
-    rec_bytes = np.where(in_hdr, i32[np.where(in_hdr, start[k] - 1, 0)], -1)
+    has_hdr = (start[k] >= 1) & (start[k] - 1 < i32.size)
+    is_f32 = has_hdr & (i32[np.where(has_hdr, start[k] - 1, 0)] == nv[k] * 4)
+    rec_bytes = np.where(is_f32, nv[k] * 4, nv[k] * 8)
     bad = (
         (n0[k] <= 0)
         | (rows < 0)
         | (rows + n0[k] > out_shape[1])
         | (cols < 0)
         | (cols + nv[k] // np.maximum(n0[k], 1) > out_shape[2])
-        | (~in_hdr)
-        | ((rec_bytes != nv[k] * 8) & (rec_bytes != nv[k] * 4))
+        | (start[k] < 0)
         | (start[k] * 4 + rec_bytes > buf.size)
     )
     if bad.any():

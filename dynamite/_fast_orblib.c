@@ -328,12 +328,12 @@ void scatter_pm_hist_c(
             int64_t cnt = nv[k];
             if (cnt <= 0) continue;
             int64_t a_loc = kept_local_ap[j];
-            int32_t nb = *(const int32_t *)(buf + (start[k] - 1) * 4);
+            int is_f32 = (start[k] >= 1 && *(const int32_t *)(buf + (start[k] - 1) * 4) == (int32_t)(cnt * 4));
             int64_t r0 = ivmin0[k] + centre0;
             int64_t c0 = ivmin1[k] + centre1;
             int64_t len0 = n0[k];
             int64_t len1 = cnt / len0;
-            if (nb == cnt * 4) {
+            if (is_f32) {
                 const float *src = (const float *)(buf + start[k] * 4);
                 for (int64_t i1 = 0; i1 < len1; i1++) {
                     int64_t col = c0 + i1;
@@ -376,12 +376,12 @@ void scatter_pm_hist_f32_c(
             int64_t cnt = nv[k];
             if (cnt <= 0) continue;
             int64_t a_loc = kept_local_ap[j];
-            int32_t nb = *(const int32_t *)(buf + (start[k] - 1) * 4);
+            int is_f32 = (start[k] >= 1 && *(const int32_t *)(buf + (start[k] - 1) * 4) == (int32_t)(cnt * 4));
             int64_t r0 = ivmin0[k] + centre0;
             int64_t c0 = ivmin1[k] + centre1;
             int64_t len0 = n0[k];
             int64_t len1 = cnt / len0;
-            if (nb == cnt * 4) {
+            if (is_f32) {
                 const float *src = (const float *)(buf + start[k] * 4);
                 for (int64_t i1 = 0; i1 < len1; i1++) {
                     int64_t col = c0 + i1;
