@@ -175,6 +175,9 @@ module integrator
     ! accuracy of integrator
     real(kind=dp), private :: integrator_accuracy
 
+    ! Integrator choice: default DOP853; set DYNAMITE_INTEGRATOR=dprkn8 for Omega=0 RKN8
+    logical, private :: use_dprkn8 = .false.
+
     ! Number of orbit ditherings
     integer(kind=i4b), public :: integrator_dithering
 
@@ -186,7 +189,7 @@ module integrator
     real(kind=dp), private, allocatable, dimension(:, :) :: vel_t, pos_t
 
     ! functions and variables copied from original orblib
-    private :: integrator_whichorbit, derivs, SOLOUT
+    private :: integrator_whichorbit, derivs, SOLOUT, integrator_select_method
     public :: ini_integ
 
     ! information about the initial conditions for the orbit integration,
@@ -281,6 +284,7 @@ contains
         if (integrator_accuracy < 0 .or. 0.5 < integrator_accuracy) &
           & error stop " wrong accuracy"
 
+        call integrator_select_method()
         print *, "  ** integrator module setup finished"
 
     end subroutine integrator_setup
@@ -330,9 +334,40 @@ contains
         if (integrator_accuracy < 0 .or. 0.5 < integrator_accuracy) &
           & error stop " wrong accuracy"
 
+        call integrator_select_method()
         print *, "  ** integrator module setup finished"
 
     end subroutine integrator_setup_bar
+
+    !++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+    subroutine integrator_select_method()
+        use initial_parameters, only: Omega
+        character(len=32) :: env_val
+        integer(kind=i4b) :: env_st
+        use_dprkn8 = .false.
+        call get_environment_variable("DYNAMITE_INTEGRATOR", env_val, status=env_st)
+        if (env_st == 0 .and. len_trim(env_val) > 0) then
+            select case (trim(adjustl(env_val)))
+            case ("dop853", "DOP853")
+                use_dprkn8 = .false.
+            case ("dprkn8", "DPRKN8")
+                if (Omega == 0.0_dp) then
+                    use_dprkn8 = .true.
+                else
+                    print *, "  * WARNING: DYNAMITE_INTEGRATOR=dprkn8 requested with Omega /= 0; falling back to DOP853"
+                    use_dprkn8 = .false.
+                end if
+            case default
+                print *, "  * ERROR: unknown DYNAMITE_INTEGRATOR = ", trim(env_val)
+                error stop "integrator: unknown DYNAMITE_INTEGRATOR (expected dop853 or dprkn8)"
+            end select
+        end if
+        if (use_dprkn8) then
+            print *, "  * Integrator method: DPRKN8 (8th-order FSAL RKN, Dense76, Omega=0)"
+        else
+            print *, "  * Integrator method: DOP853"
+        end if
+    end subroutine integrator_select_method
 
     !++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
     subroutine integrator_stop()
@@ -515,6 +550,8 @@ contains
 
     !++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
     subroutine real_integrator(orbit, pos, vel)
+        use initial_parameters, only: Omega
+        use dprkn_mod, only: dprkn8_integrate
         integer(kind=i4b), intent(in)                                :: orbit
         real(kind=dp), intent(out), dimension(integrator_points, 3) :: pos
         real(kind=dp), intent(out), dimension(integrator_points, 3) :: vel
@@ -609,9 +646,28 @@ contains
             if (integrator_stepsize <= 0.0_dp) integrator_stepsize = RPAR(2)
             WORK(7) = integrator_stepsize
 
-            !CALL OF THE SUBROUTINE DOPRI8 ( The dop853 integrator.)
-            CALL DOP853(N, derivs, X, Y, XEND, RTOL, ATOL, ITOL, SOLOUT, IOUT, &
-                        WORK, LWORK, IWORK, LIWORK, RPAR, IPAR, IDID)
+            if (use_dprkn8 .and. Omega == 0.0_dp) then
+                block
+                    real(kind=dp) :: rnd_rkn, xout0_rkn, hlast_rkn
+                    integer(kind=i4b) :: cnt_rkn, nf_rkn, ns_rkn, na_rkn, nr_rkn
+                    real(kind=dp) :: ran1
+                    rnd_rkn = ran1(1)
+                    xout0_rkn = RPAR(2) * (1.0_dp + rnd_rkn)
+                    call dprkn8_integrate(Y, XEND, RTOL, ATOL, WORK(7), IWORK(1), &
+                                          RPAR(2), xout0_rkn, integrator_points, pos_t, vel_t, &
+                                          cnt_rkn, nf_rkn, ns_rkn, na_rkn, nr_rkn, hlast_rkn, IDID)
+                    IPAR(1) = cnt_rkn
+                    IWORK(17) = nf_rkn
+                    IWORK(18) = ns_rkn
+                    IWORK(19) = na_rkn
+                    IWORK(20) = nr_rkn
+                    WORK(7) = hlast_rkn
+                end block
+            else
+                !CALL OF THE SUBROUTINE DOPRI8 ( The dop853 integrator.)
+                CALL DOP853(N, derivs, X, Y, XEND, RTOL, ATOL, ITOL, SOLOUT, IOUT, &
+                            WORK, LWORK, IWORK, LIWORK, RPAR, IPAR, IDID)
+            end if
 
 !   IPAR(1)    COUNT   NUMBER OF STORED INTEGRATION STEPS IN pos_t AND vel_t
 !   IWORK(17)  NFCN    NUMBER OF FUNCTION EVALUATIONS
