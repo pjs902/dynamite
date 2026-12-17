@@ -517,3 +517,41 @@ def test_mf_nnls_python_rebin_spec_matches_proper_motions() -> None:
     ref_rebinned = kins.rebin_orblib_to_observations(vel_hist)
     got_rebinned = np.einsum("iu,ouva,jv->oija", rx, y_orb, ry)
     assert float(np.max(np.abs(got_rebinned - ref_rebinned))) < 1e-14
+
+
+@pytest.mark.skipif(not _mf_nnls.available(), reason="libmf_nnls.so not built")
+def test_mf_read_losvd_rejects_oob_bins_cleanly(tmp_path: Path) -> None:
+    """Out-of-bounds 1D LOSVD bin indices return ``rc == -7`` instead of segfaulting."""
+    lib = _mf_nnls._LIB
+    assert lib is not None
+    # Simulate a 23-bin (i_min=-11..+11) orbit library read with a 21-bin (set_nv=21) config.
+    losvd_path = tmp_path / "oob_losvd.dat"
+    with losvd_path.open("wb") as fh:
+        fh.write(struct.pack("<i2idi", 16, 1, 11, 8.0, 16))  # 24-byte Fortran header
+        fh.write(struct.pack("<4i", 8, -11, 11, 8))
+        vals = np.ones(23, dtype=np.float64)
+        fh.write(struct.pack("<i", vals.nbytes))
+        fh.write(vals.tobytes())
+        fh.write(struct.pack("<i", vals.nbytes))
+
+    ap_set = np.array([0], dtype=np.int32)
+    ap_loc = np.array([0], dtype=np.int32)
+    set_nv = np.array([21], dtype=np.int32)
+    set_na = np.array([1], dtype=np.int32)
+    buf = np.zeros((1, 21, 1), dtype=np.float32)
+    ptrs = (ctypes.c_void_p * 1)(buf.ctypes.data)
+    rc = int(
+        lib.mf_read_losvd_file_f32(
+            os.fsencode(losvd_path),
+            24,
+            1,
+            1,
+            ap_set.ctypes.data,
+            ap_loc.ctypes.data,
+            set_nv.ctypes.data,
+            set_na.ctypes.data,
+            1,
+            ctypes.byref(ptrs),
+        )
+    )
+    assert rc == -7

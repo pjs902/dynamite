@@ -23,6 +23,7 @@ import concurrent.futures
 import contextlib
 import ctypes
 import os
+import struct
 import tempfile
 import time
 from collections.abc import Generator
@@ -39,6 +40,8 @@ F64Vec = Float[np.ndarray, " p"]
 
 _METHOD_F64 = 4
 _METHOD_MIXED = 7
+_LOSVD_HDR_MIN_BYTES = 16
+_RC_LOSVD_OOB = -7
 _LIB: ctypes.CDLL | None = None
 _SO_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "libmf_nnls.so")
 
@@ -242,6 +245,27 @@ def _orblib_layout(orblib: Any) -> _OrblibLayout:
     )
 
 
+def _validate_losvd_header(
+    mm: np.memmap,
+    hdr_bytes: int,
+    fname: str,
+    n_ap_expected: int,
+    first_set_info: tuple[str, int] | None,
+) -> None:
+    if hdr_bytes < _LOSVD_HDR_MIN_BYTES:
+        return
+    hdr_n_ap, hdr_nvhist = struct.unpack("<2i", bytes(mm[4:12]))
+    if hdr_n_ap != n_ap_expected:
+        raise ValueError(f"{fname}: LOSVD aperture count mismatch (file has {hdr_n_ap}, config has {n_ap_expected}).")
+    if first_set_info is not None and 2 * hdr_nvhist + 1 != first_set_info[1]:
+        k0_name, cfg_nv = first_set_info
+        raise ValueError(
+            f"{fname}: first 1D set {k0_name!r} hist_bins mismatch "
+            f"(file has {2 * hdr_nvhist + 1} [nvhist={hdr_nvhist}], config has {cfg_nv}). "
+            "Pin hist_bins/hist_width on the kinematic set to match the orbit library."
+        )
+
+
 def _read_losvd_file_fast(
     lib: ctypes.CDLL,
     fname: str,
@@ -260,8 +284,12 @@ def _read_losvd_file_fast(
     ap_set_arr = np.asarray(ap_set, dtype=np.int32)
     ap_loc_arr = np.asarray(ap_loc, dtype=np.int32)
     mm = np.memmap(fname, dtype=np.uint8, mode="r")
-    hdr_bytes = int(orblib_chunks.header_length(mm, orblib_chunks.HEADER_RECORDS["losvd_hist"]))
-    del mm
+    try:
+        hdr_bytes = int(orblib_chunks.header_length(mm, orblib_chunks.HEADER_RECORDS["losvd_hist"]))
+        first_info = (str(stars.kinematic_data[sets_1d[0]].name), int(set_nv[0])) if sets_1d else None
+        _validate_losvd_header(mm, hdr_bytes, fname, int(ap_set_arr.size), first_info)
+    finally:
+        del mm
     bufs = [np.zeros((n_o, int(set_nv[s]), int(set_na[s])), dtype=np.float32) for s in range(len(sets_1d))]
     ptrs = (ctypes.c_void_p * len(sets_1d))(*[b.ctypes.data for b in bufs])
     rc = int(
@@ -278,6 +306,11 @@ def _read_losvd_file_fast(
             ctypes.byref(ptrs),
         )
     )
+    if rc == _RC_LOSVD_OOB:
+        raise ValueError(
+            f"mf_read_losvd_file_f32: velocity bin index out of bounds in {fname} "
+            f"(config 1D hist_bins={set_nv.tolist()} does not match the orbit library)."
+        )
     if rc != 0:
         raise RuntimeError(f"mf_read_losvd_file_f32 failed on {fname} (rc={rc})")
     return bufs

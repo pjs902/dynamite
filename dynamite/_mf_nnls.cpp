@@ -361,6 +361,10 @@ int load_pm_file_streaming(
                 return -5;
             }
             const int32_t* hdr = reinterpret_cast<const int32_t*>(base + pos);
+            if (hdr[0] != 16 || hdr[5] != 16) {
+                munmap(const_cast<uint8_t*>(base), file_bytes);
+                return -8;
+            }
             int32_t i_min0 = hdr[1], i_min1 = hdr[2], i_max0 = hdr[3], i_max1 = hdr[4];
             pos += 24;
             if (i_min0 <= i_max0 && i_min1 <= i_max1) {
@@ -376,6 +380,15 @@ int load_pm_file_streaming(
                     pos + 8 + static_cast<size_t>(nb) > file_bytes) {
                     munmap(const_cast<uint8_t*>(base), file_bytes);
                     return -7;
+                }
+                int64_t r0_chk = static_cast<int64_t>(i_min0) + ap_centre0[a];
+                int64_t c0_chk = static_cast<int64_t>(i_min1) + ap_centre1[a];
+                int64_t max_nv0 = 2 * static_cast<int64_t>(ap_centre0[a]) + 1;
+                int64_t max_nv1 = 2 * static_cast<int64_t>(ap_centre1[a]) + 1;
+                if (r0_chk < 0 || c0_chk < 0 || r0_chk + len0 > max_nv0 || c0_chk + len1 > max_nv1 ||
+                    len0 > 255 || len1 > 255) {
+                    munmap(const_cast<uint8_t*>(base), file_bytes);
+                    return -9;
                 }
                 int64_t nv = cnt;
                 if (ap_row_base[a] >= 0 && nv > 0) {
@@ -2467,7 +2480,10 @@ int mf_read_losvd_file_f32(
     if (base == MAP_FAILED) return -3;
     madvise(const_cast<uint8_t*>(base), file_bytes, MADV_SEQUENTIAL);
 
-    // Pass 1: walk headers to get byte offset of each orbit
+    std::vector<int32_t> set_centre(n_sets);
+    for (int64_t s = 0; s < n_sets; ++s) set_centre[s] = (set_nv[s] - 1) / 2;
+
+    // Pass 1: walk headers to get byte offset of each orbit and validate every bin index in bounds.
     std::vector<size_t> orb_off(static_cast<size_t>(n_orbs) + 1, 0);
     size_t pos = static_cast<size_t>(header_bytes);
     for (int64_t o = 0; o < n_orbs; ++o) {
@@ -2478,6 +2494,10 @@ int mf_read_losvd_file_f32(
                 return -4;
             }
             const int32_t* hdr = reinterpret_cast<const int32_t*>(base + pos);
+            if (hdr[0] != 8 || hdr[3] != 8) {
+                munmap(const_cast<uint8_t*>(base), file_bytes);
+                return -8;
+            }
             int32_t i_min = hdr[1], i_max = hdr[2];
             pos += 16;
             if (i_min <= i_max) {
@@ -2486,9 +2506,24 @@ int mf_read_losvd_file_f32(
                     return -5;
                 }
                 int32_t nb = *reinterpret_cast<const int32_t*>(base + pos);
-                if (nb < 0 || (nb & 7) != 0 || pos + 8 + static_cast<size_t>(nb) > file_bytes) {
+                int64_t nv = nb >> 3;
+                if (nb < 0 || (nb & 7) != 0 || nv != static_cast<int64_t>(i_max - i_min + 1) ||
+                    pos + 8 + static_cast<size_t>(nb) > file_bytes) {
                     munmap(const_cast<uint8_t*>(base), file_bytes);
                     return -6;
+                }
+                int32_t s = ap_set_idx[a];
+                if (s >= 0) {
+                    if (s >= n_sets) {
+                        munmap(const_cast<uint8_t*>(base), file_bytes);
+                        return -7;
+                    }
+                    int64_t v0 = static_cast<int64_t>(i_min) + set_centre[s];
+                    if (v0 < 0 || v0 + nv > static_cast<int64_t>(set_nv[s]) ||
+                        ap_local_idx[a] < 0 || ap_local_idx[a] >= set_na[s]) {
+                        munmap(const_cast<uint8_t*>(base), file_bytes);
+                        return -7;
+                    }
                 }
                 pos += 8 + static_cast<size_t>(nb);
             }
@@ -2497,8 +2532,6 @@ int mf_read_losvd_file_f32(
     orb_off[n_orbs] = pos;
 
     // Pass 2: 16-core OpenMP scatter directly into out_ptrs[set][o, v, a_loc]
-    std::vector<int32_t> set_centre(n_sets);
-    for (int64_t s = 0; s < n_sets; ++s) set_centre[s] = (set_nv[s] - 1) / 2;
 
 #pragma omp parallel for schedule(dynamic, 64)
     for (int64_t o = 0; o < n_orbs; ++o) {
