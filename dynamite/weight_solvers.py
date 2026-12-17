@@ -859,8 +859,9 @@ class _AdmmPolish:
     """
 
     every = 10
-    max_attempts = 8
-    max_rounds = 30
+    periodic = 250
+    max_attempts = 60
+    max_rounds = 60
 
     def __init__(
         self, C: np.ndarray, d: np.ndarray, q: np.ndarray, a: np.ndarray, m: float, rho: float, **kw: float
@@ -872,11 +873,12 @@ class _AdmmPolish:
         self.attempts, self.rounds, self.max_support, self.gap = 0, 0, 0, np.inf
 
     def step(self, z: np.ndarray, it: int) -> tuple[np.ndarray, np.ndarray] | None:
-        """(x, u) when the support is stable and the polished point is certified, else None."""
-        if it % self.every or self.attempts >= self.max_attempts:
+        """(x, u) when support is stable (or at a periodic check) and certified, else None."""
+        periodic_hit = it > 0 and it % self.periodic == 0
+        if self.attempts >= self.max_attempts or (not periodic_hit and it % self.every):
             return None
         supp, last, self.last = z > 0, self.last, z > 0
-        if last is None or not np.array_equal(supp, last) or not supp.any():
+        if not supp.any() or (not periodic_hit and (last is None or not np.array_equal(supp, last))):
             return None
         if self.failed is not None and np.array_equal(supp, self.failed):
             return None
@@ -886,20 +888,42 @@ class _AdmmPolish:
             self.failed = supp
         return out
 
+    def _next_support(
+        self, S: np.ndarray, S_keep: np.ndarray, lam: np.ndarray, seen: set[bytes]
+    ) -> tuple[np.ndarray, tuple[np.ndarray, float]] | None:
+        """Primal-dual support update with Cauchy-interlacing backtracking on non-PD bulk adds."""
+        neg = np.flatnonzero(lam < 0)
+        if neg.size > 1:
+            neg = neg[np.argsort(lam[neg])]  # most negative multipliers first
+        k = int(neg.size)
+        while True:
+            S_cand = np.union1d(S_keep, neg[:k]) if k > 0 else S_keep
+            if S_cand.size and not np.array_equal(S_cand, S) and S_cand.tobytes() not in seen:
+                sol = _solve_on_support(self.C, self.d, S_cand, self.q, self.a, self.m, self.rho)
+                if sol is not None:
+                    return S_cand, sol
+            if k == 0:
+                return None
+            k = k // 2 if k > 1 else 0
+
     def _attempt(self, S: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
-        """Primal-dual active set from support S: each round solves on S, then keeps the orbits that came
-        out > 0 and adds those held at 0 whose multiplier is < 0 (both at once). Stops when certified,
-        or (None) when a support repeats (cycling) or after max_rounds."""
+        """Primal-dual active set from support S with Cauchy-backtracking on rank-deficient adds.
+
+        Tries bulk-adding all ``lam < 0`` orbits first; if ``dpotrf`` fails on weak KL / near-collinear
+        subsets, halves ``k -> k//2 -> ... -> 1 -> 0`` (at ``k=0``, ``S[xS > 0] <= S`` is a principal
+        submatrix of the previous PD matrix and is guaranteed PD). Stops when certified, or returns None
+        on cycling or after ``max_rounds``.
+        """
+        sol = _solve_on_support(self.C, self.d, S, self.q, self.a, self.m, self.rho)
+        if sol is None:
+            return None
         seen: set[bytes] = set()
-        for _ in range(self.max_rounds):
+        for rd in range(self.max_rounds):
             if S.tobytes() in seen:
                 return None
             seen.add(S.tobytes())
             self.rounds += 1
             self.max_support = max(self.max_support, S.size)
-            sol = _solve_on_support(self.C, self.d, S, self.q, self.a, self.m, self.rho)
-            if sol is None:
-                return None
             xS, nu = sol
             x = np.zeros(self.q.size)
             x[S] = xS
@@ -912,10 +936,12 @@ class _AdmmPolish:
                 self.gap = self.scale * min(gaps)
                 if self.gap <= self.tol:
                     return x, -lam / self.rho
-            S_new = np.union1d(S[xS > 0], np.flatnonzero(lam < 0))
-            if not S_new.size or np.array_equal(S_new, S):
+            if rd + 1 >= self.max_rounds:
                 return None
-            S = S_new
+            nxt = self._next_support(S, S[xS > 0], lam, seen)
+            if nxt is None:
+                return None
+            S, sol = nxt
         return None
 
 

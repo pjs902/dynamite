@@ -176,6 +176,119 @@ def test_weak_ridge_polish_matches_lawson_hanson(seed: int) -> None:
     assert np.abs(w - w_ref).max() <= 1e-4 * w.max()  # scipy's NNLS is the looser of the two (~5e-6)
 
 
+def _collinear_weak_problem(seed: int = 7) -> dict[str, Any]:
+    """Wide rank-deficient collinear weak-KL matrix whose bulk add fails dpotrf (0de7c1c abort)."""
+    rng = np.random.default_rng(seed)
+    m_rows, p_base, n_clones = 40, 50, 60
+    p = p_base + n_clones
+    col_scales = 10.0 ** rng.uniform(1.0, 3.0, size=p_base)
+    A_base = rng.normal(0.0, 1.0, size=(m_rows, p_base)) * col_scales[None, :]
+    # Exact collinear clones (0.85x norm -> suboptimal at optimum, so S_opt lies in A_base and is PD;
+    # off-optimum, bulk-adding all lam < 0 pulls in parent+clones at shift ~2e-16 -> dpotrf fails).
+    A = np.hstack([A_base, A_base[:, np.arange(n_clones) % 20] * 0.85])
+    w_true = np.zeros(p)
+    w_true[:10] = rng.uniform(0.05, 0.15, size=10)
+    w_true /= w_true.sum()
+    b = A @ w_true + 1e-2 * np.linalg.norm(A @ w_true) / np.sqrt(m_rows) * rng.standard_normal(m_rows)
+    col = np.linalg.norm(A, axis=0)
+    b_max = float(np.abs(b).max())
+    add_raw = np.full(p, 1e-10 * p)
+    shift = add_raw / (col * col)
+    An = A / col
+    P = An.T @ An
+    P.flat[:: p + 1] += shift
+    return {
+        "P": P,
+        "q": -An.T @ (b / b_max),
+        "eq_coeff": b_max / col,
+        "eq_rhs": 1.0,
+        "shift": shift,
+        "b_max": b_max,
+        "A": A,
+        "b": b,
+        "add_raw": add_raw,
+        "col": col,
+    }
+
+
+def test_rank_deficient_collinear_weak_kl_certifies() -> None:
+    """Rank-deficient collinear weak-KL matrix: Cauchy backtracking recovers from bulk-add dpotrf failure."""
+    from scipy.optimize import nnls  # test-only
+
+    prob = _collinear_weak_problem()
+    P, q, eq_coeff, shift = prob["P"], prob["q"], prob["eq_coeff"], prob["shift"]
+    A, b, add_raw, b_max, col = prob["A"], prob["b"], prob["add_raw"], prob["b_max"], prob["col"]
+    p = P.shape[0]
+
+    # Reference via Lawson-Hanson NNLS
+    big = 1e4 * np.abs(A).max()
+    M = np.vstack([A, np.diag(np.sqrt(add_raw)), big * np.ones((1, p))])
+    w_ref, _ = nnls(M, np.concatenate([b, np.zeros(p), [big]]), maxiter=50 * p)
+    f_ref = float(np.sum((A @ w_ref - b) ** 2) + np.sum(add_raw * w_ref**2))
+
+    # Full ADMM + polish certifies and matches Lawson-Hanson objective
+    pol = _solve(prob, rho=0.3, alpha=1.8, tol=1e-10, max_iters=20000, **_polish_kw(prob, tol=1e-4))
+    assert pol.polished
+    assert pol.success
+    assert pol.polish_gap <= 1e-4
+    w = pol.beta * b_max / col
+    f_pol = float(np.sum((A @ w - b) ** 2) + np.sum(add_raw * w**2))
+    assert np.isclose(f_pol, f_ref, rtol=1e-6, atol=1e-4)
+
+    # Direct _attempt from a subset of S_opt: prove full bulk add fails dpotrf (0de7c1c abort),
+    # while Cauchy backtracking recovers and certifies to <= 1e-4.
+    S0 = np.flatnonzero(pol.beta > 0)[:10]
+    sol1 = _solve(prob, max_iters=1)
+    d_orig = np.diag(P).copy()
+    sol0 = ws._solve_on_support(sol1.chol_factor, d_orig, S0, q, eq_coeff, 1.0, sol1.rho)
+    assert sol0 is not None
+    x0 = np.zeros(p)
+    x0[S0] = sol0[0]
+    lam0 = ws._chol_matvec(sol1.chol_factor, x0, sol1.rho) + q + sol0[1] * eq_coeff
+    lam0[S0] = 0.0
+    S_bulk = np.union1d(S0[sol0[0] > 0], np.flatnonzero(lam0 < 0))
+    assert ws._solve_on_support(sol1.chol_factor, d_orig, S_bulk, q, eq_coeff, 1.0, sol1.rho) is None
+
+    pol_obj = ws._AdmmPolish(
+        sol1.chol_factor, d_orig, q, eq_coeff, 1.0, sol1.rho, tol=1e-4, chi2_scale=b_max**2, ridge_shift=shift
+    )
+    out = pol_obj._attempt(S0)
+    assert out is not None
+    assert pol_obj.gap <= 1e-4
+    assert np.abs(out[0] - pol.beta).max() <= 1e-8
+
+
+def test_periodic_polish_triggers_despite_flickering_orbit() -> None:
+    """A flickering boundary orbit cannot starve polish: periodic trigger certifies at it = periodic."""
+    prob = _problem(6)
+    ref = _solve(prob, tol=1e-14, max_iters=100000)
+    sol = _solve(prob, max_iters=1, **_polish_kw(prob))
+    pol = ws._AdmmPolish(
+        sol.chol_factor,
+        np.diag(prob["P"]).copy(),
+        prob["q"],
+        prob["eq_coeff"],
+        1.0,
+        sol.rho,
+        tol=1e-6,
+        chi2_scale=prob["b_max"] ** 2,
+        ridge_shift=prob["shift"],
+    )
+    z_a = ref.beta.copy()
+    z_b = ref.beta.copy()
+    off = int(np.flatnonzero(z_a == 0)[0])
+    z_b[off] = 1e-9  # single flickering boundary orbit toggled every check
+    got = None
+    for k in range(1, pol.periodic // pol.every + 1):
+        it = k * pol.every
+        got = pol.step(z_a if k % 2 else z_b, it)
+        if it < pol.periodic:
+            assert got is None
+    assert got is not None
+    assert pol.attempts == 1
+    assert pol.gap <= 1e-6
+
+
 needs_so = pytest.mark.skipif(not _fast_orblib.available(), reason="needs libfast_orblib.so")
 
 
