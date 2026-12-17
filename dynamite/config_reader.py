@@ -33,6 +33,8 @@ KNOWN_WEIGHT_SOLVER_SETTINGS = frozenset((
     'gram_active_cols', 'gram_syrk_dtype',
     'admm_rho', 'admm_alpha', 'admm_tol', 'admm_max_iters',
     'admm_precision', 'admm_free_p', 'admm_polish_gap',
+    'mf_wseqp_tol', 'mf_wseqp_precision', 'mf_wseqp_max_rounds', 'mf_wseqp_max_add',
+    'wseqp_tol', 'wseqp_max_rounds', 'wseqp_max_add',
     'cvxopt_tol', 'cvxopt_maxiters', 'cvxopt_kktsolver',
     'cvxopt_show_progress', 'cvxopt_log_every',
     'adelie_tol', 'adelie_mu', 'adelie_gap_tol', 'adelie_bvls_max_iters',
