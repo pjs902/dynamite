@@ -86,7 +86,9 @@ def test_parameters_pot_byte_identity_at_alpha_zero_and_precision_at_alpha_one(t
     mge_lum = _make_mge([(2897.77, 92.54, 0.94938, 0.0), (1405.01, 192.11, 0.76604, 0.0)], tmp_path, "lum.ecsv")
     mge_seg = _make_mge([(0.045678, 1800.0, 0.9999, 0.0)], tmp_path, "seg.ecsv")
 
-    def make_sys(with_seg: bool):
+    mge_sbh = _make_mge([(812.3456, 0.8, 0.9999, 0.0), (15.25, 6.5, 0.9999, 0.0)], tmp_path, "sbh.ecsv")
+
+    def make_sys(with_seg: bool, with_sbh: bool = False):
         stars = physys.TriaxialVisibleComponent(
             name="stars",
             mge_pot=copy.deepcopy(mge_lum),
@@ -105,6 +107,17 @@ def test_parameters_pot_byte_identity_at_alpha_zero_and_precision_at_alpha_one(t
             ],
         )
         cmps = [bh, stars]
+        if with_sbh:  # the production system has one; ddd9a96 changed the stars + sBH (+ seg) branch
+            cmps.append(
+                physys.StellarBlackHolesMGE(
+                    name="sbh",
+                    mge_pot=copy.deepcopy(mge_sbh),
+                    parameters=[
+                        dyn.parameter_space.Parameter(name="mscale-sbh", value=1.3),
+                        dyn.parameter_space.Parameter(name="rscale-sbh", value=0.8),
+                    ],
+                )
+            )
         if with_seg:
             cmps.append(
                 physys.MassSegregationMGE(
@@ -161,6 +174,11 @@ def test_parameters_pot_byte_identity_at_alpha_zero_and_precision_at_alpha_one(t
     raw_no_seg = write_pot(make_sys(False), base_ps, "no_seg")
     raw_a0 = write_pot(make_sys(True), {**base_ps, "alpha-seg": 0.0}, "a0")
     assert raw_a0 == raw_no_seg, "alpha-seg=0 must produce byte-identical parameters_pot.in"
+    sbh_ps = {**base_ps, "mscale-sbh": 1.3, "rscale-sbh": 0.8}
+    raw_sbh = write_pot(make_sys(False, with_sbh=True), sbh_ps, "sbh_no_seg")
+    raw_sbh_a0 = write_pot(make_sys(True, with_sbh=True), {**sbh_ps, "alpha-seg": 0.0}, "sbh_a0")
+    assert raw_sbh_a0 == raw_sbh, "with an sBH too, alpha-seg=0 must be byte-identical"
+    assert raw_sbh != raw_no_seg  # the sBH Gaussians are really in the file
 
     raw_a1 = write_pot(make_sys(True), {**base_ps, "alpha-seg": 1.0}, "a1")
     lines = raw_a1.decode().splitlines()

@@ -963,6 +963,7 @@ def _admm_info(solver: Any) -> dict[str, Any]:
     if getattr(solver, "polish_enabled", False):  # keys only when on: the meta is unchanged otherwise
         info["admm_polished"] = bool(solver.polished)
         info["admm_polish_gap"] = float(solver.polish_gap)
+        info["admm_polish_attempts"] = int(solver.polish_attempts)
     return info
 
 

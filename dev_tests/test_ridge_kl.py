@@ -2,7 +2,7 @@
 
 import subprocess
 from pathlib import Path
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from typing import Any, cast
 
 import numpy as np
@@ -108,3 +108,68 @@ def test_vector_ridge_quadratic_form_and_gap() -> None:
     b = ws._kkt_gap_bounds(g, w, col, np.full(20, 0.3), 1.0)
     assert np.isclose(a[0], b[0])
     assert a[1] == b[1]
+
+
+def _toy_solve(tmp_path: Path, gram: bool, free_p: bool, lam: float | None) -> tuple[np.ndarray, dict[str, Any], Any]:
+    """NNLS.solve() on the relative-PM toy (absolute sets) with ridge_mode on (lam) or off (None)."""
+    import test_relative_pm as trp  # sibling test module
+
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    fake, lib, *_ = trp._toy(tmp_path, relative=False, solver="admm", gram=gram)
+    for name in (
+        "construct_nnls_matrix_and_rhs",
+        "construct_gram_and_rhs_blockwise",
+        "_prepare_kinematic_block",
+        "_econ_divide_block",
+        "apply_CR_cut",
+        "solve",
+        "_relative_pm_block",
+        "_rotation_blocks",
+        "_ridge_kl_diag",
+    ):
+        setattr(fake, name, MethodType(getattr(ws.NNLS, name), fake))
+    fake.stream_reads, fake.admm_free_p, fake.admm_tol, fake.admm_max_iters = False, free_p, 1e-14, 200000
+    fake.weight_file = str(tmp_path / "w.ecsv")
+    fake.weight_file_exists = lambda: False
+    fake.config = SimpleNamespace(
+        copy_config_file=lambda _: None,
+        config_file_name=str(tmp_path / "c.yaml"),
+        settings=SimpleNamespace(io_settings={"output_directory": str(tmp_path)}),
+    )
+    fake.chi2_kinmap = lambda *_a, **_k: float("nan")
+    fake._ridge_shift, fake.ridge_lambda = 0.0, 0.0
+    fake.ridge_kl = None if lam is None else {"lambda": lam, "floor": 1e-5}
+    lib.read_vel_histograms = lambda *_a, **_k: None
+    (tmp_path / "datfil").mkdir()
+    Table([np.array([0.7, 0.3])], names=("mass_radmass",)).write(
+        tmp_path / "datfil" / "mass_radmass.ecsv", format="ascii.ecsv"
+    )
+    lib.settings, lib.mod_dir = {"nE": 2, "nI2": 1, "nI3": 1}, str(tmp_path)  # 6 orbits = 3 * 2 shells
+    fake.solve(lib, ignore_existing_weights=True)
+    t = Table.read(fake.weight_file, format="ascii.ecsv")
+    fake.lib = lib
+    return np.asarray(t["weights"]), dict(t.meta), fake
+
+
+def test_ridge_kl_end_to_end(tmp_path: Path) -> None:
+    """Three solve() paths agree; chi2 is the unregularised one; the result is the raw-space KKT point."""
+    out = {
+        k: _toy_solve(tmp_path / f"{k[0]}{k[1]}", *k, lam=5.0) for k in ((False, False), (True, False), (True, True))
+    }
+    w0, m0, fake = out[False, False]
+    for w, m, _ in out.values():
+        assert np.abs(w - w0).max() <= 1e-12
+        assert np.isclose(m["chi2_tot"], m0["chi2_tot"], rtol=1e-12)
+        assert np.isclose(m["ridge_kl_penalty"], m0["ridge_kl_penalty"], rtol=1e-12)
+    A, b = fake.construct_nnls_matrix_and_rhs(fake.lib)
+    r = A[1:] @ w0 - b[1:]
+    assert np.isclose(m0["chi2_tot"], float(r @ r) + float(A[0] @ w0 - b[0]) ** 2, rtol=1e-10)  # unregularised
+    g = A[1:].T @ r + 5.0 * w0 / fake._ridge_kl_p  # half-gradient of chi2 + penalty
+    act = w0 > 0
+    nu = float(np.median(g[act]))
+    assert np.ptp(g[act]) <= 1e-9 * abs(nu)
+    assert np.all(g[~act] - nu >= 0)
+    assert np.isclose(m0["ridge_kl_penalty"], 5.0 * np.sum(w0**2 / fake._ridge_kl_p))
+    w_off, m_off, _ = _toy_solve(tmp_path / "off", gram=True, free_p=True, lam=None)
+    assert not any("ridge" in k for k in m_off)
+    assert np.abs(w_off - w0).max() > 1e-6  # the penalty does change the solution
