@@ -382,6 +382,11 @@ def _load_2d_pm_block(
         if meta.b_chunks
         else np.zeros(1, dtype=np.float64)
     )
+    ap_nv0_a = np.ascontiguousarray(meta.ap_nv0, dtype=np.int32)
+    ap_nv1_a = np.ascontiguousarray(meta.ap_nv1, dtype=np.int32)
+    ap_c0_a = np.ascontiguousarray(meta.ap_c0, dtype=np.int32)
+    ap_c1_a = np.ascontiguousarray(meta.ap_c1, dtype=np.int32)
+    ap_base_a = np.ascontiguousarray(meta.ap_base, dtype=np.int32)
     prj_pm_out = np.zeros((lay.n_unique, len(meta.ap_nv0)), dtype=np.float32)
     rc = int(
         lib.mf_load_pm_files(
@@ -389,11 +394,11 @@ def _load_2d_pm_block(
             paths["orblib_pm_hist.dat"].encode(),
             paths["orblibbox_pm_hist.dat"].encode(),
             len(meta.ap_nv0),
-            np.asarray(meta.ap_nv0, dtype=np.int32).ctypes.data,
-            np.asarray(meta.ap_nv1, dtype=np.int32).ctypes.data,
-            np.asarray(meta.ap_c0, dtype=np.int32).ctypes.data,
-            np.asarray(meta.ap_c1, dtype=np.int32).ctypes.data,
-            np.asarray(meta.ap_base, dtype=np.int32).ctypes.data,
+            ap_nv0_a.ctypes.data,
+            ap_nv1_a.ctypes.data,
+            ap_c0_a.ctypes.data,
+            ap_c1_a.ctypes.data,
+            ap_base_a.ctypes.data,
             meta.row_cursor,
             inv_e_pm.ctypes.data,
             b_pm.ctypes.data,
@@ -433,11 +438,11 @@ def _append_intrinsic_and_1d_blocks(
     nnls._econ_divide_block(orb_int, econ_intr, row_offset=1)  # noqa: SLF001
     b_intr = np.zeros(con_intr.size, dtype=np.float64)
     np.divide(con_intr, econ_intr, out=b_intr, where=econ_intr != 0.0)
-    orb_int_u = (
-        np.ascontiguousarray(np.hstack([orb_int[:, 0 : 2 * lay.n_tube : 2], orb_int[:, 2 * lay.n_tube :]]))
-        if lay.mirror
-        else np.ascontiguousarray(orb_int)
+    orb_int_u = np.ascontiguousarray(
+        np.hstack([orb_int[:, 0 : 2 * lay.n_tube : 2], orb_int[:, 2 * lay.n_tube :]]) if lay.mirror else orb_int,
+        dtype=np.float64,
     )
+    b_intr_c = np.ascontiguousarray(b_intr, dtype=np.float64)
     lib.mf_append_dense_block_f64(
         handle,
         1,
@@ -445,7 +450,7 @@ def _append_intrinsic_and_1d_blocks(
         orb_int_u.ctypes.data,
         orb_int_u.shape[0],
         lay.n_unique,
-        np.ascontiguousarray(b_intr, dtype=np.float64).ctypes.data,
+        b_intr_c.ctypes.data,
     )
     del orb_int, orb_int_u
 
