@@ -1097,14 +1097,18 @@ class PooledModelIterator(ModelInnerIterator):
         if os.path.isfile(oc):
             os.remove(oc)
         settings = self.config.settings
-        env = None
+        env = os.environ.copy()
+        # Prevent libgomp-linked Fortran chunk workers from pinning all 64
+        # processes onto Core 0 (e.g. if OMP_PROC_BIND=TRUE was inherited) or
+        # oversubscribing OpenMP threads inside each single-core chunk worker.
+        env["OMP_PROC_BIND"] = "false"
+        env["OMP_NUM_THREADS"] = "1"
+        env.setdefault("GOMP_SPINCOUNT", "0")
+        env.pop("OMP_PLACES", None)
         if settings.multiprocessing_settings.get("qgrid_light_only", False):
-            env = os.environ.copy()
             env["DYNAMITE_QGRID_LIGHT_ONLY"] = "1"
         integrator = str(settings.orblib_settings.get("integrator", "dop853")).strip().lower()
         if integrator != "dop853":
-            if env is None:
-                env = os.environ.copy()
             env["DYNAMITE_INTEGRATOR"] = integrator
         with open(in_file, "rb") as fin, open(log_file, "wb") as fout:
             proc = subprocess.Popen(  # noqa: S603  # executable path from the config

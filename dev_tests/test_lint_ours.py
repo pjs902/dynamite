@@ -63,6 +63,7 @@ CLEAN: tuple[str, ...] = (
     "dev_tests/test_matvec_and_mirror.py",
     "dev_tests/test_nnls_wseqp.py",
     "dev_tests/test_o6_hist_lifetime.py",
+    "dev_tests/test_omp_env_guard.py",
     "dev_tests/test_orblib_io_speedups.py",
     "dev_tests/test_orblib_ml_reuse.py",
     "dev_tests/test_pm_float32_reader.py",
