@@ -555,3 +555,79 @@ def test_mf_read_losvd_rejects_oob_bins_cleanly(tmp_path: Path) -> None:
         )
     )
     assert rc == -7
+
+
+@pytest.mark.skipif(not _mf_nnls.available(), reason="libmf_nnls.so not built")
+def test_mf_nnls_ill_conditioned_collinear_high_diag_certifies(tmp_path: Path) -> None:
+    """Certifies exact KKT even with 11-decade diag_A spread, collinear high-weight rows, and large ||b||^2."""
+    lib = _mf_nnls._LIB
+    assert lib is not None
+    prob = _build_synth_mf_problem(tmp_path, mirror=False)
+    n_u = int(prob["p"])
+    rng = np.random.default_rng(2026)
+
+    # Add an extreme-weight row (1e7 scale -> diag_A ~ 1e14, d_raw/diag_A ~ 1e-11) shared across
+    # 12 nearly-collinear orbits with a huge ||b||^2 offset (reproduces orblib_200_013/ml02.78).
+    A_ext = np.zeros((2, n_u), dtype=np.float64)
+    col_grp = np.arange(0, 12)
+    A_ext[0, col_grp] = 1.0e7 * (1.0 + rng.uniform(-1e-4, 1e-4, size=col_grp.size))
+    A_ext[0, 12:30] = 1.0e5 * rng.uniform(0.2, 1.0, size=18)
+    A_ext[1, :] = 1.0e3 * rng.uniform(0.5, 1.5, size=n_u)
+    b_ext = np.array([50.0, 5.0e3], dtype=np.float64)
+
+    A_sym_u = np.ascontiguousarray(np.vstack([prob["A_sym_u"], A_ext]), dtype=np.float64)
+    b_sym = np.ascontiguousarray(np.concatenate([prob["b_sym"], b_ext]), dtype=np.float64)
+    A_all = np.vstack([prob["A_all"], A_ext])
+    b_all = np.concatenate([prob["b_all"], b_ext])
+    d_raw = prob["d_raw"].copy()
+    d_raw[col_grp] = 1.0e3  # d_raw / diag_A ~ 1e-11
+
+    h = lib.mf_create_problem(prob["n_tube"], prob["n_box"], 0)
+    try:
+        rc = lib.mf_load_pm_files(
+            h,
+            os.fsencode(prob["pt"]),
+            os.fsencode(prob["pb"]),
+            prob["nv0"].size,
+            prob["nv0"].ctypes.data,
+            prob["nv1"].ctypes.data,
+            prob["c0"].ctypes.data,
+            prob["c1"].ctypes.data,
+            prob["ap_base"].ctypes.data,
+            prob["n_pm"],
+            prob["inv_e"].ctypes.data,
+            prob["b_pm"].ctypes.data,
+            0,
+        )
+        assert rc == 0
+        lib.mf_append_dense_block_f64(h, 1, 1, A_sym_u.ctypes.data, A_sym_u.shape[0], n_u, b_sym.ctypes.data)
+        diag, v, bstats = np.zeros(n_u), np.zeros(n_u), np.zeros(4)
+        lib.mf_finalize_precompute(h, diag.ctypes.data, v.ctypes.data, bstats.ctypes.data)
+        svec = np.ascontiguousarray(1.0 / np.sqrt(np.maximum(diag + d_raw, 1e-30)), dtype=np.float64)
+
+        for method_id in (_mf_nnls._METHOD_F64, _mf_nnls._METHOD_MIXED):
+            w_out, stats = np.zeros(n_u, dtype=np.float64), np.zeros(16, dtype=np.float64)
+            rc_s = lib.mf_solve_nnls(
+                h,
+                d_raw.ctypes.data,
+                1.0,
+                1e-10,
+                method_id,
+                svec.ctypes.data,
+                0,
+                0,
+                0,
+                40,
+                -1,
+                w_out.ctypes.data,
+                stats.ctypes.data,
+            )
+            assert rc_s == 0
+            assert float(stats[10]) <= 1e-10
+            # Independently verify exact KKT residual directly from unsquared A_all!
+            g = A_all.T @ (A_all @ w_out - b_all) + d_raw * w_out
+            nu = float(np.median(g[w_out > 0.0]))
+            r = np.where(w_out > 0.0, g - nu, np.minimum(g - nu, 0.0))
+            assert float(np.sum((r**2) / d_raw)) <= 1e-10
+    finally:
+        lib.mf_destroy_problem(h)
