@@ -8,7 +8,6 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 from astropy.io import ascii
-from pathos.multiprocessing import Pool
 import multiprocess as mp
 import matplotlib.pyplot as plt
 
@@ -129,7 +128,7 @@ def pool_map(pool, func, iterable, logger=None, poll=10.0, manager=None,
     items = list(iterable)
     own_manager = manager is None
     if own_manager:
-        manager = mp.Manager()
+        manager = _safe_mp_context().Manager()
     try:
         live = manager.dict()
         result = pool.map_async(_TaskWatch(func, live), list(enumerate(items)))
@@ -350,7 +349,7 @@ class ModelIterator(object):
             to_do = list(to_do['directory'])
             self.logger.info(f'Reattempting weight solving: models {to_do}.')
             n_proc = config.settings.multiprocessing_settings['ncpus_weights']
-            with Pool(n_proc) as p:
+            with _safe_mp_context().Pool(n_proc) as p:
                 output = pool_map(p, self.get_missing_weights,
                                   rows_with_orbits_but_no_weights,
                                   logger=self.logger,
@@ -379,7 +378,7 @@ class ModelIterator(object):
                 to_do = list(zip(rows_with_no_chi2_ext, to_do['directory']))
                 self.logger.info(f'Reattempting chi2_ext: models {to_do}.')
                 n_proc = config.settings.multiprocessing_settings['ncpus_ext']
-                with Pool(n_proc) as p:
+                with _safe_mp_context().Pool(n_proc) as p:
                     output = pool_map(p, self.get_missing_chi2_ext,
                                    rows_with_no_chi2_ext,
                                    phase='chi2_ext')
@@ -649,7 +648,7 @@ class ModelInnerIterator(object):
                 input_list_orblib = [i + (do_orblib, do_weights, do_chi2_ext)
                                      for i in enumerate(rows_to_do_orblib)]
                 if len(input_list_orblib) > 0:
-                    with Pool(self.ncpus) as p:
+                    with _safe_mp_context().Pool(self.ncpus) as p:
                         output = pool_map(p, self.create_and_run_model,
                                           input_list_orblib,
                                           logger=self.logger,
@@ -661,8 +660,10 @@ class ModelInnerIterator(object):
                 input_list_ml = [i + (do_orblib, do_weights, do_chi2_ext)
                         for i in enumerate(rows_to_do_orblib + rows_to_do_ml)]
                 if len(rows_to_do_orblib + rows_to_do_ml) > 0:
-                    with Pool(self.ncpus_weights,
-                              maxtasksperchild=self.ncpus_weights_maxtasksperchild) as p:
+                    with _safe_mp_context().Pool(
+                        self.ncpus_weights,
+                        maxtasksperchild=self.ncpus_weights_maxtasksperchild,
+                    ) as p:
                         output = pool_map(p, self.create_and_run_model,
                                           input_list_ml, logger=self.logger,
                                           phase='weights')
@@ -672,7 +673,7 @@ class ModelInnerIterator(object):
                 input_list_orblib = list(enumerate(rows_to_do_orblib))
                 input_list_ml = list(enumerate(rows_to_do_ml, start=n_orblib))
                 if len(input_list_orblib) + len(input_list_ml) > 0:
-                    with Pool(self.ncpus) as p:
+                    with _safe_mp_context().Pool(self.ncpus) as p:
                         if len(input_list_orblib) > 0:
                             output_orblib = pool_map(p,
                                                      self.create_and_run_model,
@@ -696,7 +697,7 @@ class ModelInnerIterator(object):
                 do_orblib, do_weights, do_chi2_ext = False, False, True
                 input_list = [i + (do_orblib, do_weights, do_chi2_ext)
                               for i in enumerate(rows_to_do)]
-                with Pool(self.ncpus_ext) as p:
+                with _safe_mp_context().Pool(self.ncpus_ext) as p:
                     output = pool_map(p, self.create_and_run_model,
                                       input_list, logger=self.logger,
                                       phase='chi2_ext')
@@ -988,11 +989,34 @@ class SplitModelIterator(ModelInnerIterator):
         return super().run_iteration(split_orblib_weights=True)
 
 
+def _safe_mp_context() -> Any:
+    """Return a fork-safe ``multiprocess`` context (``forkserver`` where available, else ``spawn``).
+
+    Calling ``fork()`` after threads (``ThreadPoolExecutor``, MKL/OpenMP pools) exist in the
+    parent process — especially when ``maxtasksperchild`` recycles workers mid-run — can
+    deadlock the forked child inside ``futex`` locks held by another thread at fork time.
+    ``forkserver`` forks every worker from a clean single-threaded helper started via ``exec``.
+    """
+    mp_mod: Any = mp
+    method = "forkserver" if "forkserver" in mp_mod.get_all_start_methods() else "spawn"
+    return mp_mod.get_context(method)
+
+
+def _init_omp_threads(n_threads: int) -> None:
+    """Configure OpenMP thread count and unbound affinity inside an IC worker."""
+    n = max(1, int(n_threads))
+    os.environ["OMP_NUM_THREADS"] = str(n)
+    os.environ.setdefault("OMP_PROC_BIND", "false")
+    os.environ.setdefault("GOMP_SPINCOUNT", "0")
+
+
 def _init_weight_worker(n_threads: int) -> None:
-    """Configure MKL + OpenMP thread counts inside a forked NNLS worker."""
+    """Configure MKL + OpenMP thread counts inside a weight-solver worker."""
     n = max(1, int(n_threads))
     os.environ["MKL_NUM_THREADS"] = str(n)
     os.environ["OMP_NUM_THREADS"] = str(n)
+    os.environ.setdefault("OMP_PROC_BIND", "false")
+    os.environ.setdefault("GOMP_SPINCOUNT", "0")
     try:
         from threadpoolctl import threadpool_limits  # noqa: PLC0415  # lazy import, as written
 
@@ -1237,16 +1261,12 @@ class PooledModelIterator(ModelInnerIterator):
                 f"PooledModelIterator: computing ICs for {len(ics_jobs)} model(s) "
                 f"across {n_ic_workers} worker(s) ({ic_threads} OMP threads each)."
             )
-            old_omp = os.environ.get("OMP_NUM_THREADS")
-            os.environ["OMP_NUM_THREADS"] = str(ic_threads)
-            try:
-                with Pool(n_ic_workers) as ic_pool:
-                    ic_pool.map(self._prepare_ics_only, ics_jobs)
-            finally:
-                if old_omp is None:
-                    os.environ.pop("OMP_NUM_THREADS", None)
-                else:
-                    os.environ["OMP_NUM_THREADS"] = old_omp
+            with _safe_mp_context().Pool(
+                n_ic_workers,
+                initializer=_init_omp_threads,
+                initargs=(ic_threads,),
+            ) as ic_pool:
+                ic_pool.map(self._prepare_ics_only, ics_jobs)
 
         # Phase 1b (single-threaded): claim locks and write chunk .in files (fast!)
         tag_prefix = f"_p{os.getpid()}"
@@ -1325,7 +1345,8 @@ class PooledModelIterator(ModelInnerIterator):
             f"ncpus_weights={self.ncpus_weights} x {mkl_threads} MKL threads."
         )
 
-        # Phase 2: create the NNLS Pool BEFORE any threads exist (fork-safe!)
+        # Phase 2: use forkserver/spawn so maxtasksperchild worker recycling
+        # can never fork() from a multithreaded parent (ThreadPoolExecutor/MKL).
         active_chunks = {}  # Popen -> (state, chunk, log_file, t0)
         active_finalizes = {}  # Future -> state
         active_solves = {}  # AsyncResult -> row
@@ -1337,7 +1358,7 @@ class PooledModelIterator(ModelInnerIterator):
             for r in state["rows"]:
                 row_to_state[r] = state
 
-        weight_pool = Pool(
+        weight_pool = _safe_mp_context().Pool(
             self.ncpus_weights,
             initializer=_init_weight_worker,
             initargs=(mkl_threads,),
@@ -1583,7 +1604,7 @@ class PooledModelIterator(ModelInnerIterator):
         if self.has_chi2_ext:
             do_orblib, do_weights, do_chi2_ext = False, False, True
             input_list = [(*i, do_orblib, do_weights, do_chi2_ext) for i in enumerate(rows_to_do)]
-            with Pool(self.ncpus_ext) as p:
+            with _safe_mp_context().Pool(self.ncpus_ext) as p:
                 output = pool_map(p, self.create_and_run_model, input_list, logger=self.logger, phase="chi2_ext")
             self.write_output_to_all_models_table(rows_to_do, output)
 
@@ -1597,13 +1618,13 @@ class PooledModelIterator(ModelInnerIterator):
         """Fallback path when chunking is disabled (e.g. LegacyWeightSolver)."""
         if rows_to_do_orblib:
             input_orblib = [(*i, True, False, False) for i in enumerate(rows_to_do_orblib)]
-            with Pool(self.ncpus) as p:
+            with _safe_mp_context().Pool(self.ncpus) as p:
                 output = pool_map(p, self.create_and_run_model, input_orblib, logger=self.logger, phase="orblib")
             self.write_output_to_all_models_table(rows_to_do_orblib, output)
             self.all_models.save()
         if rows_to_do_orblib or rows_to_do_ml:
             input_ml = [(*i, False, True, False) for i in enumerate(rows_to_do_orblib + rows_to_do_ml)]
-            with Pool(
+            with _safe_mp_context().Pool(
                 self.ncpus_weights,
                 maxtasksperchild=self.ncpus_weights_maxtasksperchild,
             ) as p:
@@ -1611,7 +1632,7 @@ class PooledModelIterator(ModelInnerIterator):
             self.write_output_to_all_models_table(rows_to_do_orblib + rows_to_do_ml, output)
         if self.has_chi2_ext:
             input_ext = [(*i, False, False, True) for i in enumerate(rows_to_do)]
-            with Pool(self.ncpus_ext) as p:
+            with _safe_mp_context().Pool(self.ncpus_ext) as p:
                 output = pool_map(p, self.create_and_run_model, input_ext, logger=self.logger, phase="chi2_ext")
             self.write_output_to_all_models_table(rows_to_do, output)
         self.all_models.save()

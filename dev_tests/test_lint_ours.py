@@ -96,6 +96,8 @@ OURS_FUNCS: dict[str, tuple[str, ...]] = {
     "dynamite/mges.py": ("MGE._intrin_spher_gl",),
     "dynamite/model.py": ("AllModels.get_orblib_parameters",),
     "dynamite/model_iterator.py": (
+        "_safe_mp_context",
+        "_init_omp_threads",
         "_init_weight_worker",
         "PooledModelIterator",
     ),

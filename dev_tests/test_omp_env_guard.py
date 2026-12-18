@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import os
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import numpy as np
 import pytest
 
-from dynamite.model_iterator import PooledModelIterator
+from dynamite.model_iterator import PooledModelIterator, _init_weight_worker, _safe_mp_context
 
 _REPO_ROOT = str(Path(__file__).resolve().parents[1])
 
@@ -101,3 +104,53 @@ def test_spawn_chunk_forces_unbound_single_thread_omp(tmp_path: Path, monkeypatc
     # Parent process env (used by ic_threads / NNLS workers) must remain untouched.
     assert os.environ["OMP_NUM_THREADS"] == "16"
     assert os.environ["OMP_PROC_BIND"] == "TRUE"
+
+
+def _worker_probe(val: int) -> tuple[int, int, str | None, str | None, str | None]:
+    return (
+        val,
+        os.getpid(),
+        os.environ.get("MKL_NUM_THREADS"),
+        os.environ.get("OMP_NUM_THREADS"),
+        os.environ.get("OMP_PROC_BIND"),
+    )
+
+
+def test_safe_mp_context_never_uses_fork() -> None:
+    """Pool context must use ``forkserver`` (or ``spawn``) so workers never ``fork()`` after threads start."""
+    ctx = _safe_mp_context()
+    assert ctx.get_start_method() in ("forkserver", "spawn")
+
+
+def test_forkserver_pool_recycles_workers_under_active_threads() -> None:
+    """``maxtasksperchild=1`` recycles workers cleanly while ThreadPoolExecutor + BLAS threads run."""
+    stop = threading.Event()
+    rng = np.random.default_rng(7)
+
+    def _churn() -> None:
+        a = rng.standard_normal((64, 64))
+        while not stop.is_set():
+            _ = a @ a.T
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as tpe:
+        futs = [tpe.submit(_churn) for _ in range(4)]
+        try:
+            with _safe_mp_context().Pool(
+                2,
+                initializer=_init_weight_worker,
+                initargs=(2,),
+                maxtasksperchild=1,
+            ) as pool:
+                handles = [pool.apply_async(_worker_probe, (i,)) for i in range(6)]
+                results = [h.get(timeout=30) for h in handles]
+        finally:
+            stop.set()
+            for fut in futs:
+                fut.result()
+
+    assert [r[0] for r in results] == list(range(6))
+    assert len({r[1] for r in results}) >= 4  # workers actually recycled under maxtasksperchild=1
+    for _val, _pid, mkl_t, omp_t, bind in results:
+        assert mkl_t == "2"
+        assert omp_t == "2"
+        assert bind == "false"
